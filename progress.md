@@ -6,6 +6,13 @@
 
 ## Session 6 — 2026-11-28
 
+### Task 2: Real-site JS probe, ES module evaluation & cheap global stubs
+
+- **Module-mode evaluation (`examples/probe_sites.rs`)**: detects `<script type="module">` or top-level `import`/`export` statements and evaluates them with `rquickjs::Module::evaluate` (draining jobs + awaiting the module Promise) instead of `ctx.eval`, while skipping non-JS `<script type="application/json">` / `application/ld+json` tags. This eliminated all 4 `SyntaxError`s from the initial probe and exposed real `import` resolution gaps (`could not load module '...'`).
+- **Stubs added (`src/lib.rs` & `examples/probe_sites.rs`)**: `self = globalThis`, `requestAnimationFrame`/`cancelAnimationFrame` (timer-backed `setTimeout(cb, 16)`/`clearTimeout`), and `addEventListener`/`removeEventListener` on `globalThis` + `document` (no-op listener-storing stub; does not fire events yet).
+- **Improved error capture**: `extract_callee_from_source` parses `(line:col)` from QuickJS stack traces to record the actual callee on `TypeError: not a function` (e.g., `performance.mark`, `.test`).
+- **Tests**: `cargo test --offline` remains **11 passed, 0 failed**. Full probe results are in `missing_apis.md`.
+
 ### Task 1: Why the test suite went from 0.21s to 2.04s
 
 Investigated — here's the specific cause and why it's fine for now: temporary wall-clock and thread-ID instrumentation across all 11 tests under `cargo test -- --test-threads=4` proved that tests are **not** serialized; they overlap normally across distinct worker threads (`ThreadId(2)`–`ThreadId(17)`), and 10 of the 11 tests finish within 426.1ms total. The entire 2.04s runtime comes from a single test, `test_fetch_network_error_rejects`, which took 2037.9ms (from 11.9ms to 2049.8ms on `ThreadId(12)`) because Windows's TCP stack takes ~2 seconds to fail a connection attempt to an unbound `127.0.0.1` port (`WSAECONNREFUSED` SYN retry backoff) inside `reqwest`/`hyper`. This is an OS-level loopback refusal delay specific to that negative test, not contention or serialization in our Tokio/QuickJS architecture, so it's fine for now.

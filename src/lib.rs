@@ -478,10 +478,33 @@ var document = {{
 }};
 
 var __created_elements__ = [];
+var __event_listeners__ = {{}};
 
+var self = globalThis;
 var window = document;
 var location = {{ href: '', protocol: 'file:', hostname: '' }};
 var navigator = {{ userAgent: 'NOC/0.1' }};
+
+function requestAnimationFrame(cb) {{
+    return setTimeout(cb, 16);
+}}
+function cancelAnimationFrame(id) {{
+    clearTimeout(id);
+}}
+
+// Stub: stores/removes listeners without dispatching real browser events yet.
+function addEventListener(type, fn) {{
+    if (!__event_listeners__[type]) {{ __event_listeners__[type] = []; }}
+    __event_listeners__[type].push(fn);
+}}
+function removeEventListener(type, fn) {{
+    var list = __event_listeners__[type];
+    if (list) {{
+        __event_listeners__[type] = list.filter(function(f) {{ return f !== fn; }});
+    }}
+}}
+document.addEventListener = addEventListener;
+document.removeEventListener = removeEventListener;
 
 var console = {{
     log:   function() {{ __console_log__(Array.prototype.slice.call(arguments).join(' ')); }},

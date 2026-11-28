@@ -79,6 +79,9 @@ Single-threaded, non-blocking Tokio `current_thread` event loop in Rust (`src/li
 | `document.querySelector(sel)` / `querySelectorAll(sel)` | ✅ partial | `#id` → body; tag name → first matching created element, else body |
 | `document.getElementById(id)` | ✅ stub | Always returns body |
 | `setTimeout(fn, ms)` / `clearTimeout(id)` | ✅ real wall-clock | Tokio `sleep_until` on `current_thread` runtime |
+| `requestAnimationFrame(cb)` / `cancelAnimationFrame(id)` | ✅ timer-backed stub | Delegates to `setTimeout(cb, 16)` / `clearTimeout(id)` |
+| `addEventListener(type, fn)` / `removeEventListener(type, fn)` | ✅ no-op stub | Stores/removes listeners in `__event_listeners__`; does not dispatch events yet |
+| `self` | ✅ | Alias for `globalThis` |
 | `fetch(url)` | ✅ concurrent + streaming | Real `Promise`; resolves on headers; `ok` / `status` / `body.getReader()` / `text()`; rejects on network error |
 | `response.body.getReader().read()` | ✅ real streaming | Pulls chunks incrementally from `reqwest::Response::bytes_stream()` |
 | `window`, `console`, `location`, `navigator` | ✅ stub | Minimal surface |
