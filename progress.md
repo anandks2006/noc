@@ -1,8 +1,14 @@
 # NOC Spike — Progress Log
 
-## Status: ✅ Session 5 complete (2026-11-28)
+## Status: ✅ Session 6 — Task 1 complete (2026-11-28)
 
-`cargo test --offline`: **11 passed, 0 failed**
+---
+
+## Session 6 — 2026-11-28
+
+### Task 1: Why the test suite went from 0.21s to 2.04s
+
+Investigated — here's the specific cause and why it's fine for now: temporary wall-clock and thread-ID instrumentation across all 11 tests under `cargo test -- --test-threads=4` proved that tests are **not** serialized; they overlap normally across distinct worker threads (`ThreadId(2)`–`ThreadId(17)`), and 10 of the 11 tests finish within 426.1ms total. The entire 2.04s runtime comes from a single test, `test_fetch_network_error_rejects`, which took 2037.9ms (from 11.9ms to 2049.8ms on `ThreadId(12)`) because Windows's TCP stack takes ~2 seconds to fail a connection attempt to an unbound `127.0.0.1` port (`WSAECONNREFUSED` SYN retry backoff) inside `reqwest`/`hyper`. This is an OS-level loopback refusal delay specific to that negative test, not contention or serialization in our Tokio/QuickJS architecture, so it's fine for now.
 
 ---
 
