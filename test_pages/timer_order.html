@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+  <head><title>Timer Order Test</title></head>
+  <body>
+    <script>
+      document.body.innerText = "start";
+      // Registered FIRST, but with a longer 200ms delay
+      setTimeout(function() {
+        document.body.innerText += ",200ms";
+      }, 200);
+      // Registered SECOND, but with a shorter 10ms delay
+      setTimeout(function() {
+        document.body.innerText += ",10ms";
+      }, 10);
+    </script>
+  </body>
+</html>

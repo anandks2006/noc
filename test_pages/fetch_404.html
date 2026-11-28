@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+  <head><title>Fetch 404 Test</title></head>
+  <body>
+    <script>
+      fetch("__MOCK_URL__")
+        .then(function(res) {
+          return res.text().then(function(body) {
+            document.body.innerText =
+              "resolved:ok=" + res.ok + ",status=" + res.status + ",body=" + body;
+          });
+        })
+        .catch(function(err) {
+          document.body.innerText = "rejected:" + err.message;
+        });
+    </script>
+  </body>
+</html>

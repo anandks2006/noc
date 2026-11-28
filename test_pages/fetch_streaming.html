@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+  <head><title>Fetch Streaming Test</title></head>
+  <body>
+    <script>
+      fetch("__MOCK_URL__")
+        .then(function(res) {
+          var reader = res.body.getReader();
+          var chunks = [];
+
+          function readNext() {
+            return reader.read().then(function(result) {
+              if (result.done) {
+                document.body.innerText =
+                  "count=" + chunks.length + "|body=" + chunks.join("");
+                return;
+              }
+              chunks.push(result.value);
+              return readNext();
+            });
+          }
+
+          return readNext();
+        });
+    </script>
+  </body>
+</html>

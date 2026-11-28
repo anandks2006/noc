@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+  <head><title>Concurrent Fetches Test</title></head>
+  <body>
+    <script>
+      var order = [];
+      var results = {};
+
+      function update() {
+        document.body.innerText =
+          "order:" + order.join(",") + "|A=" + (results.a || "") + "|B=" + (results.b || "");
+      }
+
+      // 1. Slow fetch (200ms) -> "A"
+      fetch("__URL_A__")
+        .then(function(res) { return res.text(); })
+        .then(function(text) {
+          order.push("A");
+          results.a = text;
+          update();
+        });
+
+      // 2. Fast fetch (50ms) -> "B"
+      fetch("__URL_B__")
+        .then(function(res) { return res.text(); })
+        .then(function(text) {
+          order.push("B");
+          results.b = text;
+          update();
+        });
+    </script>
+  </body>
+</html>

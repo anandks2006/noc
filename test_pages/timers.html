@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+  <head><title>Timer Test</title></head>
+  <body>
+    <p>before timer</p>
+    <script>
+      // setTimeout callback runs after all synchronous script execution.
+      // The simplified same-thread model in noc-spike drains the queue
+      // synchronously after inline scripts finish — no real delay occurs.
+      setTimeout(function() {
+        document.body.innerText = "after timer";
+      }, 100);
+    </script>
+  </body>
+</html>

@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+  <head><title>Fetch Network Error Test</title></head>
+  <body>
+    <script>
+      fetch("__MOCK_URL__")
+        .then(function(res) {
+          document.body.innerText = "resolved:" + res.status;
+        })
+        .catch(function(err) {
+          document.body.innerText = "rejected:" + (err instanceof Error);
+        });
+    </script>
+  </body>
+</html>

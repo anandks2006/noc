@@ -1,0 +1,32 @@
+[package]
+name = "noc-spike"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "noc_spike"
+path = "src/lib.rs"
+
+[[bin]]
+name = "noc-spike"
+path = "src/main.rs"
+
+[dependencies]
+# QuickJS-NG bindings (latest)
+rquickjs = { version = "0.15", features = ["full"] }
+
+# HTTP client, rustls only — no OpenSSL
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "stream"] }
+
+# Stream utilities for reqwest::Response::bytes_stream()
+futures-util = "0.3"
+
+# HTML5 parser + DOM tree
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+
+# Async runtime (current_thread event loop + mock server in tests)
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
+
+# Error handling
+anyhow = "1"

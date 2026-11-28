@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+  <head><title>Fetch and Timer Concurrency Test</title></head>
+  <body>
+    <script>
+      var results = [];
+      document.body.innerText = "";
+
+      // 1. Start a slow fetch (mock server delays 150ms)
+      fetch("__MOCK_URL__")
+        .then(function(res) { return res.text(); })
+        .then(function(text) {
+          results.push("fetch");
+          document.body.innerText = results.join(",");
+        });
+
+      // 2. Immediately register a 10ms timer
+      setTimeout(function() {
+        results.push("timer");
+        document.body.innerText = results.join(",");
+      }, 10);
+    </script>
+  </body>
+</html>

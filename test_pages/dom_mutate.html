@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html>
+  <head><title>DOM Mutation Test</title></head>
+  <body>
+    <div id="container"></div>
+    <script>
+      // createElement + textContent + appendChild via querySelector
+      var el = document.createElement("p");
+      el.textContent = "injected paragraph";
+      var container = document.querySelector("#container");
+      container.appendChild(el);
+    </script>
+  </body>
+</html>
