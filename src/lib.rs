@@ -85,6 +85,11 @@ pub const DEFAULT_JS_STACK_SIZE: usize = 4 * 1024 * 1024;
 /// Default synchronous-script time budget. A tight loop is interrupted after
 /// this and surfaces as a recoverable "page unresponsive" error.
 pub const DEFAULT_SCRIPT_BUDGET_MS: u64 = 3000;
+/// Initial page scripts (bundles/modules) are allowed a larger one-shot budget:
+/// the TUI is now isolated in another process, so a slow page cannot freeze
+/// the terminal and `q` can kill the worker.
+pub const DEFAULT_LOAD_SCRIPT_BUDGET_MS: u64 = 15_000;
+pub const DEFAULT_SNAPSHOT_BUDGET_MS: u64 = 15_000;
 
 static SCRIPT_BUDGET_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
@@ -92,6 +97,7 @@ thread_local! {
     static SCRIPT_DEADLINE_MS: Cell<u64> = const { Cell::new(0) };
     static SCRIPT_BUDGET_TRIPPED: Cell<bool> = const { Cell::new(false) };
     static SCRIPT_BUDGET_OVERRIDE_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    static SCRIPT_LAST_BUDGET_MS: Cell<u64> = const { Cell::new(DEFAULT_SCRIPT_BUDGET_MS) };
 }
 
 fn budget_now_ms() -> u64 {
@@ -111,6 +117,26 @@ fn script_budget_ms() -> u64 {
         .unwrap_or(DEFAULT_SCRIPT_BUDGET_MS)
 }
 
+fn load_script_budget_ms() -> u64 {
+    if let Some(ms) = SCRIPT_BUDGET_OVERRIDE_MS.with(|c| c.get()) {
+        return ms;
+    }
+    std::env::var("NOC_LOAD_SCRIPT_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LOAD_SCRIPT_BUDGET_MS)
+}
+
+fn snapshot_budget_ms() -> u64 {
+    if let Some(ms) = SCRIPT_BUDGET_OVERRIDE_MS.with(|c| c.get()) {
+        return ms;
+    }
+    std::env::var("NOC_SNAPSHOT_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SNAPSHOT_BUDGET_MS)
+}
+
 #[cfg(test)]
 fn set_script_budget_override(ms: Option<u64>) {
     SCRIPT_BUDGET_OVERRIDE_MS.with(|c| c.set(ms));
@@ -123,9 +149,21 @@ pub(crate) struct ScriptBudgetGuard {
 
 impl ScriptBudgetGuard {
     pub(crate) fn arm() -> Self {
+        Self::arm_ms(script_budget_ms())
+    }
+
+    pub(crate) fn arm_load() -> Self {
+        Self::arm_ms(load_script_budget_ms())
+    }
+
+    pub(crate) fn arm_snapshot() -> Self {
+        Self::arm_ms(snapshot_budget_ms())
+    }
+
+    fn arm_ms(budget: u64) -> Self {
         let previous = SCRIPT_DEADLINE_MS.with(|c| c.replace(0));
         SCRIPT_BUDGET_TRIPPED.with(|c| c.set(false));
-        let budget = script_budget_ms();
+        SCRIPT_LAST_BUDGET_MS.with(|c| c.set(budget));
         if budget > 0 {
             SCRIPT_DEADLINE_MS.with(|c| c.set(budget_now_ms().saturating_add(budget)));
         }
@@ -155,9 +193,10 @@ fn extend_script_budget(elapsed: Duration) {
 }
 
 pub fn page_unresponsive_error(reason: &str) -> anyhow::Error {
+    let budget = SCRIPT_LAST_BUDGET_MS.with(|c| c.get());
     anyhow::anyhow!(
-        "page unresponsive: synchronous JavaScript exceeded the time budget ({} ms). Set NOC_SCRIPT_BUDGET_MS=0 to disable. [{}]",
-        script_budget_ms(),
+        "page unresponsive: synchronous JavaScript exceeded the time budget ({} ms). Set NOC_SCRIPT_BUDGET_MS=0 (or NOC_LOAD_SCRIPT_BUDGET_MS=0 for initial page scripts) to disable. [{}]",
+        budget,
         reason
     )
 }
@@ -3866,8 +3905,9 @@ function __css_custom_props__(el) {
     var props = {};
     for (var ci = 0; ci < chain.length; ci++) {
         var node = chain[ci];
-        for (var i = 0; i < __css_rules__.length; i++) {
-            var rule = __css_rules__[i];
+        var candidates = __css_candidate_rules__(el);
+        for (var i = 0; i < candidates.length; i++) {
+            var rule = candidates[i];
             if (!__selector_matches__(node, rule.selector)) continue;
             for (var name in rule.decls) {
                 if (name.indexOf('--') === 0) props[name] = rule.decls[name];
@@ -3925,6 +3965,68 @@ function __parse_css__(css) {
     return rules;
 }
 var __css_rules__ = __parse_css__(__INITIAL_CSS__);
+var __css_rule_index__ = (function build_css_index(rules) {
+    var index = { id: {}, class: {}, tag: {}, universal: [] };
+    function add(bucket, key, rule) {
+        if (!index[bucket][key]) index[bucket][key] = [];
+        index[bucket][key].push(rule);
+    }
+    for (var i = 0; i < rules.length; i++) {
+        var rule = rules[i];
+        var parts = __css_split_selector__(rule.selector);
+        if (!parts.length) continue;
+        var compound = parts[parts.length - 1].compound;
+        // Do not index identifiers that only appear inside :not()/:is() args.
+        var base = compound.replace(/:[\w-]+\([^)]*\)/g, '');
+        var idMatch = /#([\w-]+)/.exec(base);
+        var classMatches = base.match(/\.([\w-]+)/g) || [];
+        var tagMatch = /^[a-zA-Z][\w-]*/.exec(base);
+        var indexed = false;
+        if (idMatch) {
+            add('id', idMatch[1], rule);
+            indexed = true;
+        }
+        for (var c = 0; c < classMatches.length; c++) {
+            add('class', classMatches[c].slice(1), rule);
+            indexed = true;
+        }
+        if (tagMatch) {
+            add('tag', tagMatch[0].toLowerCase(), rule);
+            indexed = true;
+        }
+        if (!indexed) index.universal.push(rule);
+    }
+    return index;
+})(__css_rules__);
+
+function __css_candidate_rules__(el) {
+    var index = __css_rule_index__;
+    if (!index) return __css_rules__;
+    var out = [];
+    var seen = {};
+    function addAll(list) {
+        if (!list) return;
+        for (var i = 0; i < list.length; i++) {
+            var rule = list[i];
+            if (seen[rule.order]) continue;
+            seen[rule.order] = true;
+            out.push(rule);
+        }
+    }
+    addAll(index.universal);
+    addAll(index.tag[el._tag]);
+    var id = el.getAttribute('id');
+    if (id) addAll(index.id[id]);
+    var classes = el.classList;
+    for (var c = 0; c < classes.length; c++) {
+        var className = classes.item(c);
+        if (className) addAll(index.class[className]);
+    }
+    out.sort(function (a, b) {
+        return (a.specificity - b.specificity) || (a.order - b.order);
+    });
+    return out;
+}
 
 function __computed_style__(el) {
     if (el._style_cache_version === __dom_version__ && el._style_cache) {
@@ -3933,8 +4035,9 @@ function __computed_style__(el) {
     var props = __css_custom_props__(el);
     var display = '';
     var visibility = '';
-    for (var i = 0; i < __css_rules__.length; i++) {
-        var rule = __css_rules__[i];
+    var candidates = __css_candidate_rules__(el);
+    for (var i = 0; i < candidates.length; i++) {
+        var rule = candidates[i];
         if (!__selector_matches__(el, rule.selector)) continue;
         if (rule.decls.display !== undefined) {
             display = __css_resolve_var__(rule.decls.display, props, 0);
@@ -6543,7 +6646,7 @@ fn execute_script_tags(
             continue;
         }
         eprintln!("[noc-spike] executing script #{}", i + 1);
-        let _budget = ScriptBudgetGuard::arm();
+        let _budget = ScriptBudgetGuard::arm_load();
         let enter = if let Some(src) = &src_for_current {
             format!("__enter_script__({}, null)", js_string_literal(src))
         } else {

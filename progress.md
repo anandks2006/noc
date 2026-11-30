@@ -33,6 +33,19 @@ layers allow:
 Still not implemented, and explicitly not claimed: Windows
 AppContainer/restricted token, Linux namespaces/Landlock, and `Worker`.
 
+Follow-up fixes after `google.com` failed at the 3 s budget:
+
+- Initial page scripts and snapshots now have separate 15 s budgets
+  (`NOC_LOAD_SCRIPT_BUDGET_MS`, `NOC_SNAPSHOT_BUDGET_MS`) while interactive
+  commands/timers stay at 3 s.
+- CSS rule matching is indexed by the rightmost id/class/tag. Google's main
+  bootstrap script dropped from ~10.4 s to ~0.55 s and synchronous scripts from
+  ~12.2 s to ~2.1 s; the page now loads and is usable.
+- Control labels exclude script/style text (Google puts a `<style>` inside a
+  button, which previously dumped CSS into the button label).
+- Windows Ctrl+C / Unix SIGINT now exits through the normal TUI teardown path
+  (terminal restored, clean exit) instead of terminating mid-frame.
+
 ```text
 cargo test --offline -j 1
   21 lib + 24 noc bin + 109 integration + 4 worker passed

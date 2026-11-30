@@ -66,9 +66,10 @@ a single Rust binary with a text UI and hard, visible resource limits?
 - CSS display/visibility evaluation with descendant/`>`/`+` combinators,
   specificity, `:first-child`/`:last-child`/`:nth-child`, and `var()`
   custom properties.
-- Hard resource limits: QuickJS heap cap (`NOC_JS_HEAP_MB`), synchronous
-  script time budget (`NOC_SCRIPT_BUDGET_MS`), and module count/byte/depth
-  budgets. Failures surface as recoverable `page too heavy` /
+- Hard resource limits: QuickJS heap cap (`NOC_JS_HEAP_MB`), interactive
+  script budget (`NOC_SCRIPT_BUDGET_MS`), larger initial-load and snapshot
+  budgets (`NOC_LOAD_SCRIPT_BUDGET_MS` / `NOC_SNAPSHOT_BUDGET_MS`), and module
+  count/byte/depth budgets. Failures surface as recoverable `page too heavy` /
   `page unresponsive` errors instead of taking down the TUI.
 - Unhandled promise rejections are logged; navigation drops the old page's
   timers and fetches with its context.
@@ -141,7 +142,9 @@ for text selection or press `y` to copy the visible viewport.
 | Variable | Default | Meaning |
 |---|---|---|
 | `NOC_JS_HEAP_MB` | `512` | QuickJS heap cap in MiB; `0` disables |
-| `NOC_SCRIPT_BUDGET_MS` | `3000` | Synchronous JS wall-clock budget; `0` disables |
+| `NOC_SCRIPT_BUDGET_MS` | `3000` | Interactive command/timer JS budget; `0` disables |
+| `NOC_LOAD_SCRIPT_BUDGET_MS` | `15000` | Initial page-script budget; `0` disables |
+| `NOC_SNAPSHOT_BUDGET_MS` | `15000` | Snapshot/render budget; `0` disables |
 | `NOC_MODULE_BUDGET_MODULES` | `100` | Max modules fetched per page |
 | `NOC_MODULE_BUDGET_BYTES` | `20971520` | Max total module bytes per page |
 | `NOC_MODULE_BUDGET_DEPTH` | `32` | Max module import depth |

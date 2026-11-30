@@ -150,9 +150,15 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   `NOC_WORKER_MEMORY_MB` (default 3072, `0` disables) and kill-on-close; Unix
   uses `RLIMIT_AS` plus opt-in `NOC_WORKER_CPU_SECONDS`. The engine runs on a
   large-stack worker thread.
-- Script budget: `NOC_SCRIPT_BUDGET_MS` (default 3000, `0` disables) interrupts
-  tight synchronous code as a recoverable `page unresponsive` error; blocking
-  module downloads are added back to the budget.
+- Script budgets: `NOC_SCRIPT_BUDGET_MS` (default 3000, `0` disables) covers
+  commands/timers; `NOC_LOAD_SCRIPT_BUDGET_MS` (default 15000) covers initial
+  page scripts; `NOC_SNAPSHOT_BUDGET_MS` (default 15000) covers rendering
+  snapshots. Blocking module downloads are added back to the budget.
+- Ctrl+C is handled through the TUI teardown path (Windows console handler /
+  Unix SIGINT), restoring the terminal and exiting cleanly instead of
+  terminating mid-frame.
+- CSS matching is indexed by the rightmost id/class/tag, which keeps large
+  sites (e.g. google.com) from spending seconds per getComputedStyle call.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.

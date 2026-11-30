@@ -225,7 +225,7 @@ fn fetch_document(url: &str, post: Option<&FormRequest>) -> Result<(String, Stri
 }
 
 fn snapshot(ctx: &Ctx<'_>) -> Result<Snapshot> {
-    let guard = crate::ScriptBudgetGuard::arm();
+    let guard = crate::ScriptBudgetGuard::arm_snapshot();
     let result = ctx.eval::<String, _>("__interactive_render__()");
     let tripped = crate::budget_tripped();
     drop(guard);
@@ -749,6 +749,12 @@ const INTERACTIVE_JS: &str = r##"
 
 var __interactive_elements__ = [];
 
+function __ix_visible_text__(el) {
+    if (typeof __inner_text_from_node__ === 'function') {
+        return __inner_text_from_node__(el);
+    }
+    return el.textContent || '';
+}
 function __ix_label__(el) {
     var aria = el.getAttribute('aria-label') || el.getAttribute('title');
     if (aria) return aria;
@@ -757,20 +763,20 @@ function __ix_label__(el) {
         if (t === 'checkbox' || t === 'radio') {
             var p = el._parent;
             while (p && p._tag !== 'label') p = p._parent;
-            if (p) return p.textContent.trim();
+            if (p) return __ix_visible_text__(p).trim();
             if (el.id) {
                 var l = document.querySelector('label[for="' + el.id + '"]');
-                if (l) return l.textContent.trim();
+                if (l) return __ix_visible_text__(l).trim();
             }
             if (el._parent && el._parent.querySelector) {
                 var sib = el._parent.querySelector('label');
-                if (sib) return sib.textContent.trim();
+                if (sib) return __ix_visible_text__(sib).trim();
             }
-            if (el._parent) return el._parent.textContent.trim();
+            if (el._parent) return __ix_visible_text__(el._parent).trim();
         }
         return el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.name || t;
     }
-    var text = el.textContent.trim();
+    var text = __ix_visible_text__(el).trim();
     if (!text && el.querySelectorAll) {
         // A link/button whose only content is an image keeps its alt text.
         var imgs = el.querySelectorAll('img');
@@ -789,7 +795,7 @@ function __ix_kind__(el) {
     if (el.disabled) return null;
     if (el.isContentEditable) return 'contenteditable';
     if (tag === 'a' && el.getAttribute('href')) return 'link';
-    if (tag === 'label' && el.textContent.trim()) return 'label';
+    if (tag === 'label' && __ix_visible_text__(el).trim()) return 'label';
     if (tag === 'button') return 'button';
     if (tag === 'textarea') return 'textarea';
     if (tag === 'select') return 'select';

@@ -70,7 +70,7 @@ Tracked gaps:
 | Modules | Circular and dynamic imports work. Static module evaluation failures are logged and recorded in `__noc_errors__`, but are not catchable by page code (matching browser static-import semantics); dynamic `import()` failures are catchable promises |
 | Rejections | Unhandled rejections are logged to stderr (`[js unhandled rejection] ...`). There is no `unhandledrejection` DOM event and no TUI warning surface |
 | Teardown | Navigation drops the old context and clears its timers/fetches; a test proves old-page timers do not fire. In-flight host fetch tasks may finish and send to a dropped channel (their results are discarded) |
-| Time budget | `NOC_SCRIPT_BUDGET_MS` (default 3000, `0` disables) uses the QuickJS interrupt handler. It is wall-clock and blocking module downloads are added back; other blocking Rust bridges inside eval are not individually discounted. Timer/fetch/promise callbacks are armed separately. A page that legitimately needs more than the budget reports "page unresponsive" until the limit is raised |
+| Time budget | `NOC_SCRIPT_BUDGET_MS` (default 3000, `0` disables) covers interactive commands/timers. Initial page scripts use `NOC_LOAD_SCRIPT_BUDGET_MS` (default 15000) and snapshots use `NOC_SNAPSHOT_BUDGET_MS` (default 15000), because the worker is process-isolated and the TUI can kill it. All use the QuickJS interrupt handler; blocking module downloads are added back; other blocking Rust bridges inside eval are not individually discounted. A page that legitimately needs more reports "page unresponsive" until the relevant limit is raised |
 
 ## Page isolation, session state, and module readiness (session 36)
 

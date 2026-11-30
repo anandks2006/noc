@@ -4,6 +4,7 @@
 
 use std::io::{self, BufReader, BufWriter, Write};
 use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -11,6 +12,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 #[cfg(windows)]
@@ -54,6 +57,37 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const LOADING_DOTS: [&str; 4] = ["   ", ".  ", ".. ", "..."];
 const KEY_LEGEND: &str = "Tab/Shift+Tab/n/p focus   0-9 jump (Enter)   Enter/Space activate   e edit   s submit   / find   y yank   [/] in-page history\nj/k/Up/Down scroll   PgUp/PgDn page   Home/End   b back   Esc cancel   q quit";
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Set by the OS console/signal handler so Ctrl+C exits through the normal TUI
+/// teardown path instead of terminating mid-frame.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+fn install_interrupt_handler() {
+    #[cfg(windows)]
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, unix_sigint_handler as libc::sighandler_t);
+    }
+}
+
+#[cfg(windows)]
+extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    // CTRL_C_EVENT = 0, CTRL_BREAK_EVENT = 1
+    if ctrl_type == 0 || ctrl_type == 1 {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn unix_sigint_handler(_signal: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum LoadState {
@@ -1804,7 +1838,23 @@ fn event_loop<B: Backend>(
     demo: bool,
     smoke: bool,
 ) -> Result<()> {
+    // Automation aid for headless/CI smoke runs. Not part of the UI.
+    let auto_quit = std::env::var("NOC_AUTO_QUIT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_millis);
+    let started = Instant::now();
     loop {
+        if INTERRUPTED.swap(false, Ordering::SeqCst) {
+            app.send(Command::Quit);
+            app.quit = true;
+        }
+        if let Some(limit) = auto_quit {
+            if started.elapsed() >= limit {
+                app.send(Command::Quit);
+                app.quit = true;
+            }
+        }
         app.poll_events();
         if demo {
             app.demo_step();
@@ -1849,6 +1899,7 @@ fn event_loop<B: Backend>(
 }
 
 fn run_tui(url: String, demo: bool, smoke: bool) -> Result<()> {
+    install_interrupt_handler();
     install_panic_hook();
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
