@@ -1,6 +1,58 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 40 — module prefetch/source cache, DOM prototypes, snapshot patches (2026-12-01)
+## Status: 🚧 Session 41 — real-site browser compatibility: reflected DOM, runtime scripts, host shim (2026-12-01)
+
+---
+
+## Session 41 — 2026-12-01
+
+Focused on the errors in the user's about.google/ChatGPT traces and the
+missing browser surfaces behind them.
+
+- **about.google now executes all six scripts with no script errors.** Fixed
+  `document.currentScript.src` by implementing reflected URL attributes and
+  `document.baseURI`; fixed webpack's "Automatic publicPath is not supported"
+  by making `script.src`/`img.src`/`a.href` resolve absolute URLs; removed the
+  `URL: relative URL without a base` and `split/substring of undefined` errors.
+- **Runtime-inserted scripts execute.** Inline scripts run synchronously;
+  classic external scripts use a new `__native_load_script__` bridge that
+  fetches like a `<script>` (no fetch CORS) and defers evaluation/onload;
+  module scripts use dynamic `import()`. This is required for rspack/webpack
+  chunk loading and third-party tags.
+- **Timer semantics.** `setTimeout(fn)` defaults to 0 ms;
+  `clearTimeout(undefined)`/`clearInterval(undefined)` are safe; initial
+  timers/microtasks use the load budget instead of the 3 s interactive budget.
+  This removed the `Error converting from js 'undefined' into type 'f64'`
+  errors on ChatGPT.
+- **New DOM surfaces.** `DOMParser`, `IntersectionObserver`, `ResizeObserver`,
+  indexable/iterable `classList`/`relList`/`attributes`, `navigator.userAgentData`
+  and `connection`, and reflected script/link/form/input/textarea/media/meta
+  attributes. `document.baseURI`/`URL`/`documentURI`, `window.self/top/parent/
+  frames` are present.
+- **ChatGPT host shim.** The Codex-shaped bundle calls
+  `appInfo.getLocaleInfo()`, which its browser host lacks. A non-enumerable
+  locale fallback on `Object.prototype` removes the rejection. ChatGPT now
+  reaches `load` in ~11.9 s with no JS errors, but still renders no visible
+  app text; it is **not functional**.
+- **Diagnostics.** Bootstrap errors now include the real QuickJS message;
+  console formatting expands `AggregateError.errors`/`cause`.
+- **Tests/docs.** Added five integration tests for reflected URLs, runtime
+  inline/external scripts, delay-less timers, DOMParser/observers, and
+  classList; added `NOC_ENGINE_COMPLETION.md` updates and this honest status.
+
+Verification:
+
+```text
+cargo test --offline -j 1
+  22 lib + 24 noc bin + 117 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
+
+Not done: ChatGPT is still not functional; `Worker`, Windows
+AppContainer/Linux namespaces/Landlock, shared layout, visual mode, and reader
+mode remain unimplemented. See `NOC_ENGINE_COMPLETION.md` for the subsystem
+matrix.
 
 ---
 

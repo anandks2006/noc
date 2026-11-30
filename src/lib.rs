@@ -62,7 +62,6 @@ use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 
 use rquickjs::context::EvalOptions;
-use rquickjs::function::Opt;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
@@ -98,6 +97,34 @@ thread_local! {
     static SCRIPT_BUDGET_TRIPPED: Cell<bool> = const { Cell::new(false) };
     static SCRIPT_BUDGET_OVERRIDE_MS: Cell<Option<u64>> = const { Cell::new(None) };
     static SCRIPT_LAST_BUDGET_MS: Cell<u64> = const { Cell::new(DEFAULT_SCRIPT_BUDGET_MS) };
+    /// True while the initial document is loading. Timers and microtasks that
+    /// run before the `load` event get the larger load budget, matching the
+    /// browser behavior where startup work is not treated as an interactive
+    /// command.
+    static INITIAL_LOAD_PHASE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn set_initial_load_phase(active: bool) {
+    INITIAL_LOAD_PHASE.with(|c| c.set(active));
+}
+
+pub(crate) fn in_initial_load_phase() -> bool {
+    INITIAL_LOAD_PHASE.with(|c| c.get())
+}
+
+struct InitialLoadPhaseGuard;
+
+impl InitialLoadPhaseGuard {
+    fn enter() -> Self {
+        set_initial_load_phase(true);
+        Self
+    }
+}
+
+impl Drop for InitialLoadPhaseGuard {
+    fn drop(&mut self) {
+        set_initial_load_phase(false);
+    }
 }
 
 fn budget_now_ms() -> u64 {
@@ -149,7 +176,11 @@ pub(crate) struct ScriptBudgetGuard {
 
 impl ScriptBudgetGuard {
     pub(crate) fn arm() -> Self {
-        Self::arm_ms(script_budget_ms())
+        if in_initial_load_phase() {
+            Self::arm_load()
+        } else {
+            Self::arm_ms(script_budget_ms())
+        }
     }
 
     pub(crate) fn arm_load() -> Self {
@@ -2146,6 +2177,7 @@ var HTMLParagraphElement = __html_element_class__('HTMLParagraphElement');
 var HTMLHeadingElement = __html_element_class__('HTMLHeadingElement');
 var HTMLUListElement = __html_element_class__('HTMLUListElement');
 var HTMLOListElement = __html_element_class__('HTMLOListElement');
+var HTMLOptionElement = __html_element_class__('HTMLOptionElement');
 var HTMLLIElement = __html_element_class__('HTMLLIElement');
 var HTMLLabelElement = __html_element_class__('HTMLLabelElement');
 var HTMLBRElement = __html_element_class__('HTMLBRElement');
@@ -2155,10 +2187,13 @@ var HTMLTableElement = __html_element_class__('HTMLTableElement');
 var HTMLTableRowElement = __html_element_class__('HTMLTableRowElement');
 var HTMLTableCellElement = __html_element_class__('HTMLTableCellElement');
 var HTMLTableSectionElement = __html_element_class__('HTMLTableSectionElement');
+var HTMLSourceElement = __html_element_class__('HTMLSourceElement');
+var HTMLBaseElement = __html_element_class__('HTMLBaseElement');
 var SVGElement = __html_element_class__('SVGElement', Element);
 
 var __HTML_INTERFACE_BY_TAG__ = {
     a: HTMLAnchorElement, audio: HTMLAudioElement, body: HTMLBodyElement,
+    base: HTMLBaseElement,
     br: HTMLBRElement, button: HTMLButtonElement, canvas: HTMLCanvasElement,
     div: HTMLDivElement, form: HTMLFormElement, h1: HTMLHeadingElement,
     h2: HTMLHeadingElement, h3: HTMLHeadingElement, h4: HTMLHeadingElement,
@@ -2166,8 +2201,9 @@ var __HTML_INTERFACE_BY_TAG__ = {
     hr: HTMLHRElement, html: HTMLHtmlElement, iframe: HTMLIFrameElement,
     img: HTMLImageElement, input: HTMLInputElement, label: HTMLLabelElement,
     li: HTMLLIElement, link: HTMLLinkElement, meta: HTMLMetaElement,
-    ol: HTMLOListElement, p: HTMLParagraphElement, pre: HTMLPreElement,
+    ol: HTMLOListElement, option: HTMLOptionElement, p: HTMLParagraphElement, pre: HTMLPreElement,
     script: HTMLScriptElement, select: HTMLSelectElement, span: HTMLSpanElement,
+    source: HTMLSourceElement,
     style: HTMLStyleElement, table: HTMLTableElement, tbody: HTMLTableSectionElement,
     td: HTMLTableCellElement, textarea: HTMLTextAreaElement,
     th: HTMLTableCellElement, thead: HTMLTableSectionElement,
@@ -2180,6 +2216,282 @@ function __interface_for_tag__(tag) {
     if (tag === '#fragment') return DocumentFragment;
     return __HTML_INTERFACE_BY_TAG__[tag] || HTMLUnknownElement;
 }
+
+// ── Reflected HTML attributes ────────────────────────────────────────────────
+// Real pages read and write DOM properties such as `script.src`, `a.href`,
+// `form.action`, and `img.width`. These reflect their attributes, and URL
+// properties return an absolute URL resolved against document.baseURI.
+function __document_base_url__() {
+    try {
+        var base = __query_selector__(null, 'base[href]');
+        if (base) {
+            var href = base.getAttribute('href');
+            if (href !== null && href !== '') {
+                return new URL(href, __location_state__.href).href;
+            }
+        }
+    } catch (e) {}
+    return __location_state__.href;
+}
+function __resolve_document_url__(value) {
+    if (value === null || value === undefined || value === '') return '';
+    var text = String(value);
+    try {
+        return new URL(text, __document_base_url__()).href;
+    } catch (e) {
+        return text;
+    }
+}
+function __def_reflect__(proto, name, attr, kind, fallback) {
+    Object.defineProperty(proto, name, {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+            var value = this.getAttribute(attr);
+            if (value === null) return fallback;
+            if (kind === 'bool') return true;
+            if (kind === 'long') {
+                var n = parseInt(value, 10);
+                return isNaN(n) ? fallback : n;
+            }
+            if (kind === 'double') {
+                var d = parseFloat(value);
+                return isNaN(d) ? fallback : d;
+            }
+            return value;
+        },
+        set: function (value) {
+            if (kind === 'bool') {
+                if (value) this.setAttribute(attr, '');
+                else this.removeAttribute(attr);
+                return;
+            }
+            if (value === null || value === undefined) {
+                this.removeAttribute(attr);
+                return;
+            }
+            this.setAttribute(attr, String(value));
+        }
+    });
+}
+function __def_url_prop__(proto, name, attr, fallback) {
+    Object.defineProperty(proto, name, {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+            var value = this.getAttribute(attr);
+            if (value === null) return fallback;
+            return __resolve_document_url__(value);
+        },
+        set: function (value) {
+            if (value === null || value === undefined) this.removeAttribute(attr);
+            else this.setAttribute(attr, String(value));
+        }
+    });
+}
+function __def_reflect_many__(proto, kind, entries) {
+    for (var i = 0; i < entries.length; i++) {
+        __def_reflect__(proto, entries[i][0], entries[i][1] || entries[i][0], kind, entries[i][2]);
+    }
+}
+function __def_url_many__(proto, entries) {
+    for (var i = 0; i < entries.length; i++) {
+        __def_url_prop__(proto, entries[i][0], entries[i][1] || entries[i][0], entries[i][2]);
+    }
+}
+
+// Generic HTMLElement attributes.
+__def_reflect_many__(HTMLElement.prototype, 'string', [
+    ['title'], ['lang'], ['dir'], ['accessKey'], ['role']
+]);
+__def_reflect_many__(HTMLElement.prototype, 'bool', [
+    ['draggable'], ['spellcheck'], ['translate'], ['inert'], ['autofocus']
+]);
+Object.defineProperty(HTMLElement.prototype, 'tabIndex', {
+    configurable: true, enumerable: true,
+    get: function () {
+        var value = this.getAttribute('tabindex');
+        if (value === null) return this.hasAttribute('href') ? 0 : -1;
+        var n = parseInt(value, 10);
+        return isNaN(n) ? -1 : n;
+    },
+    set: function (value) { this.setAttribute('tabindex', String(parseInt(value, 10) || 0)); }
+});
+
+__def_url_many__(HTMLScriptElement.prototype, [['src']]);
+__def_reflect_many__(HTMLScriptElement.prototype, 'string', [
+    ['charset'], ['crossOrigin', 'crossorigin'], ['integrity'], ['nonce'],
+    ['referrerPolicy', 'referrerpolicy'], ['event'], ['htmlFor', 'for']
+]);
+__def_reflect_many__(HTMLScriptElement.prototype, 'bool', [['async'], ['defer'], ['noModule', 'nomodule']]);
+Object.defineProperty(HTMLScriptElement.prototype, 'text', {
+    configurable: true, enumerable: true,
+    get: function () { return this.textContent; },
+    set: function (value) { this.textContent = String(value); }
+});
+
+__def_url_many__(HTMLAnchorElement.prototype, [['href']]);
+__def_reflect_many__(HTMLAnchorElement.prototype, 'string', [
+    ['target'], ['rel'], ['download'], ['hreflang'], ['type'],
+    ['referrerPolicy', 'referrerpolicy'], ['ping']
+]);
+Object.defineProperty(HTMLAnchorElement.prototype, 'text', {
+    configurable: true, enumerable: true,
+    get: function () { return this.textContent; },
+    set: function (value) { this.textContent = String(value); }
+});
+['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'].forEach(function (part) {
+    Object.defineProperty(HTMLAnchorElement.prototype, part, {
+        configurable: true, enumerable: true,
+        get: function () {
+            var raw = this.getAttribute('href');
+            if (raw === null) return part === 'origin' ? __location_state__.origin : '';
+            try { return new URL(raw, __document_base_url__())[part]; } catch (e) { return ''; }
+        }
+    });
+});
+
+__def_url_many__(HTMLImageElement.prototype, [['src']]);
+__def_reflect_many__(HTMLImageElement.prototype, 'string', [
+    ['alt', 'alt', ''], ['srcset', 'srcset', ''], ['sizes', 'sizes', ''],
+    ['crossOrigin', 'crossorigin', ''], ['loading', 'loading', ''],
+    ['decoding', 'decoding', ''], ['useMap', 'usemap', ''],
+    ['referrerPolicy', 'referrerpolicy', '']
+]);
+__def_reflect_many__(HTMLImageElement.prototype, 'bool', [['isMap', 'ismap']]);
+__def_reflect_many__(HTMLImageElement.prototype, 'long', [['width', 'width', 0], ['height', 'height', 0]]);
+Object.defineProperties(HTMLImageElement.prototype, {
+    currentSrc: { configurable: true, enumerable: true, get: function () {
+        var raw = this.getAttribute('src');
+        return raw === null ? '' : __resolve_document_url__(raw);
+    } },
+    complete: { configurable: true, enumerable: true, get: function () {
+        return this._complete !== false;
+    } },
+    naturalWidth: { configurable: true, enumerable: true, get: function () { return this.width; } },
+    naturalHeight: { configurable: true, enumerable: true, get: function () { return this.height; } },
+    decode: { configurable: true, enumerable: true, value: function () { return Promise.resolve(); } }
+});
+
+__def_url_many__(HTMLLinkElement.prototype, [['href']]);
+__def_reflect_many__(HTMLLinkElement.prototype, 'string', [
+    ['rel'], ['type'], ['media'], ['as'], ['crossOrigin', 'crossorigin'],
+    ['integrity'], ['referrerPolicy', 'referrerpolicy'], ['sizes']
+]);
+__def_reflect_many__(HTMLLinkElement.prototype, 'bool', [['disabled']]);
+
+__def_url_many__(HTMLIFrameElement.prototype, [['src']]);
+__def_reflect_many__(HTMLIFrameElement.prototype, 'string', [
+    ['srcdoc'], ['name'], ['width'], ['height'], ['allow'],
+    ['referrerPolicy', 'referrerpolicy'], ['loading'], ['title']
+]);
+__def_reflect_many__(HTMLIFrameElement.prototype, 'bool', [['allowFullscreen', 'allowfullscreen']]);
+Object.defineProperties(HTMLIFrameElement.prototype, {
+    contentWindow: { configurable: true, enumerable: true, get: function () { return null; } },
+    contentDocument: { configurable: true, enumerable: true, get: function () { return null; } }
+});
+
+__def_reflect_many__(HTMLFormElement.prototype, 'string', [
+    ['method', 'method', 'get'], ['enctype', 'enctype', 'application/x-www-form-urlencoded'],
+    ['target', 'target', ''], ['acceptCharset', 'accept-charset', ''], ['name', 'name', '']
+]);
+__def_reflect_many__(HTMLFormElement.prototype, 'bool', [['noValidate', 'novalidate']]);
+Object.defineProperty(HTMLFormElement.prototype, 'action', {
+    configurable: true, enumerable: true,
+    get: function () {
+        var raw = this.getAttribute('action');
+        return raw === null ? __document_base_url__() : __resolve_document_url__(raw);
+    },
+    set: function (value) { this.setAttribute('action', String(value)); }
+});
+
+__def_url_many__(HTMLInputElement.prototype, [['src'], ['formAction', 'formaction']]);
+__def_reflect_many__(HTMLInputElement.prototype, 'string', [
+    ['alt', 'alt', ''], ['placeholder', 'placeholder', ''],
+    ['pattern', 'pattern', ''], ['min', 'min', ''], ['max', 'max', ''],
+    ['step', 'step', ''], ['accept', 'accept', ''], ['autocomplete', 'autocomplete', ''],
+    ['formMethod', 'formmethod', ''], ['formEnctype', 'formenctype', ''],
+    ['formTarget', 'formtarget', '']
+]);
+__def_reflect_many__(HTMLInputElement.prototype, 'bool', [
+    ['readOnly', 'readonly'], ['required'], ['multiple'], ['formNoValidate', 'formnovalidate']
+]);
+__def_reflect_many__(HTMLInputElement.prototype, 'long', [
+    ['minLength', 'minlength', -1], ['maxLength', 'maxlength', -1], ['size', 'size', 20]
+]);
+
+__def_reflect_many__(HTMLTextAreaElement.prototype, 'string', [
+    ['placeholder', 'placeholder', ''], ['wrap', 'wrap', 'soft'],
+    ['autocomplete', 'autocomplete', '']
+]);
+__def_reflect_many__(HTMLTextAreaElement.prototype, 'bool', [['readOnly', 'readonly'], ['required']]);
+__def_reflect_many__(HTMLTextAreaElement.prototype, 'long', [
+    ['rows', 'rows', 2], ['cols', 'cols', 20],
+    ['minLength', 'minlength', -1], ['maxLength', 'maxlength', -1]
+]);
+
+__def_url_many__(HTMLButtonElement.prototype, [['formAction', 'formaction']]);
+__def_reflect_many__(HTMLButtonElement.prototype, 'string', [
+    ['value', 'value', ''], ['formMethod', 'formmethod', ''],
+    ['formEnctype', 'formenctype', ''], ['formTarget', 'formtarget', '']
+]);
+__def_reflect_many__(HTMLButtonElement.prototype, 'bool', [['formNoValidate', 'formnovalidate']]);
+
+__def_url_many__(HTMLMediaElement.prototype, [['src'], ['poster']]);
+__def_reflect_many__(HTMLMediaElement.prototype, 'string', [
+    ['preload', 'preload', 'auto'], ['crossOrigin', 'crossorigin', '']
+]);
+__def_reflect_many__(HTMLMediaElement.prototype, 'bool', [
+    ['autoplay'], ['loop'], ['controls'], ['defaultMuted', 'muted'], ['playsInline', 'playsinline']
+]);
+__def_reflect_many__(HTMLMediaElement.prototype, 'double', [['volume', 'volume', 1], ['playbackRate', 'playbackrate', 1]]);
+Object.defineProperties(HTMLMediaElement.prototype, {
+    paused: { configurable: true, enumerable: true, get: function () { return this._paused !== false; } },
+    muted: {
+        configurable: true, enumerable: true,
+        get: function () { return this._muted !== null && this._muted !== undefined ? !!this._muted : this.hasAttribute('muted'); },
+        set: function (value) { this._muted = !!value; }
+    },
+    ended: { configurable: true, enumerable: true, get: function () { return false; } },
+    readyState: { configurable: true, enumerable: true, get: function () { return 0; } },
+    networkState: { configurable: true, enumerable: true, get: function () { return 0; } },
+    duration: { configurable: true, enumerable: true, get: function () { return NaN; } },
+    currentTime: {
+        configurable: true, enumerable: true,
+        get: function () { return this._currentTime || 0; },
+        set: function (value) { this._currentTime = Number(value) || 0; }
+    },
+    currentSrc: { configurable: true, enumerable: true, get: function () {
+        var raw = this.getAttribute('src');
+        return raw === null ? '' : __resolve_document_url__(raw);
+    } }
+});
+HTMLMediaElement.prototype.play = function () { this._paused = false; return Promise.resolve(); };
+HTMLMediaElement.prototype.pause = function () { this._paused = true; };
+HTMLMediaElement.prototype.load = function () {};
+HTMLMediaElement.prototype.canPlayType = function () { return ''; };
+
+__def_url_many__(HTMLSourceElement.prototype, [['src']]);
+__def_reflect_many__(HTMLSourceElement.prototype, 'string', [
+    ['type'], ['srcset'], ['sizes'], ['media']
+]);
+
+__def_url_many__(HTMLBaseElement.prototype, [['href']]);
+__def_reflect_many__(HTMLBaseElement.prototype, 'string', [['target']]);
+
+__def_reflect_many__(HTMLMetaElement.prototype, 'string', [
+    ['name'], ['content'], ['httpEquiv', 'http-equiv'], ['charset'], ['media']
+]);
+
+__def_reflect_many__(HTMLLabelElement.prototype, 'string', [['htmlFor', 'for']]);
+
+__def_reflect_many__(HTMLOptionElement.prototype, 'string', [['label']]);
+__def_reflect_many__(HTMLOptionElement.prototype, 'bool', [['defaultSelected', 'selected'], ['disabled']]);
+Object.defineProperty(HTMLOptionElement.prototype, 'text', {
+    configurable: true, enumerable: true,
+    get: function () { return this.textContent; },
+    set: function (value) { this.textContent = String(value); }
+});
 
 function __option_is_selected__(opt) {
     if (opt._selected !== null) return !!opt._selected;
@@ -2373,6 +2685,20 @@ function __make_element_full__(tag, attrs, text) {
                             return names.indexOf(name) === -1 ? null : attrAt(names.indexOf(name));
                         };
                     }
+                    if (typeof Symbol !== 'undefined' && prop === Symbol.iterator) {
+                        return function () {
+                            var list = [];
+                            var count = Object.keys(owner._attrs).length;
+                            for (var i = 0; i < count; i++) list.push(attrAt(i));
+                            return list[Symbol.iterator]();
+                        };
+                    }
+                    if (prop === 'forEach') {
+                        return function (callback, thisArg) {
+                            var count = Object.keys(owner._attrs).length;
+                            for (var i = 0; i < count; i++) callback.call(thisArg, attrAt(i), i, owner.attributes);
+                        };
+                    }
                     if (typeof prop === 'string' && /^\d+$/.test(prop)) return attrAt(Number(prop));
                     return undefined;
                 },
@@ -2431,7 +2757,8 @@ function __make_element_full__(tag, attrs, text) {
             function tokens() {
                 return String(owner.getAttribute('rel') || '').split(/\s+/).filter(Boolean);
             }
-            return {
+            return (function () {
+                var result = {
                 get length() { return tokens().length; },
                 item: function (index) { return tokens()[index] || null; },
                 contains: function (token) { return tokens().indexOf(String(token)) !== -1; },
@@ -2465,8 +2792,18 @@ function __make_element_full__(tag, attrs, text) {
                     else if (!want && has) this.remove(token);
                     return want;
                 },
+                forEach: function (callback, thisArg) {
+                    var list = tokens();
+                    for (var i = 0; i < list.length; i++) callback.call(thisArg, list[i], i, this);
+                },
+                entries: function () { return tokens().entries(); },
+                keys: function () { return tokens().keys(); },
+                values: function () { return tokens().values(); },
                 toString: function () { return tokens().join(' '); }
-            };
+                };
+                if (typeof Symbol !== 'undefined' && Symbol.iterator) result[Symbol.iterator] = result.values;
+                return result;
+            })();
         },
         get id() { return this.getAttribute('id') || ''; },
         set id(v) { this.setAttribute('id', v); },
@@ -2781,8 +3118,43 @@ function __make_element_full__(tag, attrs, text) {
                     },
                     item: function (i) { return this._get()[i] || null; },
                     get length() { return this._get().length; },
+                    forEach: function (callback, thisArg) {
+                        var list = this._get();
+                        for (var i = 0; i < list.length; i++) {
+                            callback.call(thisArg, list[i], i, self);
+                        }
+                    },
+                    entries: function () { return this._get().entries(); },
+                    keys: function () { return this._get().keys(); },
+                    values: function () { return this._get().values(); },
                     toString: function () { return this._get().join(' '); }
                 };
+                if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+                    this._class_list[Symbol.iterator] = this._class_list.values;
+                }
+                Object.defineProperty(this._class_list, 'value', {
+                    configurable: true,
+                    get: function () { return self.getAttribute('class') || ''; },
+                    set: function (v) { self.setAttribute('class', String(v)); }
+                });
+                if (typeof Proxy !== 'undefined') {
+                    var target = this._class_list;
+                    this._class_list = new Proxy(target, {
+                        get: function (t, prop) {
+                            if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+                                var list = (self.getAttribute('class') || '').split(/\s+/).filter(Boolean);
+                                return list[Number(prop)];
+                            }
+                            return t[prop];
+                        },
+                        has: function (t, prop) {
+                            if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+                                return Number(prop) < (self.getAttribute('class') || '').split(/\s+/).filter(Boolean).length;
+                            }
+                            return prop in t;
+                        }
+                    });
+                }
             }
             return this._class_list;
         },
@@ -3355,8 +3727,82 @@ function __call_custom__(el, name, arg1, arg2, arg3) {
         }
     }
 }
+// Runtime-inserted scripts (webpack chunk loading, third-party tags) run when
+// they become connected. Parsed scripts are pre-marked in the bootstrap and are
+// executed by the pipeline, so they never re-run here.
+function __script_finish__(node, ok, error) {
+    node._script_started = true;
+    if (!ok && typeof __console_log__ === 'function') {
+        __console_log__('[script load error] ' + (node.getAttribute('src') || '(inline)')
+            + (error ? ': ' + error : ''));
+    }
+    __dispatch_event__(node, new Event(ok ? 'load' : 'error', { bubbles: false }));
+}
+function __maybe_execute_script__(node) {
+    if (!node || node._tag !== 'script' || node._script_started) return;
+    if (!__node_is_connected__(node)) return;
+    node._script_started = true;
+    var src = node.getAttribute('src');
+    var type = String(node.getAttribute('type') || '').trim().toLowerCase();
+    if (src === null || src === '') {
+        var code = node.textContent;
+        if (code && code.trim()) {
+            try {
+                (0, eval)(code);
+            } catch (e) {
+                __script_finish__(node, false, e && e.message ? e.message : String(e));
+                return;
+            }
+        }
+        __script_finish__(node, true);
+        return;
+    }
+    var url = __resolve_document_url__(src);
+    if (type === 'module') {
+        import(url).then(function () {
+            __script_finish__(node, true);
+        }, function (e) {
+            __script_finish__(node, false, e && e.message ? e.message : String(e));
+        });
+        return;
+    }
+    if (typeof __native_load_script__ === 'function') {
+        __native_load_script__(url, function (ok, body) {
+            setTimeout(function () {
+                if (!ok) {
+                    __script_finish__(node, false, body);
+                    return;
+                }
+                try {
+                    (0, eval)(body);
+                } catch (e) {
+                    __script_finish__(node, false, e && e.message ? e.message : String(e));
+                    return;
+                }
+                __script_finish__(node, true);
+            }, 0);
+        });
+        return;
+    }
+    fetch(url, { credentials: 'same-origin' }).then(function (response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.text();
+    }).then(function (code) {
+        try {
+            (0, eval)(code);
+        } catch (e) {
+            __script_finish__(node, false, e && e.message ? e.message : String(e));
+            return;
+        }
+        __script_finish__(node, true);
+    }).catch(function (e) {
+        __script_finish__(node, false, e && e.message ? e.message : String(e));
+    });
+}
+
 function __notify_connected__(node) {
     if (!node) return;
+    if (node._tag === 'script') __maybe_execute_script__(node);
     if (node._upgraded && !node._connected && __node_is_connected__(node)) {
         node._connected = true;
         __call_custom__(node, 'connectedCallback');
@@ -3649,6 +4095,160 @@ MutationObserver.prototype._deliver = function () {
     }
 };
 
+// ── IntersectionObserver / ResizeObserver (viewport is the whole layout) ─────
+function __observer_entry__(target, ratio) {
+    var rect = {
+        x: 0, y: 0, top: 0, left: 0, right: 1200, bottom: 800,
+        width: 1200, height: 800, toJSON: function () { return this; }
+    };
+    return {
+        target: target,
+        isIntersecting: ratio > 0,
+        intersectionRatio: ratio,
+        boundingClientRect: rect,
+        intersectionRect: rect,
+        rootBounds: rect,
+        contentRect: rect,
+        time: (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0
+    };
+}
+
+function IntersectionObserver(callback, options) {
+    if (!(this instanceof IntersectionObserver)) return new IntersectionObserver(callback, options);
+    if (typeof callback !== 'function') throw new TypeError('IntersectionObserver callback must be a function');
+    this._callback = callback;
+    this._options = options || {};
+    this._targets = [];
+    this._scheduled = false;
+}
+IntersectionObserver.prototype.observe = function (target) {
+    if (!target) return;
+    if (this._targets.indexOf(target) === -1) this._targets.push(target);
+    this._schedule();
+};
+IntersectionObserver.prototype.unobserve = function (target) {
+    var idx = this._targets.indexOf(target);
+    if (idx !== -1) this._targets.splice(idx, 1);
+};
+IntersectionObserver.prototype.disconnect = function () { this._targets = []; };
+IntersectionObserver.prototype.takeRecords = function () { return []; };
+IntersectionObserver.prototype._schedule = function () {
+    if (this._scheduled) return;
+    this._scheduled = true;
+    var self = this;
+    setTimeout(function () {
+        self._scheduled = false;
+        if (!self._targets.length) return;
+        var entries = [];
+        for (var i = 0; i < self._targets.length; i++) {
+            entries.push(__observer_entry__(self._targets[i], 1));
+        }
+        try { self._callback.call(self, entries, self); } catch (e) {
+            if (typeof __console_log__ === 'function') __console_log__('[intersection observer error] ' + e);
+        }
+    }, 0);
+};
+
+function ResizeObserver(callback) {
+    if (!(this instanceof ResizeObserver)) return new ResizeObserver(callback);
+    if (typeof callback !== 'function') throw new TypeError('ResizeObserver callback must be a function');
+    this._callback = callback;
+    this._targets = [];
+    this._scheduled = false;
+}
+ResizeObserver.prototype.observe = function (target) {
+    if (!target) return;
+    if (this._targets.indexOf(target) === -1) this._targets.push(target);
+    this._schedule();
+};
+ResizeObserver.prototype.unobserve = function (target) {
+    var idx = this._targets.indexOf(target);
+    if (idx !== -1) this._targets.splice(idx, 1);
+};
+ResizeObserver.prototype.disconnect = function () { this._targets = []; };
+ResizeObserver.prototype._schedule = function () {
+    if (this._scheduled) return;
+    this._scheduled = true;
+    var self = this;
+    setTimeout(function () {
+        self._scheduled = false;
+        if (!self._targets.length) return;
+        var entries = [];
+        for (var i = 0; i < self._targets.length; i++) {
+            entries.push(__observer_entry__(self._targets[i], 1));
+        }
+        try { self._callback.call(self, entries, self); } catch (e) {
+            if (typeof __console_log__ === 'function') __console_log__('[resize observer error] ' + e);
+        }
+    }, 0);
+};
+
+// ── DOMParser ───────────────────────────────────────────────────────────────
+function __make_parsed_document__(markup) {
+    var fragment = __parse_html_fragment__(String(markup));
+    var doc = __make_element__('html', {}, '');
+    Object.setPrototypeOf(doc, HTMLDocument.prototype);
+    doc._tag = '#document';
+    doc._children = [];
+    doc._parent = null;
+    Object.defineProperty(doc, 'nodeType', { configurable: true, value: 9 });
+    Object.defineProperty(doc, 'nodeName', { configurable: true, value: '#document' });
+    var root = null;
+    var children = fragment._children.slice();
+    for (var i = 0; i < children.length; i++) {
+        if (children[i] && children[i]._tag === 'html') { root = children[i]; break; }
+    }
+    if (!root) {
+        root = __make_element__('html', {}, '');
+        for (var j = 0; j < children.length; j++) {
+            children[j]._parent = root;
+            root._children.push(children[j]);
+        }
+    }
+    root._parent = doc;
+    doc._children.push(root);
+    var head = null;
+    var body = null;
+    for (var k = 0; k < root._children.length; k++) {
+        if (root._children[k]._tag === 'head') head = root._children[k];
+        if (root._children[k]._tag === 'body') body = root._children[k];
+    }
+    if (!head) { head = __make_element__('head', {}, ''); head._parent = root; root._children.unshift(head); }
+    if (!body) { body = __make_element__('body', {}, ''); body._parent = root; root._children.push(body); }
+    Object.defineProperties(doc, {
+        documentElement: { configurable: true, value: root },
+        head: { configurable: true, value: head },
+        body: { configurable: true, value: body },
+        URL: { configurable: true, value: __location_state__.href },
+        baseURI: { configurable: true, get: function () { return __document_base_url__(); } },
+        querySelector: { configurable: true, value: function (sel) { return __query_selector__(doc, sel); } },
+        querySelectorAll: { configurable: true, value: function (sel) { return __query_selector_all__(doc, sel); } },
+        getElementById: { configurable: true, value: function (id) {
+            id = String(id);
+            function find(node) {
+                if (!node) return null;
+                if (node._tag && node._tag !== '#text' && node._tag !== '#comment'
+                    && node.getAttribute && node.getAttribute('id') === id) return node;
+                for (var i = 0; i < (node._children || []).length; i++) {
+                    var found = find(node._children[i]);
+                    if (found) return found;
+                }
+                return null;
+            }
+            return find(doc);
+        } },
+        createElement: { configurable: true, value: function (tag) { return __make_element__(tag, {}, ''); } },
+        createTextNode: { configurable: true, value: function (text) { return __make_text_node__(text); } }
+    });
+    return doc;
+}
+function DOMParser() {
+    if (!(this instanceof DOMParser)) return new DOMParser();
+}
+DOMParser.prototype.parseFromString = function (markup, _type) {
+    return __make_parsed_document__(markup);
+};
+
 function __get_element_by_id__(id) {
     id = String(id);
     for (var i = 0; i < __created_elements__.length; i++) {
@@ -3749,7 +4349,10 @@ if (!__head__) __head__ = __make_element__('head', {}, '');
 // ── document.currentScript tracking ─────────────────────────────────────────
 var __script_elements__ = [];
 for (var __si = 0; __si < __nodes__.length; __si++) {
-    if (__nodes__[__si]._tag === 'script') __script_elements__.push(__nodes__[__si]);
+    if (__nodes__[__si]._tag === 'script') {
+        __nodes__[__si]._script_started = true;
+        __script_elements__.push(__nodes__[__si]);
+    }
 }
 var __current_script_element__ = null;
 var __script_cursor__ = 0;
@@ -4905,6 +5508,16 @@ var document = {
     },
     get currentScript() { return __current_script_element__; },
     get activeElement() { return __active_element__ || __body__; },
+    get baseURI() { return __document_base_url__(); },
+    get URL() { return __location_state__.href; },
+    get documentURI() { return __location_state__.href; },
+    get referrer() { return ''; },
+    get domain() { return __location_state__.hostname; },
+    get compatMode() { return 'CSS1Compat'; },
+    get characterSet() { return 'UTF-8'; },
+    get charset() { return 'UTF-8'; },
+    get inputEncoding() { return 'UTF-8'; },
+    get contentType() { return 'text/html'; },
     get title() {
         var t = __query_selector__(null, 'title');
         return t ? t.textContent : '';
@@ -5119,21 +5732,79 @@ var location = {
 };
 var navigator = {
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 NOC/0.1',
+    appName: 'Netscape',
+    appCodeName: 'Mozilla',
+    appVersion: '5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    product: 'Gecko',
+    vendor: '',
+    vendorSub: '',
     language: 'en-US',
     languages: ['en-US', 'en'],
     platform: 'Win32',
-    vendor: '',
     onLine: true,
     cookieEnabled: true,
     hardwareConcurrency: 4,
+    deviceMemory: 8,
     maxTouchPoints: 0,
     webdriver: false,
+    doNotTrack: null,
+    pdfViewerEnabled: true,
+    plugins: [],
+    mimeTypes: [],
+    userAgentData: {
+        brands: [
+            { brand: 'Chromium', version: '124' },
+            { brand: 'Google Chrome', version: '124' },
+            { brand: 'Not-A.Brand', version: '99' }
+        ],
+        mobile: false,
+        platform: 'Windows',
+        getHighEntropyValues: function () { return Promise.resolve({}); },
+        toJSON: function () { return { brands: this.brands, mobile: this.mobile, platform: this.platform }; }
+    },
+    connection: {
+        effectiveType: '4g',
+        downlink: 10,
+        rtt: 50,
+        saveData: false,
+        addEventListener: function () {},
+        removeEventListener: function () {}
+    },
     clipboard: {
         writeText: function () { return Promise.resolve(); },
         readText: function () { return Promise.resolve(''); }
     },
     sendBeacon: function () { return true; }
 };
+[
+    ['self', globalThis], ['top', globalThis], ['parent', globalThis],
+    ['frames', globalThis], ['name', '']
+].forEach(function (entry) {
+    try {
+        Object.defineProperty(globalThis, entry[0], {
+            configurable: true, writable: true, value: entry[1]
+        });
+    } catch (e) {}
+});
+
+// Some desktop-host bundles (ChatGPT's Codex build) call an optional host
+// bridge method, `appInfo.getLocaleInfo()`, that the web build does not
+// implement. Without it the app's error boundary renders "hit a snag". Provide
+// a non-enumerable locale fallback on the prototype so the bridge sees a
+// callable method without changing object key enumeration.
+if (typeof Object.prototype.getLocaleInfo !== 'function') {
+    try {
+        Object.defineProperty(Object.prototype, 'getLocaleInfo', {
+            configurable: true,
+            writable: true,
+            enumerable: false,
+            value: function () {
+                var language = (typeof navigator !== 'undefined' && navigator.language) || 'en-US';
+                return { locale: language, language: language };
+            }
+        });
+    } catch (e) {}
+}
 // ── Minimal Range / Selection ───────────────────────────────────────────────
 // Enough for programmatic selection and getSelection().toString(). No UI.
 function Range() {
@@ -5404,6 +6075,14 @@ var sessionStorage = {
     get length() { return Object.keys(this._data).length; }
 };
 
+// Browser timing APIs accept a missing delay. The native bridge is strict
+// about arity, so these wrappers normalise the call before it crosses the FFI.
+function setTimeout(callback, delay) {
+    return __native_set_timeout__(callback, delay === undefined || delay === null ? 0 : delay);
+}
+function setInterval(callback, delay) {
+    return __native_set_interval__(callback, delay === undefined || delay === null ? 0 : delay);
+}
 function requestAnimationFrame(cb) { return setTimeout(cb, 16); }
 function cancelAnimationFrame(id) { clearTimeout(id); }
 function addEventListener(type, fn, options) {
@@ -5733,7 +6412,18 @@ function __console_format_args__(args) {
     for (var i = 0; i < args.length; i++) {
         var arg = args[i];
         if (arg && typeof arg === 'object' && typeof arg.stack === 'string') {
-            parts.push(String(arg) + '\n' + arg.stack);
+            var text = String(arg) + '\n' + arg.stack;
+            if (arg.errors && typeof arg.errors.length === 'number') {
+                for (var j = 0; j < arg.errors.length; j++) {
+                    var inner = arg.errors[j];
+                    text += '\n[cause ' + (j + 1) + '] ' + String(inner)
+                        + (inner && inner.stack ? '\n' + inner.stack : '');
+                }
+            } else if (arg.cause) {
+                text += '\n[cause] ' + String(arg.cause)
+                    + (arg.cause.stack ? '\n' + arg.cause.stack : '');
+            }
+            parts.push(text);
         } else {
             try { parts.push(String(arg)); }
             catch (e) { parts.push('<unprintable>'); }
@@ -7493,6 +8183,10 @@ fn run_pipeline_inner_ext(
     mut driver: Option<&mut dyn InteractiveDriver>,
     settle_budget: Option<std::time::Duration>,
 ) -> anyhow::Result<(String, String, Option<String>)> {
+    // Timers/microtasks that run before `load` are startup work, not an
+    // interactive command. Give them the larger load budget; the guard is
+    // dropped once the load event has fired.
+    let initial_load_phase = InitialLoadPhaseGuard::enter();
     // Opt-in phase profiler: `NOC_TRACE_TIMING=1` separates parsing, script
     // fetch/eval, settle, module wait, readiness, and rendering. It is
     // diagnostic only and never changes behavior.
@@ -7752,11 +8446,11 @@ fn run_pipeline_inner_ext(
             {
                 let el_state = Rc::clone(&event_loop);
                 globals.set(
-                    "setTimeout",
+                    "__native_set_timeout__",
                     Function::new(
                         ctx.clone(),
-                        move |callback: Function<'_>, delay_ms: Opt<f64>| {
-                            let ms = delay_ms.0.unwrap_or(0.0).max(0.0) as u64;
+                        move |callback: Function<'_>, delay_ms: rquickjs::Value<'_>| {
+                            let ms = delay_ms.as_number().unwrap_or(0.0).max(0.0) as u64;
                             let due = Instant::now() + Duration::from_millis(ms);
                             let cb_ctx = callback.ctx().clone();
                             let persistent_cb = Persistent::save(&cb_ctx, callback);
@@ -7780,11 +8474,11 @@ fn run_pipeline_inner_ext(
             {
                 let el_state = Rc::clone(&event_loop);
                 globals.set(
-                    "setInterval",
+                    "__native_set_interval__",
                     Function::new(
                         ctx.clone(),
-                        move |callback: Function<'_>, delay_ms: Opt<f64>| {
-                            let ms = delay_ms.0.unwrap_or(0.0).max(0.0) as u64;
+                        move |callback: Function<'_>, delay_ms: rquickjs::Value<'_>| {
+                            let ms = delay_ms.as_number().unwrap_or(0.0).max(0.0) as u64;
                             let interval = Duration::from_millis(ms.max(1));
                             let due = Instant::now() + interval;
                             let cb_ctx = callback.ctx().clone();
@@ -7810,8 +8504,8 @@ fn run_pipeline_inner_ext(
                 let el_state = Rc::clone(&event_loop);
                 globals.set(
                     "clearTimeout",
-                    Function::new(ctx.clone(), move |id: Opt<usize>| {
-                        if let Some(target_id) = id.0 {
+                    Function::new(ctx.clone(), move |id: rquickjs::Value<'_>| {
+                        if let Some(target_id) = id.as_number().map(|n| n.max(0.0) as usize) {
                             let mut state = el_state.borrow_mut();
                             state.timers.retain(|t| t.id != target_id);
                             state.cancelled.insert(target_id);
@@ -7823,13 +8517,55 @@ fn run_pipeline_inner_ext(
                 let el_state = Rc::clone(&event_loop);
                 globals.set(
                     "clearInterval",
-                    Function::new(ctx.clone(), move |id: Opt<usize>| {
-                        if let Some(target_id) = id.0 {
+                    Function::new(ctx.clone(), move |id: rquickjs::Value<'_>| {
+                        if let Some(target_id) = id.as_number().map(|n| n.max(0.0) as usize) {
                             let mut state = el_state.borrow_mut();
                             state.timers.retain(|t| t.id != target_id);
                             state.cancelled.insert(target_id);
                         }
                     })?,
+                )?;
+            }
+
+            // Bridge: __native_load_script__(url, callback)
+            // Dynamic <script src> insertion must behave like a browser script:
+            // no CORS check, redirects followed, and the source cached. Fetching
+            // here (synchronously, like static script tags) avoids applying the
+            // fetch() CORS model to third-party scripts.
+            {
+                let client = script_client.clone();
+                globals.set(
+                    "__native_load_script__",
+                    Function::new(
+                        ctx.clone(),
+                        move |url: String, callback: Function<'_>| {
+                            let result: Result<String, String> =
+                                if let Some(cached) = module_cache_get(&url) {
+                                    Ok(cached)
+                                } else {
+                                    match client.get(&url).send() {
+                                        Ok(r) if r.status().is_success() => {
+                                            r.text().map_err(|e| e.to_string())
+                                        }
+                                        Ok(r) => Err(format!("HTTP {}", r.status())),
+                                        Err(e) => Err(e.to_string()),
+                                    }
+                                };
+                            match result {
+                                Ok(body) => {
+                                    module_cache_put(&url, &body);
+                                    let _ = callback
+                                        .call::<_, rquickjs::Value>((true, body));
+                                }
+                                Err(e) => {
+                                    let _ = callback.call::<_, rquickjs::Value>((
+                                        false,
+                                        e,
+                                    ));
+                                }
+                            }
+                        },
+                    )?,
                 )?;
             }
 
@@ -8907,7 +9643,11 @@ WebSocket.prototype.close = function (code, reason) {
                 extra_js.unwrap_or("")
             );
 
-            ctx.eval::<(), _>(bootstrap)?;
+            if let Err(error) = ctx.eval::<(), _>(bootstrap) {
+                let message = qjs_error_string(&ctx, error);
+                eprintln!("[bootstrap error] {message}");
+                return Err(anyhow::anyhow!("bootstrap failed: {message}"));
+            }
             phase!("bootstrap JS");
             {
                 let allowed: Vec<String> = std::env::var("NOC_ALLOWED_ORIGINS")
@@ -9064,6 +9804,7 @@ WebSocket.prototype.close = function (code, reason) {
                 "microtask",
             )?;
             phase!("load event");
+            drop(initial_load_phase);
 
             if let Some(driver) = driver {
                 let mut pump = || {

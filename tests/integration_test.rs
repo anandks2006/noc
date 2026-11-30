@@ -3794,3 +3794,133 @@ fn test_module_source_cache_survives_navigation() {
         "module should be fetched once across navigation: {counts:?}"
     );
 }
+
+// Appended after the existing suite: reflected URL attributes, runtime script
+// execution, DOMParser, and viewport observers. These cover the browser APIs
+// that real marketing/app bundles (about.google, ChatGPT) depend on.
+#[test]
+fn test_reflected_url_properties_and_base_uri() {
+    let html = r#"<html><head><base href="https://example.com/dir/"></head><body>
+        <a id="a" href="page?q=1">A</a>
+        <form id="f"></form>
+        <img id="i" src="pixel.png">
+        <div id="out">pending</div>
+        <script>
+            var out = [];
+            out.push(document.baseURI);
+            out.push(document.getElementById('a').href);
+            out.push(document.getElementById('a').pathname);
+            out.push(document.getElementById('f').action);
+            out.push(document.getElementById('i').src);
+            document.getElementById('out').textContent = out.join('|');
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.contains("https://example.com/dir/|https://example.com/dir/page?q=1|/dir/page|https://example.com/dir/|https://example.com/dir/pixel.png"),
+        "reflected URL properties were wrong: {output}"
+    );
+}
+
+#[test]
+fn test_runtime_inline_script_executes() {
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            var script = document.createElement('script');
+            script.textContent = "document.getElementById('out').textContent = 'inline-ran'";
+            document.head.appendChild(script);
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.contains("inline-ran"),
+        "runtime inline script did not execute: {output}"
+    );
+}
+
+#[test]
+fn test_set_timeout_without_delay_and_clear_undefined() {
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            clearTimeout(undefined);
+            clearInterval(undefined);
+            setTimeout(function () {
+                document.getElementById('out').textContent = 'zero-delay';
+            });
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.contains("zero-delay"),
+        "setTimeout without a delay should behave as 0 ms: {output}"
+    );
+}
+
+#[test]
+fn test_dom_parser_and_viewport_observers() {
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            var doc = new DOMParser().parseFromString(
+                '<html><body><div id="x">parsed-text</div></body></html>',
+                'text/html'
+            );
+            var parsed = doc.getElementById('x').textContent;
+            var seen = [parsed];
+            var io = new IntersectionObserver(function (entries) {
+                seen.push('io:' + entries.length + ':' + entries[0].isIntersecting);
+                document.getElementById('out').textContent = seen.join('|');
+            });
+            io.observe(document.body);
+            var ro = new ResizeObserver(function (entries) {
+                seen.push('ro:' + entries.length);
+                document.getElementById('out').textContent = seen.join('|');
+            });
+            ro.observe(document.body);
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.contains("parsed-text") && output.contains("io:1:true") && output.contains("ro:1"),
+        "DOMParser/observers were incomplete: {output}"
+    );
+}
+
+#[test]
+fn test_class_list_is_indexable_and_iterable() {
+    let html = r#"<html><body>
+        <div id="el" class="alpha beta"></div>
+        <div id="out">pending</div>
+        <script>
+            var el = document.getElementById('el');
+            var spread = [...el.classList];
+            document.getElementById('out').textContent =
+                el.classList[0] + '|' + el.classList.length + '|' + spread.join(',');
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.contains("alpha|2|alpha,beta"),
+        "classList is not array-like/iterable: {output}"
+    );
+}
+
+#[test]
+fn test_runtime_external_script_executes_without_cors() {
+    let url = spawn_delayed_mock_server(
+        0,
+        "document.getElementById('out').textContent = 'external-ran';",
+    );
+    let html = format!(
+        "<html><body><div id=\"out\">pending</div><script>
+            var s = document.createElement('script');
+            s.src = '{}';
+            document.head.appendChild(s);
+        </script></body></html>",
+        url
+    );
+    let output = run_pipeline(&html).expect("pipeline failed");
+    assert!(
+        output.contains("external-ran"),
+        "runtime external script did not execute: {output}"
+    );
+}

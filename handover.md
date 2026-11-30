@@ -183,6 +183,28 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
 - **Incremental snapshots.** After `Loaded`, updates are `UiEvent::Patched`
   line diffs plus element lists only when they change. The TUI ignores
   out-of-order revisions.
+- **Reflected HTML attributes and base URLs.** `document.baseURI` is real and
+  `script.src`, `a.href`, `img.src`, `link.href`, `iframe.src`, `form.action`,
+  media `src/poster`, and common string/boolean attributes reflect their
+  attributes. These fixed gtm.js's `new URL(document.currentScript.src)` and
+  webpack's publicPath detection on about.google.
+- **Runtime script execution.** Appending a `<script>` after parse now runs it:
+  inline scripts synchronously, classic external scripts through
+  `__native_load_script__` (a no-CORS blocking fetch followed by deferred eval
+  and a `load`/`error` event), and module scripts through dynamic `import()`.
+  Parsed scripts are pre-marked so they never run twice. This is what
+  rspack/webpack chunk loading and third-party tags need.
+- **Timers.** `setTimeout(fn)`/`setInterval(fn)` default to 0 ms; clearing an
+  undefined timer is a no-op; timers/microtasks before `load` use the load
+  budget. The native timer bridge is `__native_set_timeout__`/
+  `__native_set_interval__`; JS wrappers provide browser arity semantics.
+- **New DOM surfaces.** `DOMParser`, `IntersectionObserver`,
+  `ResizeObserver`, indexable/iterable `classList`/`relList`/`attributes`,
+  `navigator.userAgentData`/`connection`, and `window.self/top/parent/frames`.
+- **ChatGPT host shim.** A non-enumerable `Object.prototype.getLocaleInfo`
+  fallback supplies `{locale, language}` for the Codex-shaped bundle's missing
+  browser-host method. It removes the rejection, but ChatGPT still renders no
+  visible text and is not functional.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.

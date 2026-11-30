@@ -246,6 +246,31 @@ blocker is the desktop host bridge, not the time budget.
 Bytecode caching was attempted and removed: rquickjs 0.15 cannot write a
 declared-but-unevaluated module, and QuickJS rejects writing evaluated modules.
 
+### Session 41 browser-compatibility notes
+
+- **Runtime script execution is synchronous at the fetch boundary.**
+  Appended classic scripts are fetched through the blocking client before the
+  `load` event is queued. This avoids applying fetch CORS to third-party
+  scripts, but a slow script blocks the page worker. Module scripts use dynamic
+  `import()` and the normal module loader.
+- **Dynamic script policy.** The script loader currently follows the shared
+  HTTP client/redirect policy; it does not apply the `NOC_ALLOWED_ORIGINS`
+  origin allowlist. Static scripts have the same existing behavior.
+- **`appInfo.getLocaleInfo` is a compatibility shim.** ChatGPT's Codex-shaped
+  bundle expects a desktop host method that its browser host lacks. A
+  non-enumerable fallback is installed on `Object.prototype` returning the
+  navigator locale. It removes the rejection, but ChatGPT still renders no
+  visible app text in this environment; do not treat it as functional.
+- **Reflected attributes are a practical subset.** URL reflection, form/input
+  string and boolean attributes, media state, meta, and link/script attributes
+  are covered. Not every IDL attribute or validation behavior is implemented.
+- **Observers are real but coarse.** IntersectionObserver reports every target
+  as fully intersecting; ResizeObserver reports the viewport-sized box. They
+  unblock reveal-on-scroll code but do not model actual geometry.
+- **Initial-load timer budget.** Timers/microtasks before `load` use
+  `NOC_LOAD_SCRIPT_BUDGET_MS`. This prevents startup work from tripping the 3 s
+  interactive budget, at the cost of a potentially long initial load.
+
 ## Other currently known gaps
 
 These were observed during the session-20/21 rechecks and are not fixed in this

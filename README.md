@@ -75,20 +75,32 @@ a single Rust binary with a text UI and hard, visible resource limits?
   and a bounded process-wide module/script source cache
   (`NOC_MODULE_CACHE_MB`, default 64). The cache is session-local; it is not an
   HTTP cache and does not persist.
-- Data-only DOM nodes with methods/getters installed once on prototypes, and
-  incremental line-patch snapshots (`UiEvent::Patched`) after the initial load.
+- Data-only DOM nodes with methods/getters installed once on prototypes,
+  reflected URL/attribute properties (`script.src`, `a.href`, `form.action`,
+  `document.baseURI`), `DOMParser`, `IntersectionObserver`/`ResizeObserver`,
+  and incremental line-patch snapshots (`UiEvent::Patched`) after the initial
+  load.
+- Runtime-inserted scripts execute: inline synchronously, classic external
+  scripts through a no-CORS script loader, module scripts through dynamic
+  `import()`. This unblocks webpack/rspack chunk loading and third-party tags.
+- Timers accept a missing delay (`setTimeout(fn)` = 0 ms) and startup timers
+  use the initial-load budget.
 - Unhandled promise rejections are logged; navigation drops the old page's
   timers and fetches with its context.
 - `NOC_TRACE_FETCH=1` logs outgoing `fetch` method/URL/status for debugging.
 - `NOC_TRACE_TIMING=1` profiles HTML parse, bootstrap, script/module fetch and
   eval, settle, module wait, load, and render phases.
 
-ChatGPT's bundles now reach **application execution**, and a cold load is much
-faster after the performance pass: ~0.9 s of synchronous scripts on Google,
-~10.6 s for ChatGPT (with prefetch), whose inline app module still fails on its
-desktop host bridge (`appInfo.getLocaleInfo is not a function`) and shows its
-own error page. That is progress, not parity: the target SPAs are still not
-functional end to end.
+ChatGPT's bundles now reach **application execution** and complete `load` with
+no JavaScript errors (~11.9 s with prefetch), but the served Codex-shaped app
+still renders no visible text in this environment. It is **not functional**.
+A locale fallback for its `appInfo.getLocaleInfo()` host bridge removes the
+specific rejection; the remaining blocker is app/host state, not a budget or
+parser failure. That is progress, not parity.
+
+Google's about.google now executes all six scripts without the earlier
+`Invalid URL`, webpack publicPath, `split`, or `substring` errors, and reaches
+`DOMContentLoaded` in ~4–7 s (network-dependent).
 
 Bytecode caching is **not implemented**: rquickjs 0.15 cannot write a declared
 module before evaluation and rejects writing an evaluated one. Source caching is
