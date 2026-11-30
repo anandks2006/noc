@@ -1769,13 +1769,22 @@ fn test_interactive_background_mutation_pushes_update_without_input() {
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     let mut saw_before = false;
     let mut saw_after = false;
+    let mut text = String::new();
     while Instant::now() < deadline && !(saw_before && saw_after) {
         match evt_rx.recv_timeout(std::time::Duration::from_millis(500)) {
             Ok(UiEvent::Loaded { snapshot, .. }) if snapshot.text.contains("before") => {
+                text = snapshot.text;
                 saw_before = true;
             }
             Ok(UiEvent::Updated { snapshot, .. }) if snapshot.text.contains("after") => {
+                text = snapshot.text;
                 saw_after = true;
+            }
+            Ok(UiEvent::Patched { text: patch, .. }) => {
+                text = patch.apply(&text);
+                if text.contains("after") {
+                    saw_after = true;
+                }
             }
             Ok(_) => {}
             Err(_) => {}
@@ -2123,14 +2132,28 @@ setTimeout(function () {
     use noc_spike::interactive::{Command, UiEvent};
     let mut before = String::new();
     let mut after: Option<String> = None;
+    let mut text = String::new();
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while Instant::now() < deadline && after.is_none() {
         match evt_rx.recv_timeout(std::time::Duration::from_millis(500)) {
-            Ok(UiEvent::Loaded { snapshot, .. }) => before = snapshot.text,
-            Ok(UiEvent::Preview { snapshot, .. }) if before.is_empty() => before = snapshot.text,
+            Ok(UiEvent::Loaded { snapshot, .. }) => {
+                text = snapshot.text.clone();
+                before = snapshot.text;
+            }
+            Ok(UiEvent::Preview { snapshot, .. }) if before.is_empty() => {
+                text = snapshot.text.clone();
+                before = snapshot.text;
+            }
             Ok(UiEvent::Updated { snapshot, .. }) => {
-                if !snapshot.text.contains("CLASSY_TEXT") && !snapshot.text.contains("STYLED_TEXT") {
-                    after = Some(snapshot.text);
+                text = snapshot.text;
+                if !text.contains("CLASSY_TEXT") && !text.contains("STYLED_TEXT") {
+                    after = Some(text.clone());
+                }
+            }
+            Ok(UiEvent::Patched { text: patch, .. }) => {
+                text = patch.apply(&text);
+                if !text.contains("CLASSY_TEXT") && !text.contains("STYLED_TEXT") {
+                    after = Some(text.clone());
                 }
             }
             Ok(_) => {}
@@ -3635,4 +3658,139 @@ fn test_css_selector_depth_is_and_not_and_siblings() {
     assert!(!visible.contains("hidden-is"), "{output}");
     assert!(!visible.contains("hidden-sibling"), "{output}");
     assert!(!visible.contains("hidden-attr"), "{output}");
+}
+
+#[test]
+fn test_module_prefetch_fetches_static_imports_in_parallel() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind prefetch server");
+    let addr = listener.local_addr().expect("prefetch addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let counts_for_thread = Arc::clone(&counts);
+    let active_for_thread = Arc::clone(&active);
+    let max_for_thread = Arc::clone(&max_active);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let counts = Arc::clone(&counts_for_thread);
+            let active = Arc::clone(&active_for_thread);
+            let max_active = Arc::clone(&max_for_thread);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                *counts.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                let (content_type, body) = if path == "/page.html" {
+                    (
+                        "text/html",
+                        "<!DOCTYPE html><html><body><script type=\"module\" src=\"/entry.js\"></script></body></html>".to_string(),
+                    )
+                } else if path == "/entry.js" {
+                    (
+                        "text/javascript",
+                        "import './m0.js'; import './m1.js'; import './m2.js'; import './m3.js'; import './m4.js'; import './m5.js'; document.body.innerText = 'modules-ok';".to_string(),
+                    )
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    ("text/javascript", format!("export const value = '{}';", path))
+                };
+                active.fetch_sub(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+
+    let started = Instant::now();
+    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
+        .expect("prefetch pipeline");
+    let elapsed = started.elapsed();
+    assert_eq!(output, "modules-ok");
+    assert!(
+        elapsed < std::time::Duration::from_millis(900),
+        "static imports look serial: {elapsed:?}"
+    );
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "expected concurrent module fetches"
+    );
+    let counts = counts.lock().unwrap();
+    for index in 0..6 {
+        let path = format!("/m{index}.js");
+        assert_eq!(counts.get(&path).copied().unwrap_or(0), 1, "{path} count");
+    }
+}
+
+#[test]
+fn test_module_source_cache_survives_navigation() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind module cache server");
+    let addr = listener.local_addr().expect("module cache addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let counts_for_thread = Arc::clone(&counts);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            *counts_for_thread.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+            let (content_type, body) = if path == "/mod.js" {
+                (
+                    "text/javascript",
+                    "document.body.innerText = 'cached-module';".to_string(),
+                )
+            } else {
+                (
+                    "text/html",
+                    "<!DOCTYPE html><html><body><script type=\"module\" src=\"/mod.js\"></script></body></html>".to_string(),
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    for page in ["/a.html", "/b.html"] {
+        let output = noc_spike::run_pipeline_from_url(&format!("{base}{page}"))
+            .expect("module cache page");
+        assert_eq!(output, "cached-module");
+    }
+    let counts = counts.lock().unwrap();
+    assert_eq!(
+        counts.get("/mod.js").copied().unwrap_or(0),
+        1,
+        "module should be fetched once across navigation: {counts:?}"
+    );
 }

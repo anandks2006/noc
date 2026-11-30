@@ -138,6 +138,10 @@ struct App {
     state: LoadState,
     /// Immutable line snapshot, shared with the Back stack in O(1).
     lines: Arc<[String]>,
+    /// Unwrapped text used to apply incremental patches.
+    raw_text: String,
+    /// Last applied patch revision (0 after a full snapshot).
+    revision: u64,
     elements: Vec<ElementInfo>,
     focus: usize,
     mode: Mode,
@@ -195,6 +199,8 @@ impl App {
             url,
             state,
             lines: Vec::new().into(),
+            raw_text: String::new(),
+            revision: 0,
             elements: Vec::new(),
             focus: 0,
             mode: Mode::Nav,
@@ -236,6 +242,8 @@ impl App {
             url: url.to_string(),
             state: LoadState::Done,
             lines: lines.into(),
+            raw_text: String::new(),
+            revision: 0,
             elements: Vec::new(),
             focus: 0,
             mode: Mode::Nav,
@@ -326,6 +334,7 @@ impl App {
     }
 
     fn set_snapshot(&mut self, snapshot: Snapshot) {
+        self.raw_text = snapshot.text.clone();
         self.lines = Self::lines_from_text(&snapshot.text).into();
         self.elements = snapshot.elements;
         self.layout_dirty = true;
@@ -340,6 +349,7 @@ impl App {
         if snapshot.text.is_empty() {
             return;
         }
+        self.raw_text = snapshot.text.clone();
         self.lines = Self::lines_from_text(&snapshot.text).into();
         self.layout_dirty = true;
         self.refresh_search();
@@ -547,6 +557,7 @@ impl App {
                         .min(self.elements.len().saturating_sub(1));
                     self.summary = None;
                     self.load_started = None;
+                    self.revision = 0;
                     self.needs_clear = true;
                     if !self.elements.is_empty() {
                         self.send(Command::Focus(self.focus + 1));
@@ -556,8 +567,35 @@ impl App {
                     snapshot, summary, ..
                 } => {
                     self.set_snapshot(snapshot);
+                    self.revision = 0;
                     self.summary = summary;
                     self.state = LoadState::Done;
+                }
+                UiEvent::Patched {
+                    revision,
+                    text,
+                    elements,
+                    summary,
+                    ..
+                } if revision == self.revision + 1 => {
+                    self.raw_text = text.apply(&self.raw_text);
+                    self.lines = Self::lines_from_text(&self.raw_text).into();
+                    if let Some(elements) = elements {
+                        self.elements = elements;
+                        if self.focus >= self.elements.len() {
+                            self.focus = self.elements.len().saturating_sub(1);
+                        }
+                    }
+                    self.revision = revision;
+                    self.summary = summary;
+                    self.state = LoadState::Done;
+                    self.layout_dirty = true;
+                    self.ensure_focus_visible();
+                    self.refresh_search();
+                }
+                UiEvent::Patched { .. } => {
+                    // Ordered IPC should make this unreachable; ignore a stale
+                    // patch rather than corrupting the current document.
                 }
                 UiEvent::Navigating(url) => {
                     if url != self.url {
@@ -568,6 +606,8 @@ impl App {
                     self.load_started = Some(Instant::now());
                     self.pending_focus = None;
                     self.lines = Vec::new().into();
+                    self.raw_text.clear();
+                    self.revision = 0;
                     self.layout_dirty = true;
                     self.elements.clear();
                     self.focus = 0;

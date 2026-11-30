@@ -40,13 +40,13 @@ Tracked gaps:
 | IX-8 | Form serialization covers urlencoded, multipart, and text/plain enctypes. Still missing: file inputs, image submit coordinates, and full submitter/formaction overrides |
 | IX-9 | Focus is keyboard-only; there is no mouse/terminal pointer hit-testing |
 | IX-10 | Interactive initial settle is capped at 2 s and each post-command pump at 30 ms; timers more than 100 ms away on load (30 ms after commands) stay pending (a responsiveness bound, not a separate engine) |
-| IX-11 | `b` back repaints a bounded in-memory page cache and then refetches/re-executes the page; there is no forward history, bfcache, or module-source cache, so the refreshed heavy page can still take seconds to load |
+| IX-11 | `b` back repaints a bounded in-memory page cache and then refetches/re-executes the page; external module/script **sources** are reused from the bounded in-memory `ModuleSourceCache` (`NOC_MODULE_CACHE_MB`, default 64), but there is no HTTP cache, disk persistence, bfcache, or forward history, so a heavy page can still take seconds to re-execute |
 | IX-12 | `UiEvent::Preview` paints static text before slow modules settle; preview elements are not interactive and activation/focus/back keys are ignored until the final `Loaded` snapshot |
 | IX-13 | The Back cache holds at most 6 entries / 4 MiB each / 12 MiB total; larger pages show the normal loading screen on Back instead of being cached |
-| IX-14 | Background re-render is coalesced to 80 ms and triggers only on `__dom_version__` changes (tree/attribute/`.style` writes). Layout/paint-only changes and mutations that never touch the mock DOM are not detected; very busy pages still push full snapshots. Element indices are positional, so a re-render that reorders controls can shift what a focused control refers to |
+| IX-14 | Background re-render is coalesced to 80 ms and triggers only on `__dom_version__` changes (tree/attribute/`.style` writes). Layout/paint-only changes and mutations that never touch the mock DOM are not detected. After `Loaded`, updates are sent as ordered line `TextPatch`es plus element lists only when they changed; a full text scan still computes each diff, and patches are JSON over IPC. Element indices are positional, so a re-render that reorders controls can shift what a focused control refers to |
 | IX-15 | Semantic rendering is text markers only (no bold). `<ol start>`/`value` are ignored (sibling count), table cells are flattened to one line (nested blocks in a cell lose structure), and controls inside cells are registered but cell text is collapsed |
 | IX-16 | External stylesheets are fetched for `media=all/screen` only; `@import`, media-query evaluation, CSP/SRI, and load-order fidelity are not implemented. Fetched sheets are appended after inline `<style>`, so later rules win selector ties. Caps: 16 sheets, 8 MiB total, 2 MiB each |
-| IX-17 | CSS support is still limited to `#id` / `.class` / `tag` / simple `tag#id.class` selectors; descendant/combinator/pseudo/attribute selectors and most properties are ignored |
+| IX-17 | CSS selector support includes type/class/id/universal/attribute, descendant/child/adjacent/general-sibling combinators, `:not/:is/:where`, structural and `of-type` pseudos, and nth-last variants. Still missing: layout properties/box model, inheritance and `!important`/origin cascade, media queries, pseudo-elements, `:hover`/`:focus` state, and `:has` |
 | IX-18 | QuickJS has a 512 MiB default heap cap (`NOC_JS_HEAP_MB`, `0` disables). Pages over the cap fail with a recoverable "page too heavy" error; a page that legitimately needs more must raise the limit. QuickJS reports allocation failure with an empty exception message, so some failures are classified by the formatted error text or ≥95% heap usage |
 | IX-19 | mimalloc is installed only in the `noc` binary; the library, `noc-spike` CLI, and test binaries use the system allocator |
 
@@ -111,7 +111,7 @@ Still missing:
 |---|---|
 | ISO-1 | One worker per page, no tab model yet; idle worker memory is not evicted |
 | ISO-2 | No OS sandbox beyond a Job Object/rlimits (no AppContainer, seccomp, or filesystem namespace) |
-| ISO-3 | IPC is JSON snapshots, not a binary protocol; large pages still copy full snapshots |
+| ISO-3 | IPC is JSON frames; after `Loaded`, text updates are line patches, but element lists and full snapshots are still copied whole and there is no binary protocol |
 | CO-1 | `SameSite` context is not modelled for cross-site subresource requests; CORS is not enforced |
 | CO-2 | `HttpOnly` is hidden from `document.cookie`, but server cookies are not isolated per profile or persisted across process restarts |
 | ST-1 | Storage and cookies are lost when NOC exits; there is no profile/disk lifecycle |
@@ -225,6 +225,26 @@ The earlier 20 s ChatGPT figure was mostly an unoptimized (-O0) QuickJS/dev
 build. The 15 s load budget is now a safety cap rather than the normal path.
 Remaining ChatGPT cost is ~5.5 s of serial module fetches plus app startup; the
 blocker is the desktop host bridge, not the time budget.
+
+### Session 40 re-measurement
+
+- **Google.com:** ~0.86 s synchronous scripts, ~1.1 s load event; search
+  interactive.
+- **ChatGPT:** parallel prefetch downloaded the 31-module graph in ~5.9–6.4 s
+  (8 or 16 threads; bandwidth-bound). Inline module #5 evaluation dropped to
+  ~3.9 s, synchronous scripts to ~10.6–11.1 s, load to ~12.7 s. The page still
+  fails at `appInfo.getLocaleInfo is not a function` and renders the app's
+  "hit a snag" screen — an app-level host bridge, not a performance budget
+  failure.
+- **Limits:** prefetch adds bandwidth for modules that may never run; the
+  source cache is process-local and ignores HTTP cache headers.
+- **DOM:** data-only nodes + prototype accessors reduce per-node allocation but
+  do not change the JS-authoritative DOM architecture.
+- **Snapshots:** line patches reduce per-update payload after `Loaded`, but the
+  diff still scans the full text and crosses IPC as JSON.
+
+Bytecode caching was attempted and removed: rquickjs 0.15 cannot write a
+declared-but-unevaluated module, and QuickJS rejects writing evaluated modules.
 
 ## Other currently known gaps
 

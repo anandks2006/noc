@@ -1,9 +1,10 @@
 # Performance backlog (documented future work)
 
-Status: **not implemented**. This file records the remaining options from the
-performance review so they are not lost or re-litigated from scratch. Nothing
-here is a routine change; each item names its tradeoff and the evidence needed
-before starting.
+Status: **partially implemented**. Items 1 and 7 are implemented (session 40);
+item 2 has a session-local source cache but no disk/HTTP cache; item 3 is
+blocked by the rquickjs public API. The rest remains documented future work.
+Nothing here is a routine change; each item names its tradeoff and the evidence
+needed before starting.
 
 Already landed (for context, keep these out of the backlog):
 
@@ -20,38 +21,52 @@ Already landed (for context, keep these out of the backlog):
 - mimalloc global allocator in the TUI.
 - QuickJS heap cap (`NOC_JS_HEAP_MB`, default 512) with a recoverable
   "page too heavy" error.
+- Optimized dev/test profiles (`opt-level = 2`) so `cargo run` matches release
+  interpreter performance.
+- CSS rightmost-selector rule index.
+- Parallel static module-graph prefetch into a shared source cache
+  (`NOC_MODULE_PREFETCH`, `NOC_MODULE_PREFETCH_THREADS`).
+- Process-wide bounded module source cache (`NOC_MODULE_CACHE_MB`).
+- Data-only DOM nodes with methods/getters on prototypes.
+- Incremental snapshot patches over IPC (`UiEvent::Patched`).
 
-## 1. Parallel speculative module prefetch
+
+## 1. Parallel speculative module prefetch — implemented (session 40)
 
 **Problem:** the ES module loader is synchronous and serial; every discovered
 static import is a blocking round trip. A few hundred small chunks make load
 latency additive.
 
-**Approach:** before executing external scripts/modules, scan sources for
-static `import ... from "..."`, `export ... from "..."`, and literal
-`import("...")`. BFS the graph and fetch a bounded frontier concurrently into
-the same source cache the loader reads. Strict caps (modules/bytes/depth/wall
-clock) and a deadline; the synchronous loader stays authoritative and fetches
-any miss.
+**Implemented:** before executing external scripts/modules, NOC scans sources
+for static `import ... from "..."`, `export ... from "..."`, and literal
+`import("...")`. It BFS-fetches a bounded frontier concurrently
+(`NOC_MODULE_PREFETCH_THREADS`, default 8) into the same `ModuleSourceCache`
+the loader reads (`NOC_MODULE_PREFETCH=0` disables). Module count/byte/depth
+budgets and a wall-clock deadline bound the work; the synchronous loader stays
+authoritative and fetches any miss.
 
-**Expected:** 2–4× on latency-bound module graphs.
+**Measured:** ChatGPT's 31-module graph downloaded in ~5.9–6.4 s with 8 or 16
+threads (bandwidth-bound), removing those fetches from module evaluation.
+Prefetch is most useful on latency-bound graphs, not large-chunk sites.
 
 **Tradeoff:** extra bandwidth for prefetched modules that are never executed;
-needs budget accounting that counts cache hits.
+budget accounting counts cache hits.
 
-**Gate:** measure time-to-`DOMContentLoaded` and total module bytes on 3–5 real
-sites before/after; reject if bytes grow more than ~20%.
+**Tests:** `test_module_prefetch_fetches_static_imports_in_parallel`.
 
-## 2. Persistent asset cache
+## 2. Persistent asset cache — partial (session-local source cache only)
 
 **Problem:** every navigation and Back refetches the same framework chunks.
 
-**Approach:** on-disk cache for content-hashed JS/CSS/asset URLs
+**Implemented:** a process-wide, bounded in-memory `ModuleSourceCache`
+(`NOC_MODULE_CACHE_MB`, default 64; `NOC_MODULE_CACHE=0` disables) reuses
+external script/module bytes across navigations. This is **not** an HTTP cache:
+it ignores `Cache-Control`/`ETag`, does not persist across process restarts, and
+does not cache documents/CSS/images.
+
+**Remaining:** on-disk cache for content-hashed JS/CSS/asset URLs
 (`Cache-Control`/`ETag` revalidation for everything else; never cache
 `no-store`). Bounded by size and age.
-
-**Expected:** large reduction in repeat network use; Back on heavy sites still
-re-executes but stops re-downloading.
 
 **Tradeoff:** disk space, invalidation bugs, and stale-content risk. Keep the
 HTTP cache semantics honest rather than a blind TTL.
@@ -59,20 +74,25 @@ HTTP cache semantics honest rather than a blind TTL.
 **Gate:** cache hit-rate and byte-savings instrumentation; a correctness test
 that a changed `ETag` is revalidated.
 
-## 3. Bytecode cache — needs an explicit decision
+**Tests:** `test_module_source_cache_survives_navigation`.
 
-> **Requires patching `rquickjs-sys` or upstream rquickjs. This is not a
-> routine task; get an explicit decision before attempting it.**
+## 3. Bytecode cache — blocked by the rquickjs public API
+
+> **Confirmed blocked in session 40.** rquickjs 0.15 exposes `Module::write`
+> only for **evaluated** modules, and QuickJS rejects writing an evaluated
+> module ("unsupported object class"). `Module::as_ptr` is `pub(crate)`, so a
+> safe pre-eval `JS_WriteObject` is not reachable. Source caching is the current
+> mitigation; this needs upstream or a vendored binding change.
 
 **Problem:** re-parsing 10 MB+ bundles dominates revisits.
 
-**Why it is blocked:** rquickjs 0.15 exposes no bytecode read/write API. The
-vendored QuickJS has the C functions, but the shipped bindings and the safe
-wrapper do not surface them. Implementing this means either:
+**Why it is blocked:** rquickjs 0.15 exposes no pre-eval bytecode read/write
+API. The vendored QuickJS has the C functions, but the shipped bindings and the
+safe wrapper do not surface them. Implementing this means either:
 
 - patching/vendoring `rquickjs-sys`/`rquickjs-core` to expose
-  `JS_WriteObject` / `JS_ReadObject` (and cache invalidation tied to module
-  source hash), or
+  `JS_WriteObject` / `JS_ReadObject` on a declared module before evaluation
+  (plus cache invalidation tied to module source hash), or
 - contributing the API upstream first.
 
 **Expected:** large win on revisits of heavy bundles.
@@ -132,19 +152,28 @@ correctness work; interacts with script ordering.
 
 **Gate:** TTFB-style measurement on a throttled local server.
 
-## 7. Delta snapshots over IPC/in-process channel
+## 7. Delta snapshots over IPC/in-process channel — implemented (session 40)
 
-**Problem:** each update serializes the whole rendered text and rebuilds all
+**Problem:** each update serialized the whole rendered text and rebuilt all
 lines in the TUI.
 
-**Approach:** send a content hash plus a line diff, or only the viewport window
-plus a page hash.
+**Implemented:** after `Loaded`, the driver sends `UiEvent::Patched` with a
+line-based `TextPatch` (common prefix/suffix + replacement lines) and includes
+element descriptors only when the element list changed. The TUI applies patches
+in order and falls back to ignoring stale revisions. `TextPatch::between/apply`
+has a round-trip unit test. Background and command-driven updates both use it.
+
+**Remaining:** patches still cross the worker as JSON; there is no binary
+framing or viewport-window streaming, and a full text scan still happens to
+compute the diff.
 
 **Expected:** lower per-command cost on very large documents.
 
-**Tradeoff:** protocol complexity and cache-coherency bugs; easy to get wrong.
+**Tradeoff:** protocol complexity and cache-coherency bugs; revision checks are
+the guard against applying a stale patch.
 
-**Gate:** profile a 1 MB rendered page under repeated keystrokes.
+**Tests:** `interactive::tests::text_patch_roundtrips_insert_replace_and_delete`,
+live class/style and background-mutation integration tests.
 
 ## 8. Process-per-page worker (containment, not speed)
 

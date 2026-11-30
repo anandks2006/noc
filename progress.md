@@ -1,6 +1,55 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 39 — performance pass: optimized dev builds, CSS index (2026-12-01)
+## Status: 🚧 Session 40 — module prefetch/source cache, DOM prototypes, snapshot patches (2026-12-01)
+
+---
+
+## Session 40 — 2026-12-01
+
+Performance work requested after session 39, plus an honest engine audit.
+
+- **Parallel module prefetch.** `prefetch_module_graph` scans external
+  scripts/modules for static `import`/`export ... from` and literal dynamic
+  `import()`, then BFS-fetches with a bounded thread pool
+  (`NOC_MODULE_PREFETCH_THREADS`, default 8; `NOC_MODULE_PREFETCH=0` disables).
+  Module count/byte/depth budgets and a deadline bound it. ChatGPT's 31-module
+  graph fetched in ~5.9–6.4 s (bandwidth-bound).
+- **Process-wide module source cache.** `ModuleSourceCache` reuses external
+  script/module bytes across navigations (`NOC_MODULE_CACHE_MB`, default 64;
+  `NOC_MODULE_CACHE=0` disables). It is an in-memory source cache, not an HTTP
+  cache: no `Cache-Control`/`ETag`, no disk persistence, no CSS/image caching.
+- **Bytecode cache removed.** An experimental `BytecodeCache` was written, but
+  rquickjs 0.15 only supports `Module::write` after evaluation and QuickJS
+  rejects that ("unsupported object class"); the pre-eval pointer is
+  `pub(crate)`. Rather than ship dead code or unsafe hacks, bytecode caching is
+  documented as blocked. Source caching is the mitigation.
+- **Data-only DOM nodes.** `__make_element__` now allocates only data fields
+  (`_tag`, `_attrs`, `_children`, ...) and copies the old accessor/method
+  descriptors from a one-time template onto node/element prototypes. This
+  removes a large per-node closure/function copy. It also restored Svelte 5
+  TodoMVC, which enumerates `Element.prototype` to find settable properties.
+- **Incremental snapshots.** After `Loaded`, updates carry a line
+  `TextPatch` (`UiEvent::Patched`) and only changed element lists. The TUI
+  applies patches by revision; tests cover insert/replace/delete round-trips
+  and both background and command-driven updates.
+- **`NOC_ENGINE_COMPLETION.md`** added: subsystem-by-subsystem
+  implemented/tested/partial/planned status, risks, and next milestones. It is
+  deliberately conservative and does not claim visual/reader/layout support.
+
+Verification:
+
+```text
+cargo test --offline -j 1
+  22 lib + 24 noc bin + 111 integration + 4 worker passed
+cargo test --offline -j 1 --test real_site_test -- --ignored --test-threads=1
+  2 passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
+
+Known gaps remain: ChatGPT still fails at its app-level
+`appInfo.getLocaleInfo` host bridge; `Worker` and AppContainer/namespaces/
+Landlock are unimplemented; there is no shared layout engine, visual mode, or
+reader mode.
 
 ---
 

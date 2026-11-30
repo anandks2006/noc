@@ -163,9 +163,26 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   is interpreter-bound; `-O0` QuickJS made real pages many times slower and was
   the main reason budgets had to be raised. Release remains the distribution
   build.
-- Measured after optimization (dev opt-level 2): Google ~0.94 s synchronous
-  scripts / ~1.2 s to load; ChatGPT ~9.8 s synchronous scripts / ~11.8 s to
-  load, then fails on `appInfo.getLocaleInfo` rather than timing out.
+- Measured after optimization (dev opt-level 2): Google ~0.86–0.94 s
+  synchronous scripts / ~1.1–1.2 s to load; ChatGPT ~10.6–11.1 s synchronous
+  scripts / ~12.7 s to load, then fails on `appInfo.getLocaleInfo` rather than
+  timing out. Parallel prefetch downloads ChatGPT's 31-module graph in ~6 s.
+- **Module prefetch and source cache.** Static module graphs are fetched
+  concurrently before evaluation (`NOC_MODULE_PREFETCH=0` disables,
+  `NOC_MODULE_PREFETCH_THREADS` default 8). External script/module sources are
+  kept in a bounded process-wide cache (`NOC_MODULE_CACHE_MB` default 64,
+  `NOC_MODULE_CACHE=0` disables). This is a source cache, not an HTTP cache; it
+  ignores `Cache-Control`/`ETag` and does not persist across restarts.
+- **Bytecode cache is blocked, not implemented.** rquickjs 0.15 exposes
+  `Module::write` only after evaluation and QuickJS rejects writing evaluated
+  modules; the declared-module pointer is `pub(crate)`. No bytecode cache code
+  ships.
+- **DOM nodes are data-only.** A one-time template installs accessors/methods on
+  Node/Element/HTMLElement/Text/Comment prototypes; `__make_element__`
+  allocates only fields. This is required for Svelte 5's prototype enumeration.
+- **Incremental snapshots.** After `Loaded`, updates are `UiEvent::Patched`
+  line diffs plus element lists only when they change. The TUI ignores
+  out-of-order revisions.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.
@@ -177,8 +194,9 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   disables). Heap exhaustion becomes a recoverable `page too heavy: ...`
   error in the TUI instead of an OOM. An explicit session error is no longer
   overwritten by the generic disconnect message.
-- `PERFORMANCE_BACKLOG.md` tracks unimplemented performance work and
-  tradeoffs; bytecode caching is explicitly decision-gated.
+- `PERFORMANCE_BACKLOG.md` tracks landed and remaining performance work;
+  prefetch/source cache/delta snapshots are marked implemented, bytecode
+  caching is marked blocked by the upstream API.
 - `b` goes back through an in-memory stack that caches the rendered page
   (lines, elements, focus, scroll; max 6 entries / 4 MiB each / 12 MiB total).
   Line buffers are `Arc<[String]>`, so caching a page is an O(1) clone.

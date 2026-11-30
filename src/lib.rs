@@ -1426,6 +1426,24 @@ impl Loader for HttpModuleLoader {
         let cached = self.state.borrow().cache.get(name).cloned();
         let source = if let Some(source) = cached {
             source
+        } else if let Some(source) = module_cache_get(name) {
+            let mut state = self.state.borrow_mut();
+            let depth = state.depth.get(name).copied().unwrap_or(0);
+            if state.total_bytes + source.len() > self.budget.max_total_bytes
+                || state.loaded.len() >= self.budget.max_modules
+            {
+                source
+            } else {
+                state.total_bytes += source.len();
+                state.max_depth = state.max_depth.max(depth);
+                state.loaded.push(ModuleLoadRecord {
+                    url: name.to_string(),
+                    bytes: source.len(),
+                    depth,
+                });
+                state.cache.insert(name.to_string(), source.clone());
+                source
+            }
         } else {
             {
                 let state = self.state.borrow();
@@ -1473,6 +1491,7 @@ impl Loader for HttpModuleLoader {
                 ));
             }
             let body = response.text().unwrap_or_default();
+            module_cache_put(name, &body);
             // Blocking host I/O inside eval must not consume the JS budget.
             extend_script_budget(fetch_started.elapsed());
             if std::env::var_os("NOC_TRACE_TIMING").is_some() {
@@ -1512,6 +1531,392 @@ impl Loader for HttpModuleLoader {
         let module = Module::declare(ctx.clone(), name, source)?;
         set_module_meta_url(&module, name)?;
         Ok(module)
+    }
+}
+
+fn module_prefetch_threads() -> usize {
+    std::env::var("NOC_MODULE_PREFETCH_THREADS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(8)
+}
+
+fn module_prefetch_enabled() -> bool {
+    !matches!(
+        std::env::var("NOC_MODULE_PREFETCH").as_deref(),
+        Ok("0") | Ok("false")
+    )
+}
+
+/// Extract static `import`/`export ... from` specifiers without a full JS
+/// parser. Comments and ordinary string literals are skipped; false positives
+/// only cause an extra bounded fetch, and false negatives fall back to the
+/// synchronous loader.
+fn extract_module_specifiers(source: &str) -> Vec<String> {
+    fn is_ident_start(byte: u8) -> bool {
+        byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+    }
+    fn is_ident(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+    }
+    fn quoted(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+        let quote = bytes[start];
+        if quote != b'\'' && quote != b'"' {
+            return None;
+        }
+        let mut out = String::new();
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
+                }
+                byte if byte == quote => return Some((out, i + 1)),
+                byte => {
+                    out.push(byte as char);
+                    i += 1;
+                }
+            }
+        }
+        None
+    }
+
+    let bytes = source.as_bytes();
+    let mut specifiers = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+        }
+        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if !is_ident_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && is_ident(bytes[i]) {
+            i += 1;
+        }
+        let word = &source[start..i];
+        if word != "import" && word != "export" {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+            if let Some((specifier, end)) = quoted(bytes, j) {
+                specifiers.push(specifier);
+                i = end;
+                continue;
+            }
+        }
+        if word == "import" && j < bytes.len() && bytes[j] == b'(' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if let Some((specifier, end)) = quoted(bytes, j) {
+                specifiers.push(specifier);
+                i = end;
+                continue;
+            }
+        }
+        // `import ... from 'x'` / `export ... from 'x'`: scan a bounded
+        // distance for the `from` keyword and its quoted specifier.
+        let limit = (j + 4096).min(bytes.len());
+        let mut k = j;
+        while k < limit {
+            if is_ident_start(bytes[k]) {
+                let word_start = k;
+                k += 1;
+                while k < limit && is_ident(bytes[k]) {
+                    k += 1;
+                }
+                if &source[word_start..k] == "from" {
+                    let mut q = k;
+                    while q < limit && bytes[q].is_ascii_whitespace() {
+                        q += 1;
+                    }
+                    if let Some((specifier, end)) = quoted(bytes, q) {
+                        specifiers.push(specifier);
+                        k = end;
+                    }
+                    break;
+                }
+                continue;
+            }
+            k += 1;
+        }
+        i = i.max(k);
+    }
+    specifiers.sort();
+    specifiers.dedup();
+    specifiers
+}
+
+fn fetch_module_batch(
+    client: &reqwest::blocking::Client,
+    items: Vec<(String, usize)>,
+) -> Vec<(String, usize, Result<String, String>)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let threads = module_prefetch_threads().min(items.len()).max(1);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for thread_index in 0..threads {
+            let chunk: Vec<(String, usize)> = items
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index % threads == thread_index)
+                .map(|(_, item)| item.clone())
+                .collect();
+            let client = client.clone();
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (url, depth) in chunk {
+                    let result = client
+                        .get(&url)
+                        .send()
+                        .map_err(|e| e.to_string())
+                        .and_then(|response| {
+                            let status = response.status().as_u16();
+                            if status >= 400 {
+                                Err(format!("HTTP {status}"))
+                            } else {
+                                response.text().map_err(|e| e.to_string())
+                            }
+                        });
+                    out.push((url, depth, result));
+                }
+                out
+            }));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for handle in handles {
+            if let Ok(chunk) = handle.join() {
+                out.extend(chunk);
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    })
+}
+
+/// Prefetch the static module graph in parallel before QuickJS evaluates the
+/// entry module. The synchronous loader still owns correctness/budget checks;
+/// this only fills its source cache. Dynamic imports and false negatives fall
+/// back to the serial loader.
+pub fn prefetch_module_graph(
+    state: &Rc<RefCell<ModuleLoaderState>>,
+    client: &reqwest::blocking::Client,
+    budget: &ModuleBudget,
+    page_url: &str,
+    entry_name: &str,
+    entry_source: &str,
+) {
+    if !module_prefetch_enabled() || budget.max_modules == 0 {
+        return;
+    }
+    let started = Instant::now();
+    let mut scheduled: std::collections::HashSet<String> = {
+        let state = state.borrow();
+        state.cache.keys().cloned().collect()
+    };
+    scheduled.insert(entry_name.to_string());
+    let mut frontier = vec![(entry_name.to_string(), entry_source.to_string(), 0usize)];
+    let mut fetched_modules = 0usize;
+    let mut fetched_bytes = 0usize;
+
+    while !frontier.is_empty() {
+        let mut candidates: Vec<(String, usize)> = Vec::new();
+        let mut seen_this_level = std::collections::HashSet::new();
+        for (parent_name, source, parent_depth) in frontier {
+            let base = if parent_name.starts_with("http://")
+                || parent_name.starts_with("https://")
+                || parent_name.starts_with("file://")
+            {
+                parent_name.clone()
+            } else {
+                page_url.to_string()
+            };
+            let depth = parent_depth + 1;
+            if depth > budget.max_depth {
+                continue;
+            }
+            for specifier in extract_module_specifiers(&source) {
+                if specifier.starts_with("data:")
+                    || specifier.starts_with("javascript:")
+                    || specifier.starts_with("node:")
+                {
+                    continue;
+                }
+                let Ok(resolved) = url::Url::parse(&base)
+                    .and_then(|base| base.join(&specifier))
+                else {
+                    continue;
+                };
+                if !matches!(resolved.scheme(), "http" | "https" | "file") {
+                    continue;
+                }
+                let resolved = resolved.to_string();
+                if scheduled.contains(&resolved) || !seen_this_level.insert(resolved.clone()) {
+                    continue;
+                }
+                candidates.push((resolved, depth));
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let mut results = Vec::with_capacity(candidates.len());
+        let mut to_fetch = Vec::new();
+        for (url, depth) in candidates {
+            if let Some(body) = module_cache_get(&url) {
+                results.push((url, depth, Ok(body)));
+            } else {
+                to_fetch.push((url, depth));
+            }
+        }
+        results.extend(fetch_module_batch(client, to_fetch));
+        let mut next = Vec::new();
+        for (url, depth, result) in results {
+            let Ok(body) = result else {
+                continue;
+            };
+            module_cache_put(&url, &body);
+            let mut state = state.borrow_mut();
+            if state.loaded.len() >= budget.max_modules
+                || state.total_bytes + body.len() > budget.max_total_bytes
+            {
+                break;
+            }
+            scheduled.insert(url.clone());
+            state.depth.entry(url.clone()).or_insert(depth);
+            state.max_depth = state.max_depth.max(depth);
+            state.total_bytes += body.len();
+            state.loaded.push(ModuleLoadRecord {
+                url: url.clone(),
+                bytes: body.len(),
+                depth,
+            });
+            state.cache.insert(url.clone(), body.clone());
+            fetched_modules += 1;
+            fetched_bytes += body.len();
+            next.push((url, body, depth));
+        }
+        frontier = next;
+    }
+
+    if std::env::var_os("NOC_TRACE_TIMING").is_some() && fetched_modules > 0 {
+        eprintln!(
+            "[noc-timing] module prefetch {} modules / {} bytes in {:.1} ms",
+            fetched_modules,
+            fetched_bytes,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
+
+fn module_cache_limit_bytes() -> usize {
+    std::env::var("NOC_MODULE_CACHE_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(64 * 1024 * 1024)
+}
+
+#[derive(Default)]
+struct ModuleSourceCache {
+    entries: HashMap<String, (String, u64)>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+fn module_cache() -> &'static std::sync::Mutex<ModuleSourceCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ModuleSourceCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ModuleSourceCache::default()))
+}
+
+fn module_cache_get(url: &str) -> Option<String> {
+    let mut cache = module_cache().lock().ok()?;
+    cache.clock += 1;
+    let clock = cache.clock;
+    let entry = cache.entries.get_mut(url)?;
+    entry.1 = clock;
+    Some(entry.0.clone())
+}
+
+fn module_cache_put(url: &str, body: &str) {
+    if matches!(
+        std::env::var("NOC_MODULE_CACHE").as_deref(),
+        Ok("0") | Ok("false")
+    ) {
+        return;
+    }
+    let limit = module_cache_limit_bytes();
+    if limit == 0 || body.len() > limit / 4 {
+        return;
+    }
+    let Ok(mut cache) = module_cache().lock() else {
+        return;
+    };
+    cache.clock += 1;
+    let clock = cache.clock;
+    if let Some((old, _)) = cache.entries.remove(url) {
+        cache.total_bytes = cache.total_bytes.saturating_sub(old.len());
+    }
+    cache.total_bytes += body.len();
+    cache.entries.insert(url.to_string(), (body.to_string(), clock));
+    while cache.total_bytes > limit {
+        let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        if let Some((old, _)) = cache.entries.remove(&oldest) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.len());
+        }
     }
 }
 
@@ -1794,7 +2199,7 @@ function __select_selected_option__(sel) {
     return null;
 }
 
-function __make_element__(tag, attrs, text) {
+function __make_element_full__(tag, attrs, text) {
     var el = {
         _tag: String(tag).toLowerCase(),
         _attrs: {},
@@ -2588,6 +2993,71 @@ function __make_element__(tag, attrs, text) {
     var elCtor = __interface_for_tag__(el._tag);
     if (elCtor && elCtor.prototype) Object.setPrototypeOf(el, elCtor.prototype);
     if (__custom_elements__ && __custom_elements__[el._tag]) {
+        return __upgrade_element__(el);
+    }
+    return el;
+}
+
+// Build the element prototype once. Every node then allocates only its data
+// fields; methods/getters live on Node.prototype instead of being copied into
+// every element object. This cuts per-node memory and GC work substantially.
+(function install_element_template() {
+    var template = __make_element_full__('div', {}, '');
+    var dataFields = {
+        _tag: 1, _attrs: 1, _text: 1, _children: 1, _parent: 1,
+        _listeners: 1, _dataset_proxy: 1, _class_list: 1, _value: 1,
+        _checked: 1, _selected: 1, _style_proxy: 1, _style_cache: 1,
+        _style_cache_version: 1, _content: 1, _shadow_root: 1
+    };
+    var names = Object.getOwnPropertyNames(template);
+    var prototypes = [
+        Node.prototype,
+        Element.prototype,
+        HTMLElement.prototype,
+        Text.prototype,
+        Comment.prototype
+    ];
+    for (var p = 0; p < prototypes.length; p++) {
+        var proto = prototypes[p];
+        if (!proto) continue;
+        for (var i = 0; i < names.length; i++) {
+            var name = names[i];
+            if (dataFields[name] || name === 'constructor') continue;
+            if (Object.getOwnPropertyDescriptor(proto, name)) continue;
+            var descriptor = Object.getOwnPropertyDescriptor(template, name);
+            if (!descriptor) continue;
+            try { Object.defineProperty(proto, name, descriptor); } catch (e) {}
+        }
+    }
+})();
+
+function __make_element__(tag, attrs, text) {
+    var tagName = String(tag).toLowerCase();
+    var el = Object.create(__interface_for_tag__(tagName).prototype);
+    el._tag = tagName;
+    el._attrs = {};
+    el._text = (text === undefined || text === null) ? '' : String(text);
+    el._children = [];
+    el._parent = null;
+    el._listeners = {};
+    el._dataset_proxy = null;
+    el._class_list = null;
+    el._value = null;
+    el._checked = null;
+    el._selected = null;
+    el._style_proxy = null;
+    el._style_cache = null;
+    el._style_cache_version = -1;
+    el._content = null;
+    el._shadow_root = null;
+    if (attrs) {
+        for (var key in attrs) {
+            if (Object.prototype.hasOwnProperty.call(attrs, key)) {
+                el._attrs[key] = String(attrs[key]);
+            }
+        }
+    }
+    if (__custom_elements__ && __custom_elements__[tagName]) {
         return __upgrade_element__(el);
     }
     return el;
@@ -6601,6 +7071,7 @@ fn execute_script_tags(
     page_url: &str,
     client: &reqwest::blocking::Client,
     load_external: bool,
+    module_state: Option<&Rc<RefCell<ModuleLoaderState>>>,
 ) -> ScriptReport {
     let trace = std::env::var_os("NOC_TRACE_TIMING").is_some();
     let mut report = ScriptReport::default();
@@ -6617,8 +7088,14 @@ fn execute_script_tags(
                 Err(_) => src.to_string(),
             };
             let fetch_start = std::time::Instant::now();
-            match client.get(&full).send().and_then(|r| r.text()) {
+            let fetched = if let Some(cached) = module_cache_get(&full) {
+                Ok(cached)
+            } else {
+                client.get(&full).send().and_then(|r| r.text())
+            };
+            match fetched {
                 Ok(body) => {
+                    module_cache_put(&full, &body);
                     if trace {
                         eprintln!(
                             "[noc-timing] script #{} fetch {:>7.1} ms ({} bytes) {}",
@@ -6646,7 +7123,6 @@ fn execute_script_tags(
             continue;
         }
         eprintln!("[noc-spike] executing script #{}", i + 1);
-        let _budget = ScriptBudgetGuard::arm_load();
         let enter = if let Some(src) = &src_for_current {
             format!("__enter_script__({}, null)", js_string_literal(src))
         } else {
@@ -6654,6 +7130,19 @@ fn execute_script_tags(
         };
         let _ = ctx.eval::<rquickjs::Value, _>(enter);
         let as_module = should_eval_as_module(script.script_type.as_deref(), &code);
+        if as_module {
+            if let Some(state) = module_state {
+                prefetch_module_graph(
+                    state,
+                    client,
+                    &module_budget_from_env(),
+                    page_url,
+                    &name,
+                    &code,
+                );
+            }
+        }
+        let _budget = ScriptBudgetGuard::arm_load();
         let eval_start = std::time::Instant::now();
         if as_module {
             match Module::declare(ctx.clone(), name.clone(), code.clone()) {
@@ -8464,6 +8953,7 @@ WebSocket.prototype.close = function (code, reason) {
                 base_url.unwrap_or("https://example.invalid/"),
                 &script_client,
                 load_external,
+                _module_state.as_ref(),
             );
             if script_report.timed_out {
                 return Err(page_unresponsive_error("script execution"));

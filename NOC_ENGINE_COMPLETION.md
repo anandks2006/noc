@@ -1,0 +1,310 @@
+# NOC Engine Completion Report
+
+Last updated: 2026-12-01 (session 39/40)
+
+This is the living subsystem report for the shared browser engine. It records
+what exists in the repository, what was actually tested, and what is still
+missing. Estimates are deliberately conservative and are not release claims.
+
+## How to read this report
+
+- **Implemented** — code exists and the listed tests exercise it.
+- **Partial** — code exists for a subset, with named gaps.
+- **Planned** — designed/queued, not implemented.
+- **Blocked** — an external API or dependency currently prevents it.
+
+## Repository map (verified)
+
+| Path | Role |
+|---|---|
+| `src/lib.rs` | Parse pipeline, QuickJS runtime, DOM/CSS mock, networking, module loader/prefetch, storage, crypto, workers' host bridges |
+| `src/interactive.rs` | Live page session, snapshots, commands, IPC frames, worker entry point |
+| `src/bin/noc.rs` | TUI supervisor, rendering/input, page-worker process, Windows/Linux confinement |
+| `tests/integration_test.rs` | Engine/network/session integration tests |
+| `tests/real_site_test.rs` | Ignored React/Svelte TodoMVC acceptance tests |
+| `tests/worker_test.rs` | Real page-worker IPC/handshake/crash tests |
+| `docs/adr/0001-page-isolation.md` | Process isolation and confinement decision |
+
+The live DOM is **owned by the JavaScript mock** in `DOM_MOCK_TEMPLATE`
+(`src/lib.rs`). Rust's `RcDom` is used to bootstrap the document and collect
+static text/styles; after scripts run, the authoritative tree is the JS object
+graph. This is the single biggest architectural gap for a shared layout
+engine and visual/reader modes.
+
+## Completion summary
+
+| Subsystem | Estimate | Status | Notes |
+|---|---:|---|---|
+| Networking | 60% | Partial | HTTP(S), redirects, CORS, cookies, SameSite approximation, abort, WebSocket. No HTTP cache semantics/download manager. |
+| HTML parsing / document construction | 70% | Partial | html5ever bootstrap, runtime `innerHTML` fragments, clone/import, templates. JS DOM is authoritative after bootstrap. |
+| JavaScript runtime | 60% | Partial | QuickJS, classic/module scripts, TLA, promises, timers, interruption. Workers missing; bytecode cache blocked by rquickjs API. |
+| DOM | 60% | Partial | Data-only nodes + prototype methods, custom elements, basic Shadow DOM, events, observers. Incomplete capture/phase fidelity, slots, full selectors. |
+| CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
+| Shared layout engine | 0% | Planned | No mode-independent layout tree/geometry. Text mode wraps JS-rendered text directly. |
+| Browser state | 50% | Partial | Navigation/hash/history, cookies, storage quotas, process-session persistence. No disk profile, cache API, IndexedDB/service workers. |
+| Security | 55% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy. No AppContainer, namespaces, or Landlock. |
+| Resource management | 45% | Partial | Heap/time/module/request limits, worker kill, source cache. No cache eviction policy, idle worker eviction, downloads, media. |
+| Text mode | 65% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown. |
+| Visual mode | 0% | Planned | No graphical renderer or layout-to-pixel path. |
+| Reader mode | 0% | Planned | No article extraction or reader presentation. |
+
+These percentages are not additive and are not a release score. The engine is a
+credible text-mode prototype, not a v1 three-mode browser yet.
+
+## Subsystem A — Networking
+
+Implemented:
+
+- HTTP/HTTPS via `reqwest` with rustls; shared blocking/async clients.
+- Redirect handling in JS for fetch (manual per-hop CORS/credential checks);
+  blocking document/script/module requests use reqwest's bounded redirect policy.
+- Request/response headers; `Request`/`Response`/`Headers` shims.
+- RFC 6265 cookie store with HttpOnly/Secure/Path/Domain/expiry; SameSite
+  Strict/Lax suppression for cross-origin subresources.
+- CORS preflight/response validation; credentialed fetch rules.
+- `AbortController`/`AbortSignal` cancellation of native requests.
+- Streaming response bodies via native streams.
+- Concurrency (`NOC_FETCH_MAX_CONCURRENT`, 64) and redirect
+  (`NOC_MAX_REDIRECTS`, 10) limits.
+- WebSocket ws/wss text/binary, ping/pong, close/error.
+
+Partial / missing:
+
+- No HTTP cache/store (only a session-local module/script source cache).
+- No download manager; no content-disposition handling.
+- SameSite is cross-site-approximate, not a full site-for-cookies model.
+- CORS redirect handling is implemented in the JS fetch path; document
+  navigation has no CORS semantics (correct) but intermediate credential
+  stripping is delegated to reqwest.
+- No request timeout setting beyond client defaults.
+- DNS/pool behavior is not configurable.
+
+Relevant symbols: `shared_blocking_client`, `NocCookieStore`,
+`__native_fetch__`, `fetch`, `prefetch_module_graph`, `module_cache_*`,
+`HttpModuleLoader`, `__native_ws_connect__`.
+
+Tests: `test_fetch_cors_abort_scheme_and_redirects`,
+`test_fetch_cookie_jar_persists_set_cookie`,
+`test_cookie_model_matches_browser_visibility_rules`,
+`test_document_cookie_write_reaches_fetch_cookie_jar`,
+`test_websocket_connect_message_and_close`,
+`test_module_prefetch_fetches_static_imports_in_parallel`,
+`test_module_source_cache_survives_navigation`.
+
+## Subsystem B — HTML parsing and document construction
+
+Implemented:
+
+- html5ever parse into `RcDom`; static text/style collection.
+- Node records hydrated into the JS DOM with parent/child links.
+- Runtime `innerHTML` fragment parser (tags, attrs, comments, entities,
+  templates, void elements, raw-text elements).
+- `cloneNode`/`importNode`, template content cloning.
+- Fragment append/insert semantics.
+
+Partial / missing:
+
+- The JS DOM is the live authority; Rust cannot inspect or lay out the final
+  tree without executing JS/render snapshots.
+- Namespace handling is minimal (SVG element class exists, no full namespace
+  behavior).
+- Full HTML fragment parsing context nuances are approximated.
+
+Relevant symbols: `run_pipeline_inner_ext`, `collect_node_records`,
+`__parse_html_fragment__`, `__clone_node__`, `__make_element__`.
+
+Tests: parser/integration suites including templates, fragments, mutation and
+malformed HTML cases.
+
+## Subsystem C — JavaScript runtime
+
+Implemented:
+
+- QuickJS via rquickjs; classic scripts, ES modules, recursive loader,
+  dynamic import, top-level await handling.
+- Event loop with timers, microtasks, fetch, streams, WebSocket.
+- Script interruption and load/snapshot budgets.
+- Promise rejection logging; teardown clears timers/fetches/streams/websockets.
+- Parallel static module prefetch and a process-local source cache.
+
+Partial / missing:
+
+- `Worker`/`SharedWorker` not implemented.
+- Bytecode caching: rquickjs 0.15 exposes `Module::write` only for **evaluated**
+  modules; QuickJS rejects writing evaluated modules ("unsupported object
+  class"). A pre-eval bytecode API is not exposed. Source caching is implemented;
+  bytecode caching is blocked upstream.
+- `requestIdleCallback`, some observer/API fidelity is approximate.
+- Event-loop fairness/backpressure is coarse.
+
+Tests: module graph, TLA, timer/fetch ordering, teardown, custom elements,
+WebSocket, source cache and prefetch tests.
+
+## Subsystem D — DOM
+
+Implemented:
+
+- Data-only node allocation with methods/getters on `Node.prototype`,
+  `Element.prototype`, `HTMLElement.prototype` (perf refactor in session 40).
+- Node/Element/Text/Comment/DocumentFragment/Document, attributes/classList/
+  dataset/style, clone/import, templates.
+- Capture/bubble dispatch (single listener list, see gaps), composedPath,
+  MutationObserver, TreeWalker/NodeIterator, Range/Selection subset.
+- Custom elements lifecycle and basic Shadow DOM/slots.
+- Reflected `hidden`/`isContentEditable`, `HTMLMediaElement`.
+
+Partial / missing:
+
+- Event phases are approximated; capture listeners are not separately ordered.
+- Full Shadow DOM slot eventing, closed-root traversal policy, shadow-aware
+  style/selectors, constructable stylesheets.
+- `compareDocumentPosition`, `normalize`, full `outerHTML`, `insertAdjacentHTML`
+  completeness, Attr/NamedNodeMap fidelity need audit.
+- `HTMLCollection` live semantics are limited.
+
+Relevant symbols: `__make_element_full__` (prototype template),
+`__make_element__` (data-only instances), `__dispatch_event__`, `__pseudo_matches__`,
+`customElements`, `__clone_node__`.
+
+Tests: DOM mutation, events, custom elements, Shadow DOM basics, selector depth.
+
+## Subsystem E — CSS
+
+Implemented:
+
+- Inline/style element/external stylesheet collection.
+- Display/visibility/custom properties.
+- Type/class/id/universal/attribute selectors, descendant/child/adjacent/general
+  sibling combinators, `:not/:is/:where`, structural pseudos, of-type,
+  nth-last variants.
+- Specificity/order sorting and a rightmost-selector rule index.
+- `getComputedStyle` subset; body text rendering consumes it.
+
+Missing:
+
+- Box model/layout properties, margins, padding, borders, width/height,
+  positioning, flexbox/grid.
+- Inheritance and `!important`/origin cascade are incomplete.
+- Media queries, pseudo-elements, dynamic `:hover`/`:focus`, `:has`.
+- No CSSOM beyond a minimal surface.
+
+Tests: `test_css_specificity_combinators_nth_and_custom_properties`,
+`test_css_selector_depth_is_and_not_and_siblings`, live class/style re-render.
+
+## Subsystem F — Shared layout engine
+
+Status: **Planned / 0%**.
+
+There is no mode-independent layout tree. Text mode builds lines from the JS
+`__interactive_render__` string and wraps them in the TUI. This is not a
+layout engine and cannot serve visual/reader modes.
+
+Required next step: define a layout representation (box tree + text runs +
+geometry + invalidation) and either:
+
+1. move the authoritative DOM into Rust, or
+2. build the layout tree from a DOM bridge/snapshot and maintain it in Rust.
+
+Option 2 preserves the current JS engine but requires a DOM serialization/IPC
+path and layout invalidation from JS mutations. Option 1 is the larger,
+cleaner v1 architecture. This decision should be an ADR before visual mode.
+
+## Subsystem G — Browser state
+
+Implemented: URL/navigation, same-document hash/history, pushState/replaceState/
+back/forward, cookies, origin-scoped localStorage with quotas, sessionStorage,
+worker lifecycle, page teardown.
+
+Missing: disk profile, cookie/storage persistence across restarts, Cache API,
+IndexedDB, service workers, bfcache, multi-page/tab model, idle eviction.
+
+## Subsystem H — Security
+
+Implemented: process-per-page, length-prefixed IPC/handshake/frame caps,
+scrubbed env, Windows Job Object (memory/process/UI restrictions), Linux
+rlimits/seccomp/no_new_privs, navigation schemes, origin/private-network
+allowlists, CORS/credentials, cookie isolation.
+
+Missing: Windows AppContainer/restricted token, Linux namespaces/Landlock,
+full filesystem policy, download restrictions, permission prompts, OS
+certificate store. See `docs/adr/0001-page-isolation.md`.
+
+## Subsystem I — Resource management and performance
+
+Implemented: JS heap cap, interactive/load/snapshot budgets, module counts/bytes/
+depth, request concurrency/redirect limits, worker kill and cleanup, source
+cache, CSS rule index, optimized dev/test builds.
+
+Measured (dev `opt-level=2`, local Windows machine):
+
+| Measurement | Before | After |
+|---|---:|---:|
+| google.com synchronous scripts | ~2.1 s (post-CSS-index, -O0) | ~0.86 s |
+| google.com load event | ~4.2 s | ~1.1 s |
+| chatgpt.com inline module eval | ~9.1 s | ~3.9 s with prefetch |
+| chatgpt.com initial settle | ~11.8 s | ~10.6–13 s (network-dependent) |
+
+The earlier 20 s ChatGPT figure was mostly unoptimized QuickJS. Prefetching
+31 modules takes ~6 s on the current network; it removes fetch time from module
+evaluation but total wall time remains bandwidth-bound. Source caching makes
+re-navigation avoid refetching unchanged module URLs.
+
+Missing: reproducible benchmark harness, startup/idle/CPU measurements, cache
+eviction/size policy, idle worker eviction, image/media lifecycle, downloads.
+
+## Presentation modes
+
+- **Text mode:** implemented and tested; consumes JS-rendered text + element
+  metadata. Not yet consuming a shared layout tree.
+- **Visual mode:** not implemented. No graphical dependency chosen yet.
+- **Reader mode:** not implemented.
+
+Mode switching does not create a new session today because there are no other
+modes yet; the TUI retains the worker/session across Back/reload within one
+page.
+
+## Test and build status
+
+Last executed in this session:
+
+```text
+cargo test --offline -j 1
+  22 lib + 24 noc bin + 111 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
+cargo clippy --offline -j 1 --all-targets -- -D warnings
+  clean
+```
+
+Network-dependent tests are ignored by default and must be run explicitly.
+Cross-platform Linux sandbox code was not compiled/tested in this Windows
+environment; the CI workflow is the intended Linux check.
+
+## Architectural risks
+
+1. **JS owns the authoritative DOM.** Layout/visual/reader cannot share it
+   without a bridge or a Rust DOM migration.
+2. **One 9k-line engine file.** Hard to review and evolve; subsystem modules are
+   needed before layout/visual work.
+3. **CSS is presentation-only.** Display/visibility rules are not layout.
+4. **Source cache ignores HTTP cache headers.** Session-local, not a standards
+   cache; must not be described as full HTTP caching.
+5. **Bytecode caching blocked by rquickjs API.** Source caching is the current
+   mitigation.
+6. **No AppContainer/namespaces/Landlock.** Process boundary is strong crash
+   containment, not a complete sandbox.
+7. **No visual/reader mode.** The three-mode architecture is a target, not a
+   current capability.
+
+## Recommended next milestones
+
+1. **Layout ADR + DOM authority decision.** Choose Rust-authoritative DOM or a
+   bridge snapshot; define layout tree/geometry/invalidation.
+2. **Block/inline layout engine** over the chosen DOM representation; text mode
+   consumes it (Milestone 4).
+3. **Visual renderer foundation** after layout; choose a minimal GUI stack and
+   document the dependency/ADR.
+4. **Reader extraction** over the shared document/session.
+5. **Worker implementation** and storage persistence/profile lifecycle.
+6. **Security confinement** next layer (AppContainer/Landlock) and reproducible
+   cross-platform sandbox tests.
+7. **Benchmark harness** for startup/idle/load/CPU/teardown across modes.

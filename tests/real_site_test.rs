@@ -70,6 +70,17 @@ impl RealSession {
                         return &self.snapshot;
                     }
                 }
+                Ok(UiEvent::Patched {
+                    text, elements, ..
+                }) => {
+                    self.snapshot.text = text.apply(&self.snapshot.text);
+                    if let Some(elements) = elements {
+                        self.snapshot.elements = elements;
+                    }
+                    if predicate(&self.snapshot) {
+                        return &self.snapshot;
+                    }
+                }
                 Ok(UiEvent::Navigating(_)) => {}
                 Ok(UiEvent::Ready { .. }) => {}
                 Ok(UiEvent::Error(message)) => panic!("{what}: session error: {message}"),

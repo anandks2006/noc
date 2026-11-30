@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::InteractiveDriver;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ElementInfo {
     pub index: usize,
     pub tag: String,
@@ -34,7 +34,7 @@ pub struct ElementInfo {
     pub line: usize,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct OptionInfo {
     pub value: String,
     pub label: String,
@@ -45,6 +45,57 @@ pub struct OptionInfo {
 pub struct Snapshot {
     pub text: String,
     pub elements: Vec<ElementInfo>,
+}
+
+/// Line-based text replacement. The receiver keeps the first `prefix` lines,
+/// replaces the middle with `replacement`, and keeps its last `suffix` lines.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TextPatch {
+    pub prefix: usize,
+    pub suffix: usize,
+    pub replacement: Vec<String>,
+}
+
+impl TextPatch {
+    pub fn between(old: &str, new: &str) -> Self {
+        // Split on '\n' rather than `str::lines()` so trailing empty lines are
+        // preserved and `apply` can rebuild the exact original text.
+        let old_lines: Vec<&str> = old.split('\n').collect();
+        let new_lines: Vec<&str> = new.split('\n').collect();
+        let mut prefix = 0usize;
+        while prefix < old_lines.len()
+            && prefix < new_lines.len()
+            && old_lines[prefix] == new_lines[prefix]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < old_lines.len().saturating_sub(prefix)
+            && suffix < new_lines.len().saturating_sub(prefix)
+            && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let end = new_lines.len() - suffix;
+        Self {
+            prefix,
+            suffix,
+            replacement: new_lines[prefix..end]
+                .iter()
+                .map(|line| line.to_string())
+                .collect(),
+        }
+    }
+
+    pub fn apply(&self, old: &str) -> String {
+        let mut lines: Vec<String> = old.split('\n').map(str::to_string).collect();
+        let suffix = self.suffix.min(lines.len().saturating_sub(self.prefix));
+        let tail: Vec<String> = lines.split_off(lines.len() - suffix);
+        lines.truncate(self.prefix.min(lines.len()));
+        lines.extend(self.replacement.iter().cloned());
+        lines.extend(tail);
+        lines.join("\n")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +124,15 @@ pub enum UiEvent {
     Updated {
         url: String,
         snapshot: Snapshot,
+        summary: Option<String>,
+    },
+    /// Incremental update after `Loaded`: text is a line patch, and elements
+    /// are included only when their list changed.
+    Patched {
+        url: String,
+        revision: u64,
+        text: TextPatch,
+        elements: Option<Vec<ElementInfo>>,
         summary: Option<String>,
     },
     Navigating(String),
@@ -298,6 +358,8 @@ struct SessionDriver<'a> {
     last_push: Instant,
     /// Native POST captured from the page, consumed by `run_session`.
     pending_post: Option<FormRequest>,
+    last_snapshot: Option<Snapshot>,
+    revision: u64,
 }
 
 /// Background updates are coalesced to at most one snapshot per this window.
@@ -307,6 +369,45 @@ fn dom_version(ctx: &Ctx<'_>) -> u64 {
     ctx.eval::<f64, _>("__dom_version__")
         .map(|v| v.max(0.0) as u64)
         .unwrap_or(0)
+}
+
+impl SessionDriver<'_> {
+    /// Send the smallest update the UI can apply. The first update after
+    /// `Loaded` (or a forced full refresh) sends a full snapshot; later updates
+    /// send a line patch and include elements only when they changed.
+    fn publish(&mut self, ctx: &Ctx<'_>, summary: Option<String>, force_full: bool) -> Result<()> {
+        let snapshot = snapshot(ctx)?;
+        if !force_full {
+            if let Some(previous) = &self.last_snapshot {
+                let text_changed = previous.text != snapshot.text;
+                let elements_changed = previous.elements != snapshot.elements;
+                if !text_changed && !elements_changed && summary.is_none() {
+                    return Ok(());
+                }
+                self.revision += 1;
+                let text = TextPatch::between(&previous.text, &snapshot.text);
+                let elements = elements_changed.then(|| snapshot.elements.clone());
+                let event = UiEvent::Patched {
+                    url: self.url.clone(),
+                    revision: self.revision,
+                    text,
+                    elements,
+                    summary,
+                };
+                self.last_snapshot = Some(snapshot);
+                let _ = self.tx.send(event);
+                return Ok(());
+            }
+        }
+        self.revision = 0;
+        self.last_snapshot = Some(snapshot.clone());
+        let _ = self.tx.send(UiEvent::Updated {
+            url: self.url.clone(),
+            snapshot,
+            summary,
+        });
+        Ok(())
+    }
 }
 
 impl InteractiveDriver for SessionDriver<'_> {
@@ -331,6 +432,8 @@ impl InteractiveDriver for SessionDriver<'_> {
         }
         let version = dom_version(ctx);
         let snap = snapshot(ctx)?;
+        self.revision = 0;
+        self.last_snapshot = Some(snap.clone());
         if self
             .tx
             .send(UiEvent::Loaded {
@@ -374,18 +477,7 @@ impl InteractiveDriver for SessionDriver<'_> {
                         return Ok(());
                     }
                     let version = dom_version(ctx);
-                    let snap = snapshot(ctx)?;
-                    if self
-                        .tx
-                        .send(UiEvent::Updated {
-                            url: self.url.clone(),
-                            snapshot: snap,
-                            summary,
-                        })
-                        .is_err()
-                    {
-                        return Ok(());
-                    }
+                    self.publish(ctx, summary, false)?;
                     self.last_version = version;
                     self.last_push = Instant::now();
                     if std::env::var_os("NOC_TRACE_EVENTS").is_some() {
@@ -409,18 +501,7 @@ impl InteractiveDriver for SessionDriver<'_> {
                         if std::env::var_os("NOC_TRACE_EVENTS").is_some() {
                             eprintln!("[driver] background snapshot version={version}");
                         }
-                        let snap = snapshot(ctx)?;
-                        if self
-                            .tx
-                            .send(UiEvent::Updated {
-                                url: self.url.clone(),
-                                snapshot: snap,
-                                summary: None,
-                            })
-                            .is_err()
-                        {
-                            return Ok(());
-                        }
+                        self.publish(ctx, None, false)?;
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -476,6 +557,8 @@ pub fn run_session_bounded(
             last_version: 0,
             last_push: Instant::now(),
             pending_post: None,
+            last_snapshot: None,
+            revision: 0,
         };
         let outcome = crate::run_interactive_page(&html, &current, &mut driver, INTERACTIVE_JS);
         pending_post = driver.pending_post.take();
@@ -1554,5 +1637,26 @@ mod tests {
             vec![Command::SetValue(editor.index, "edited text".to_string(), false)],
         );
         assert!(driver.snapshots[1].text.contains("input:edited text"), "{}", driver.snapshots[1].text);
+    }
+
+    #[test]
+    fn text_patch_roundtrips_insert_replace_and_delete() {
+        let cases = [
+            ("a\nb\nc", "a\nB\nc"),
+            ("a\nb\nc", "a\nb\nc\nd"),
+            ("a\nb\nc", "a\nc"),
+            ("", "one\ntwo"),
+            ("one\ntwo", ""),
+            ("same", "same"),
+            ("a\n\n", "a\n\nb\n\n"),
+            ("a\n\nb\n\n", "a\n\n"),
+            ("a\n\n", "a\n"),
+            ("\n", "\n\n"),
+            ("x\n\n", "y\n\n"),
+        ];
+        for (old, new) in cases {
+            let patch = TextPatch::between(old, new);
+            assert_eq!(patch.apply(old), new, "old={old:?} new={new:?} patch={patch:?}");
+        }
     }
 }

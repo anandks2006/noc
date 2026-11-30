@@ -71,6 +71,12 @@ a single Rust binary with a text UI and hard, visible resource limits?
   budgets (`NOC_LOAD_SCRIPT_BUDGET_MS` / `NOC_SNAPSHOT_BUDGET_MS`), and module
   count/byte/depth budgets. Failures surface as recoverable `page too heavy` /
   `page unresponsive` errors instead of taking down the TUI.
+- Parallel static-import prefetch (`NOC_MODULE_PREFETCH_THREADS`, default 8)
+  and a bounded process-wide module/script source cache
+  (`NOC_MODULE_CACHE_MB`, default 64). The cache is session-local; it is not an
+  HTTP cache and does not persist.
+- Data-only DOM nodes with methods/getters installed once on prototypes, and
+  incremental line-patch snapshots (`UiEvent::Patched`) after the initial load.
 - Unhandled promise rejections are logged; navigation drops the old page's
   timers and fetches with its context.
 - `NOC_TRACE_FETCH=1` logs outgoing `fetch` method/URL/status for debugging.
@@ -79,10 +85,14 @@ a single Rust binary with a text UI and hard, visible resource limits?
 
 ChatGPT's bundles now reach **application execution**, and a cold load is much
 faster after the performance pass: ~0.9 s of synchronous scripts on Google,
-~9.8 s for ChatGPT's inline app module. ChatGPT then fails on its desktop host
-bridge (`appInfo.getLocaleInfo is not a function`) and shows its own error
-page. That is progress, not parity: the target SPAs are still not functional
-end to end.
+~10.6 s for ChatGPT (with prefetch), whose inline app module still fails on its
+desktop host bridge (`appInfo.getLocaleInfo is not a function`) and shows its
+own error page. That is progress, not parity: the target SPAs are still not
+functional end to end.
+
+Bytecode caching is **not implemented**: rquickjs 0.15 cannot write a declared
+module before evaluation and rejects writing an evaluated one. Source caching is
+the current mitigation.
 
 The full feature matrix and known gaps live in
 [`known_limitations.md`](known_limitations.md). The forward-looking
@@ -153,6 +163,9 @@ for text selection or press `y` to copy the visible viewport.
 | `NOC_MODULE_BUDGET_MODULES` | `100` | Max modules fetched per page |
 | `NOC_MODULE_BUDGET_BYTES` | `20971520` | Max total module bytes per page |
 | `NOC_MODULE_BUDGET_DEPTH` | `32` | Max module import depth |
+| `NOC_MODULE_PREFETCH` | enabled | Set `0` to disable parallel static-import prefetch |
+| `NOC_MODULE_PREFETCH_THREADS` | `8` | Prefetch worker threads |
+| `NOC_MODULE_CACHE_MB` | `64` | Process-wide module/script source-cache cap; `0` disables |
 | `NOC_PROBE_FULL_STACK` | unset | Set `1` for full probe stack traces |
 
 ## Tests
