@@ -52,10 +52,13 @@ pub struct Snapshot {
 pub enum Command {
     Focus(usize),
     Click(usize),
+    DoubleClick(usize),
     Toggle(usize),
     Select(usize, i32),
     SetValue(usize, String, bool),
     Submit(usize),
+    /// In-page history navigation (negative = back, positive = forward).
+    History(i32),
     Navigate(String),
     Quit,
 }
@@ -196,6 +199,7 @@ fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<(Option<String>, Optio
     let code = match command {
         Command::Focus(i) => format!("__interactive_focus__({i})"),
         Command::Click(i) => format!("__interactive_click__({i})"),
+        Command::DoubleClick(i) => format!("__interactive_double_click__({i})"),
         Command::Toggle(i) => format!("__interactive_toggle__({i})"),
         Command::Select(i, delta) => format!("__interactive_select__({i}, {delta})"),
         Command::SetValue(i, value, submit) => format!(
@@ -204,6 +208,7 @@ fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<(Option<String>, Optio
             submit
         ),
         Command::Submit(i) => format!("__interactive_submit__({i})"),
+        Command::History(delta) => format!("__interactive_history__({delta})"),
         Command::Navigate(_) => return Ok((None, None)),
         Command::Quit => return Ok((None, None)),
     };
@@ -283,6 +288,7 @@ impl InteractiveDriver for SessionDriver<'_> {
             let _ = self.tx.send(UiEvent::Navigating(next));
             return Ok(());
         }
+        let version = dom_version(ctx);
         let snap = snapshot(ctx)?;
         if self
             .tx
@@ -294,7 +300,7 @@ impl InteractiveDriver for SessionDriver<'_> {
         {
             return Ok(());
         }
-        self.last_version = dom_version(ctx);
+        self.last_version = version;
         self.last_push = Instant::now();
         loop {
             match self.rx.recv_timeout(Duration::from_millis(10)) {
@@ -326,6 +332,7 @@ impl InteractiveDriver for SessionDriver<'_> {
                         let _ = self.tx.send(UiEvent::Navigating(next));
                         return Ok(());
                     }
+                    let version = dom_version(ctx);
                     let snap = snapshot(ctx)?;
                     if self
                         .tx
@@ -338,8 +345,11 @@ impl InteractiveDriver for SessionDriver<'_> {
                     {
                         return Ok(());
                     }
-                    self.last_version = dom_version(ctx);
+                    self.last_version = version;
                     self.last_push = Instant::now();
+                    if std::env::var_os("NOC_TRACE_EVENTS").is_some() {
+                        eprintln!("[driver] command snapshot version={version}");
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     pump()?;
@@ -355,6 +365,9 @@ impl InteractiveDriver for SessionDriver<'_> {
                     {
                         self.last_version = version;
                         self.last_push = Instant::now();
+                        if std::env::var_os("NOC_TRACE_EVENTS").is_some() {
+                            eprintln!("[driver] background snapshot version={version}");
+                        }
                         let snap = snapshot(ctx)?;
                         if self
                             .tx
@@ -569,7 +582,9 @@ function __ix_label__(el) {
 function __ix_kind__(el) {
     var tag = el._tag;
     if (el.disabled) return null;
+    if (el.isContentEditable) return 'contenteditable';
     if (tag === 'a' && el.getAttribute('href')) return 'link';
+    if (tag === 'label' && el.textContent.trim()) return 'label';
     if (tag === 'button') return 'button';
     if (tag === 'textarea') return 'textarea';
     if (tag === 'select') return 'select';
@@ -608,11 +623,13 @@ function __interactive_render__() {
         var desc = {
             index: added.idx,
             tag: node._tag,
-            type: node.type || '',
+            type: kind === 'contenteditable' ? 'contenteditable' : (node.type || ''),
             name: node.name || '',
             id: node.id || '',
             label: label,
-            value: node._tag === 'input' || node._tag === 'textarea' || node._tag === 'select' ? String(node.value || '') : '',
+            value: kind === 'contenteditable'
+                ? String(node.textContent || '')
+                : (node._tag === 'input' || node._tag === 'textarea' || node._tag === 'select' ? String(node.value || '') : ''),
             checked: !!node.checked,
             selectedIndex: node.selectedIndex === undefined ? -1 : node.selectedIndex,
             options: [],
@@ -831,7 +848,10 @@ function __interactive_click__(index) {
     var out = {};
     if (el._tag === 'a' && !ev.defaultPrevented) {
         var href = el.getAttribute('href');
-        if (href && href.charAt(0) !== '#') {
+        if (href && href.charAt(0) === '#') {
+            location.hash = href;
+            out.summary = 'hash ' + href;
+        } else if (href) {
             location.href = href;
             out.summary = 'navigate ' + href;
         }
@@ -840,6 +860,18 @@ function __interactive_click__(index) {
     }
     if (!out.summary) out.summary = 'click ' + (el._tag || '?');
     return __ix_result__(out);
+}
+function __interactive_double_click__(index) {
+    var el = __ix_el__(index);
+    if (!el) return __ix_result__({ summary: 'element not found' });
+    var ev = new MouseEvent('dblclick', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        detail: 2
+    });
+    el.dispatchEvent(ev);
+    return __ix_result__({ summary: 'double-click ' + (el._tag || '?') });
 }
 function __interactive_toggle__(index) {
     var el = __ix_el__(index);
@@ -876,6 +908,11 @@ function __interactive_select__(index, delta) {
 function __interactive_set_value__(index, value, submit) {
     var el = __ix_el__(index);
     if (!el) return __ix_result__({ summary: 'element not found' });
+    if (el.isContentEditable) {
+        el.textContent = String(value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        return __ix_result__({ summary: 'value ' + String(value).length + ' chars' });
+    }
     el.value = String(value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
     var out = { summary: 'value ' + el.value.length + ' chars' };
@@ -902,6 +939,14 @@ function __interactive_submit__(index) {
     var form = el._tag === 'form' ? el : el.form;
     if (!form) return __ix_result__({ summary: 'no form' });
     return __ix_result__(__ix_submit_form__(form, el.type === 'submit' ? el : null));
+}
+function __interactive_history__(delta) {
+    var moved = __history_go__(delta);
+    return __ix_result__({
+        summary: moved
+            ? 'history ' + (delta < 0 ? 'back' : 'forward')
+            : 'no history entry'
+    });
 }
 if (typeof crypto !== 'undefined' && !crypto.randomUUID) {
     crypto.randomUUID = function () {
@@ -1200,5 +1245,103 @@ mod tests {
         let (ctype, body) = encode_form_body(&plain);
         assert_eq!(ctype, "text/plain");
         assert_eq!(String::from_utf8(body).unwrap(), "a b=1&2\r\nflag=\r\n");
+    }
+
+    #[test]
+    fn hash_links_and_in_page_history_do_not_navigate() {
+        let html = r##"<html><body>
+<a href="#/active">Active</a>
+<div id="out"></div>
+<script>
+  var log = [];
+  function render() { document.getElementById('out').innerText = log.join('|') + ' now:' + location.hash; }
+  window.addEventListener('hashchange', function () { log.push('hash:' + location.hash); render(); });
+  window.addEventListener('popstate', function () { log.push('pop:' + location.hash); render(); });
+  render();
+</script>
+</body></html>"##;
+        let first = run_test_page(html, Vec::new());
+        let link = find(&first.snapshots[0], "a", "");
+        let driver = run_test_page(
+            html,
+            vec![Command::Click(link.index), Command::History(-1)],
+        );
+        assert!(
+            driver.navigation.is_none(),
+            "hash navigation must not reload the page"
+        );
+        assert_eq!(
+            driver.summaries[0].as_deref(),
+            Some("hash #/active")
+        );
+        let after_click = &driver.snapshots[1].text;
+        assert!(after_click.contains("hash:#/active"), "{after_click}");
+        assert!(after_click.contains("now:#/active"), "{after_click}");
+        let after_back = &driver.snapshots[2].text;
+        assert!(after_back.contains("pop:"), "{after_back}");
+        assert!(after_back.contains("now:"), "{after_back}");
+        assert!(!after_back.contains("now:#/active"), "{after_back}");
+    }
+
+    #[test]
+    fn app_keydown_handler_sees_enter_and_value() {
+        let html = r#"<html><body>
+<input id="t">
+<div id="o"></div>
+<script>
+  document.getElementById('t').addEventListener('keydown', function (e) {
+    document.getElementById('o').innerText = 'key=' + e.key + ' value=' + e.target.value;
+  });
+</script>
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let input = find(&first.snapshots[0], "input", "");
+        let driver = run_test_page(html, vec![Command::SetValue(input.index, "hello".to_string(), true)]);
+        assert!(driver.snapshots[1].text.contains("key=Enter"), "{}", driver.snapshots[1].text);
+        assert!(driver.snapshots[1].text.contains("value=hello"), "{}", driver.snapshots[1].text);
+    }
+
+    #[test]
+    fn double_click_dispatches_dblclick_on_labels() {
+        let html = r#"<html><body>
+<label id="item">Buy milk</label>
+<div id="out"></div>
+<script>
+  document.getElementById('item').addEventListener('dblclick', function () {
+    document.getElementById('out').innerText = 'editing';
+  });
+</script>
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let label = find(&first.snapshots[0], "label", "");
+        let driver = run_test_page(html, vec![Command::DoubleClick(label.index)]);
+        assert!(driver.snapshots[1].text.contains("editing"), "{}", driver.snapshots[1].text);
+    }
+
+    #[test]
+    fn contenteditable_is_editable_and_rendered() {
+        let html = r#"<html><body>
+<div id="editor" contenteditable="true">draft</div>
+<div id="out"></div>
+<script>
+  document.getElementById('editor').addEventListener('input', function (e) {
+    document.getElementById('out').innerText = 'input:' + e.target.textContent;
+  });
+</script>
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let editor = first
+            .snapshots[0]
+            .elements
+            .iter()
+            .find(|element| element.input_type == "contenteditable")
+            .cloned()
+            .expect("contenteditable element");
+        assert_eq!(editor.value, "draft");
+        let driver = run_test_page(
+            html,
+            vec![Command::SetValue(editor.index, "edited text".to_string(), false)],
+        );
+        assert!(driver.snapshots[1].text.contains("input:edited text"), "{}", driver.snapshots[1].text);
     }
 }

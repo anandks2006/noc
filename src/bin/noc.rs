@@ -43,7 +43,7 @@ use unicode_width::UnicodeWidthChar;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const LOADING_DOTS: [&str; 4] = ["   ", ".  ", ".. ", "..."];
-const KEY_LEGEND: &str = "Tab/Shift+Tab/n/p focus   0-9 jump (Enter)   Enter/Space activate   s submit   / find   y yank\nj/k/Up/Down scroll   PgUp/PgDn page   Home/End   b back   Esc cancel   q quit";
+const KEY_LEGEND: &str = "Tab/Shift+Tab/n/p focus   0-9 jump (Enter)   Enter/Space activate   e edit   s submit   / find   y yank   [/] in-page history\nj/k/Up/Down scroll   PgUp/PgDn page   Home/End   b back   Esc cancel   q quit";
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,6 +121,7 @@ struct App {
     cmd_tx: Option<Sender<Command>>,
     evt_rx: Option<Receiver<UiEvent>>,
     worker: Option<WorkerSession>,
+    last_click: Option<(Instant, usize)>,
     needs_clear: bool,
     needs_draw: bool,
     demo_phase: u8,
@@ -175,6 +176,7 @@ impl App {
             cmd_tx,
             evt_rx,
             worker,
+            last_click: None,
             needs_clear: false,
             needs_draw: false,
             demo_phase: 0,
@@ -215,6 +217,7 @@ impl App {
             cmd_tx: None,
             evt_rx: None,
             worker: None,
+            last_click: None,
             needs_clear: false,
             needs_draw: false,
             demo_phase: 0,
@@ -425,7 +428,18 @@ impl App {
                     if let Some(index) = self.element_at(mouse.row, mouse.column) {
                         // Same path as keyboard activation: focus, then activate.
                         self.focus_index(index);
-                        self.activate();
+                        let double = self
+                            .last_click
+                            .take()
+                            .is_some_and(|(at, last)| {
+                                last == index && at.elapsed() < Duration::from_millis(450)
+                            });
+                        if double {
+                            self.send(Command::DoubleClick(index));
+                        } else {
+                            self.last_click = Some((Instant::now(), index));
+                            self.activate();
+                        }
                     }
                 }
             }
@@ -826,7 +840,8 @@ impl App {
     }
 
     fn is_text_control(el: &ElementInfo) -> bool {
-        el.tag == "textarea"
+        el.input_type == "contenteditable"
+            || el.tag == "textarea"
             || (el.tag == "input"
                 && matches!(
                     el.input_type.as_str(),
@@ -855,6 +870,7 @@ impl App {
             ("input", "checkbox") | ("input", "radio") => self.send(Command::Toggle(el.index)),
             ("input", _) if Self::is_text_control(&el) => self.enter_input_mode(),
             ("textarea", _) => self.enter_input_mode(),
+            (_, "contenteditable") => self.enter_input_mode(),
             ("select", _) => self.send(Command::Select(el.index, 1)),
             _ => self.send(Command::Click(el.index)),
         }
@@ -1011,6 +1027,18 @@ impl App {
             }
             KeyCode::BackTab => self.focus_prev(),
             KeyCode::Char('b') | KeyCode::Char('B') => self.go_back(),
+            KeyCode::Char('[') => {
+                self.send(Command::History(-1));
+            }
+            KeyCode::Char(']') => {
+                self.send(Command::History(1));
+            }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.send(Command::History(-1));
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.send(Command::History(1));
+            }
             KeyCode::Char('n') | KeyCode::Char('N') => self.focus_next(),
             KeyCode::Char('p') | KeyCode::Char('P') => self.focus_prev(),
             KeyCode::Char(c) if c.is_ascii_digit() => {
@@ -1030,6 +1058,11 @@ impl App {
                     self.commit_jump();
                 } else {
                     self.activate();
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                if let Some(el) = self.focused() {
+                    self.send(Command::DoubleClick(el.index));
                 }
             }
             KeyCode::Char('s') | KeyCode::Char('S') => {

@@ -46,6 +46,12 @@ a single Rust binary with a text UI and hard, visible resource limits?
   top-level-await async module handling.
 - Native form POST submission (urlencoded, multipart, text/plain) with
   redirects and HTTP error bodies.
+- Browser networking rules: CORS preflight/response checks, credential-aware
+  cookies, `AbortSignal` cancellation, bounded concurrent requests/redirects,
+  and an HTTP(S)-only fetch/navigation policy.
+- Hash routing and in-page history (`hashchange`, `popstate`,
+  `history.pushState/go/back/forward`) plus contenteditable and
+  double-click-to-edit interaction.
 - **Process-isolated pages.** The TUI supervises a `noc --page-worker` child;
   page crashes are recoverable and cannot take down the terminal.
 - A practical slice of Web APIs: URL, events, crypto (ECDSA P-256/SHA-256),
@@ -147,7 +153,9 @@ that exercise the real engine against local bare-TCP mock servers (HTTP,
 streaming, modules, navigation, cookies, POST forms, storage quotas, mutation
 records, fragments/templates, selection, wrapping, images, live CSS, teardown,
 and time budgets). `tests/worker_test.rs` drives a real `noc --page-worker`
-child process over its JSON protocol.
+child process over its JSON protocol. `tests/real_site_test.rs` is an ignored
+network acceptance suite: React and Svelte TodoMVC exercise add, edit,
+complete, filters, in-page history, and delete.
 
 ## Project layout
 
@@ -161,6 +169,7 @@ src/main.rs                one-shot CLI (noc-spike)
 examples/probe_sites.rs    real-site API probe
 tests/integration_test.rs  end-to-end engine tests
 tests/worker_test.rs       real child-process page-worker IPC tests
+tests/real_site_test.rs    ignored network acceptance (React/Svelte TodoMVC)
 docs/adr/                  architecture decision records
 known_limitations.md       tracked gaps and scope notes
 PERFORMANCE_BACKLOG.md     unimplemented performance work and tradeoffs

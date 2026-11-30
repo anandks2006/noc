@@ -4,7 +4,7 @@ This file records behaviour that is deliberately incomplete or skipped. It is
 not a bug list for upstream sites; it is the list of things this browser spike
 knows it does not do yet, so they are not quietly lost.
 
-Last updated: 2026-11-30 (session 36).
+Last updated: 2026-11-30 (session 37).
 
 ## MutationObserver
 
@@ -32,12 +32,12 @@ Tracked gaps:
 
 | ID | Gap |
 |---|---|
-| IX-3 | `contenteditable` and double-click-to-edit are not implemented |
+| IX-3 | ~~`contenteditable` and double-click-to-edit are not implemented~~ **Fixed:** contenteditable text is focusable/editable, labels are registered, and mouse double-click (or `e`) dispatches `dblclick` |
 | IX-4 | ~~Form POST is constructed and reported but not sent~~ **Fixed:** POST is sent natively with `application/x-www-form-urlencoded`, `multipart/form-data`, or `text/plain`; redirects and HTTP error bodies are rendered. Remaining: file/image-submit/multi-part file fields |
-| IX-5 | Hash links (`#/active`, `#/completed`) are ignored, so TodoMVC filter links do not change the route |
+| IX-5 | ~~Hash links (`#/active`, `#/completed`) are ignored~~ **Fixed:** same-document hash navigation updates URL/history, fires `hashchange`/`popstate`, and does not reload. `history.pushState`/`replaceState`/`go`/`back`/`forward` and `[/]` in-page history work |
 | IX-6 | Select controls cycle options with Enter/Space; there is no native dropdown |
 | IX-7 | Link navigation reloads the page in a fresh session; there is no bfcache/client-side route preservation |
-| IX-8 | Form serialization is basic: no file inputs, image submit coordinates, enctype variants, or submitter overrides |
+| IX-8 | Form serialization covers urlencoded, multipart, and text/plain enctypes. Still missing: file inputs, image submit coordinates, and full submitter/formaction overrides |
 | IX-9 | Focus is keyboard-only; there is no mouse/terminal pointer hit-testing |
 | IX-10 | Interactive initial settle is capped at 2 s and each post-command pump at 30 ms; timers more than 100 ms away on load (30 ms after commands) stay pending (a responsiveness bound, not a separate engine) |
 | IX-11 | `b` back repaints a bounded in-memory page cache and then refetches/re-executes the page; there is no forward history, bfcache, or module-source cache, so the refreshed heavy page can still take seconds to load |
@@ -115,6 +115,56 @@ Still missing:
 | CO-1 | `SameSite` context is not modelled for cross-site subresource requests; CORS is not enforced |
 | CO-2 | `HttpOnly` is hidden from `document.cookie`, but server cookies are not isolated per profile or persisted across process restarts |
 | ST-1 | Storage and cookies are lost when NOC exits; there is no profile/disk lifecycle |
+
+## Interaction and networking (session 37)
+
+Implemented:
+
+- **Real TodoMVC acceptance.** React (`/react/dist/`) and Svelte
+  (`/svelte/dist/`) pass an ignored end-to-end suite covering add, double-click
+  edit, complete, Active/Completed filters, in-page history back/forward, and
+  delete (Clear completed). Run with
+  `cargo test --test real_site_test -- --ignored`.
+- **DOM prototype fidelity.** Node/Element/Text accessors are also installed on
+  prototypes (`Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild')`),
+  runtime `innerHTML` fragments are parsed into a real tree, `cloneNode` /
+  `importNode` work, `composedPath()` exists, `hidden`/`isContentEditable`
+  reflect attributes, and `HTMLMediaElement` is defined. These fixed Svelte 5's
+  template cloning and delegated-event paths.
+- **Correct `innerText` after removal.** Text is no longer accumulated into
+  every parent's `_text`; body text is recomputed from the live tree after
+  mutations, so removed React/Svelte nodes disappear from snapshots.
+- **Hash routing + in-page history.** `location.hash`, `hashchange`,
+  `popstate`, `history.pushState/replaceState/go/back/forward` are real. The
+  TUI exposes `[`/`]` (and Alt+Left/Right) for in-page history; `b` remains the
+  full-page Back cache.
+- **Contenteditable and double-click.** Contenteditable elements are focusable,
+  editable snapshots show their text, and mouse double-click / `e` dispatches
+  `dblclick` (used by TodoMVC edit).
+- **CORS.** Cross-origin `fetch` sends `Origin`, preflights non-simple requests,
+  enforces `Access-Control-Allow-Origin/Methods/Headers/Credentials`, and
+  filters non-exposed response headers. Cookies are suppressed for
+  `credentials: omit/same-origin`; `include` requires an exact origin and
+  `Access-Control-Allow-Credentials: true`.
+- **Abort and limits.** `AbortSignal` cancels in-flight native requests
+  (`AbortError`), concurrent requests are capped
+  (`NOC_FETCH_MAX_CONCURRENT`, default 64), and redirects are bounded
+  (`NOC_MAX_REDIRECTS`, default 10). POST→303 becomes GET; 307 preserves
+  method/body/headers.
+- **Scheme policy.** `fetch` accepts only HTTP(S); navigation accepts HTTP(S),
+  plus `file:` only from an already-file document. `javascript:`/`data:` links
+  from web pages are ignored.
+
+Still missing:
+
+| ID | Gap |
+|---|---|
+| NET-1 | CORS is checked on the final response, not every redirect hop; redirect `Set-Cookie`/credential stripping at intermediate cross-origin hops is delegated to reqwest |
+| NET-2 | `SameSite` request context (top-level vs subresource, cross-site) is not modelled |
+| DOM-1 | `customElements.define`/lifecycle is not implemented; custom-element libraries that rely on upgrade will fall back to ordinary elements |
+| DOM-2 | `Worker` is not implemented; bundles that construct workers will log an error |
+| DOM-3 | `WebSocket` is not implemented |
+| DOM-4 | CSS still lacks `:not`/`:is`/`:where`, general sibling `~`, most attribute operators, and full cascade/pseudo-state behavior |
 
 ## Performance profile: ChatGPT (session 36)
 

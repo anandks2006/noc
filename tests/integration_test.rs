@@ -1666,7 +1666,7 @@ fn test_interactive_preview_fires_before_settle() {
     impl InteractiveDriver for PreviewDriver {
         fn on_preview(&mut self, ctx: &Ctx<'_>) -> anyhow::Result<()> {
             self.previewed = true;
-            self.preview_text = ctx.eval("__inner_text__").unwrap_or_default();
+            self.preview_text = ctx.eval("__read_inner_text__()").unwrap_or_default();
             Ok(())
         }
 
@@ -3333,4 +3333,165 @@ fn test_local_storage_is_scoped_by_origin() {
         noc_spike::run_pipeline_from_url(&second).expect("second origin"),
         "b=null"
     );
+}
+
+#[test]
+fn test_fetch_cors_abort_scheme_and_redirects() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    fn read_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 { break; }
+            data.extend_from_slice(&buf[..n]);
+            if data.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+        }
+        let header_end = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(data.len());
+        let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
+        let length = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok()).flatten()
+        }).unwrap_or(0);
+        let mut body = data.get(header_end + 4..).unwrap_or(&[]).to_vec();
+        while body.len() < length {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 { break; }
+            body.extend_from_slice(&buf[..n]);
+        }
+        (headers, body)
+    }
+
+    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cors api");
+    let api_addr = api.local_addr().expect("api addr");
+    let api_base = format!("http://127.0.0.1:{}", api_addr.port());
+    let api_base_for_thread = api_base.clone();
+    let seen_preflight = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_for_thread = Arc::clone(&seen_preflight);
+
+    std::thread::spawn(move || {
+        for stream in api.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (headers, body) = read_request(&mut stream);
+            let first = headers.lines().next().unwrap_or("");
+            let method = first.split_whitespace().next().unwrap_or("GET").to_string();
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let origin = headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("origin").then(|| value.trim().to_string())
+            }).unwrap_or_default();
+            let cookie = headers.lines().any(|line| {
+                line.to_ascii_lowercase().contains("noc_cors_cookie=1")
+            });
+            let acao = format!("Access-Control-Allow-Origin: {origin}\r\n");
+            let (status, extra, body) = match (method.as_str(), path.as_str()) {
+                ("OPTIONS", "/preflight") => {
+                    seen_for_thread.lock().unwrap().push("preflight".to_string());
+                    ("204 No Content", format!("{acao}Access-Control-Allow-Methods: POST\r\nAccess-Control-Allow-Headers: content-type\r\n"), String::new())
+                }
+                ("POST", "/preflight") => ("200 OK", acao.clone(), "pre-ok".to_string()),
+                ("OPTIONS", "/preflight-bad") => {
+                    seen_for_thread.lock().unwrap().push("preflight-bad".to_string());
+                    ("204 No Content", format!("{acao}Access-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Headers: content-type\r\n"), String::new())
+                }
+                ("GET", "/cors-ok") => ("200 OK", acao.clone(), "ok".to_string()),
+                ("GET", "/cors-bad") => ("200 OK", String::new(), "bad".to_string()),
+                ("GET", "/echo-cookie") => ("200 OK", format!("{acao}Access-Control-Allow-Credentials: true\r\n"), format!("cookie={}", if cookie { "yes" } else { "no" })),
+                ("GET", "/echo-cookie-nocred") => ("200 OK", acao.clone(), format!("cookie={}", if cookie { "yes" } else { "no" })),
+                ("GET", "/slow") => {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    ("200 OK", acao.clone(), "slow".to_string())
+                }
+                ("GET", "/loop") => ("302 Found", "Location: /loop\r\n".to_string(), String::new()),
+                ("POST", "/redirect307") => ("307 Temporary Redirect", format!("Location: {api_base_for_thread}/method\r\n"), String::new()),
+                ("POST", "/method") | ("GET", "/method") => {
+                    let ctype = headers.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-type").then(|| value.trim().to_string())
+                    }).unwrap_or_default();
+                    ("200 OK", acao.clone(), format!("method={} body={} ct={}", method, String::from_utf8_lossy(&body), ctype))
+                }
+                _ => ("404 Not Found", String::new(), "missing".to_string()),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let web = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cors web");
+    let web_addr = web.local_addr().expect("web addr");
+    let web_base = format!("http://127.0.0.1:{}", web_addr.port());
+    let html = format!(r#"<!DOCTYPE html><html><body><script>
+async function run() {{
+  var out = [];
+  document.cookie = 'noc_cors_cookie=1; path=/';
+  try {{ out.push('ok:' + await (await fetch('{api_base}/cors-ok')).text()); }}
+  catch (e) {{ out.push('ok-err:' + e.name); }}
+  try {{ await fetch('{api_base}/cors-bad'); out.push('bad:resolved'); }}
+  catch (e) {{ out.push('bad:' + e.name); }}
+  try {{
+    var r = await fetch('{api_base}/preflight', {{ method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: '{{"a":1}}' }});
+    out.push('pre:' + await r.text());
+  }} catch (e) {{ out.push('pre-err:' + e.name + ':' + e.message); }}
+  try {{ await fetch('{api_base}/preflight-bad', {{ method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: '{{}}' }}); out.push('prebad:resolved'); }}
+  catch (e) {{ out.push('prebad:' + e.name + ':' + e.message); }}
+  try {{ out.push('cookiedefault:' + await (await fetch('{api_base}/echo-cookie')).text()); }}
+  catch (e) {{ out.push('cookiedefault-err:' + e.name); }}
+  try {{ out.push('cookieinclude:' + await (await fetch('{api_base}/echo-cookie', {{ credentials: 'include' }})).text()); }}
+  catch (e) {{ out.push('cookieinclude-err:' + e.name); }}
+  try {{ await fetch('{api_base}/echo-cookie-nocred', {{ credentials: 'include' }}); out.push('nocred:resolved'); }}
+  catch (e) {{ out.push('nocred:' + e.name); }}
+  var controller = new AbortController();
+  setTimeout(function () {{ controller.abort(); }}, 30);
+  try {{ await fetch('{api_base}/slow', {{ signal: controller.signal }}); out.push('abort:resolved'); }}
+  catch (e) {{ out.push('abort:' + e.name); }}
+  try {{ await fetch('{api_base}/loop'); out.push('loop:resolved'); }}
+  catch (e) {{ out.push('loop:error'); }}
+  try {{
+    var r307 = await fetch('{api_base}/redirect307', {{ method: 'POST', headers: {{ 'content-type': 'text/plain' }}, body: 'payload' }});
+    out.push('r307:' + await r307.text());
+  }} catch (e) {{ out.push('r307-err:' + e.name + ':' + e.message); }}
+  try {{ await fetch('file:///C:/Windows/win.ini'); out.push('file:resolved'); }}
+  catch (e) {{ out.push('file:' + e.name); }}
+  document.body.innerText = out.join('|');
+}}
+run();
+</script></body></html>"#);
+    let html_for_thread = html.clone();
+    std::thread::spawn(move || {
+        for stream in web.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html_for_thread.len(), html_for_thread
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let output = noc_spike::run_pipeline_from_url(&format!("{web_base}/page.html"))
+        .expect("cors page pipeline");
+    println!("CORS OUTPUT: {output}");
+    assert!(output.contains("ok:ok"), "{output}");
+    assert!(output.contains("bad:TypeError"), "{output}");
+    assert!(output.contains("pre:pre-ok"), "{output}");
+    assert!(output.contains("prebad:TypeError"), "{output}");
+    assert!(output.contains("cookiedefault:cookie=no"), "{output}");
+    assert!(output.contains("cookieinclude:cookie=yes"), "{output}");
+    assert!(output.contains("nocred:TypeError"), "{output}");
+    assert!(output.contains("abort:AbortError"), "{output}");
+    assert!(output.contains("loop:error"), "{output}");
+    assert!(output.contains("r307:method=POST body=payload ct=text/plain"), "{output}");
+    assert!(output.contains("file:TypeError"), "{output}");
+    let preflight = seen_preflight.lock().unwrap();
+    assert!(preflight.iter().any(|item| item == "preflight"));
+    assert!(preflight.iter().any(|item| item == "preflight-bad"));
 }

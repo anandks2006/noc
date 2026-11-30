@@ -195,10 +195,23 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   `QuotaExceededError`. No disk persistence yet.
 - **POST forms:** native submission with urlencoded, multipart, and text/plain
   encodings; redirects are followed and 4xx/5xx bodies are rendered.
-- Still scoped: contenteditable/edit, hash-route links, native select
-  dropdowns, Workers/WebSocket, CORS. See `known_limitations.md`.
-- Tests: 24 TUI tests (`TestBackend`), 17 lib tests (including cookie/storage),
-  105 integration tests, and 2 worker-process tests.
+- **Hash/history + contenteditable:** same-document `#` navigation updates the
+  URL and fires `hashchange`/`popstate` without reloading; `history.go/back/
+  forward` work. The TUI maps `[`/`]` (and Alt+Left/Right) to in-page history.
+  Contenteditable text and label double-click editing are supported.
+- **Networking rules:** cross-origin `fetch` sends `Origin`, performs
+  preflights for non-simple requests, validates CORS response headers, and
+  suppresses cookies unless `credentials: include` is explicitly allowed.
+  `AbortSignal` cancels in-flight native requests. Fetch is capped at
+  `NOC_FETCH_MAX_CONCURRENT` (64) and redirects at `NOC_MAX_REDIRECTS` (10).
+  Only HTTP(S) is fetchable; `file:` navigation is allowed only from file
+  documents.
+- Still scoped: native select dropdowns, Workers/WebSocket/custom elements,
+  file-input POST, and deeper CSS. See `known_limitations.md`.
+- Tests: 24 TUI tests (`TestBackend`), 21 lib tests (including cookie/storage,
+  hash history, contenteditable, and double-click), 106 integration tests,
+  2 worker-process tests, and 2 ignored real-site acceptance tests
+  (`tests/real_site_test.rs`).
 - `NOC_TRACE_TIMING=1` logs parse/script/settle/module/load/render phases plus
   per-module fetch and per-script eval times.
 
@@ -380,7 +393,7 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 ## Still simplified / NOT implemented
 
 - `reader.read().value` for fetch streams is delivered as a UTF-8 `String` (`String::from_utf8_lossy`) rather than a `Uint8Array` (binary and split multi-byte UTF-8 across chunk boundaries are simplified). Constructed `ReadableStream`/`TextEncoderStream` values are real `Uint8Array`s.
-- CORS enforcement, redirect policy controls, request-body streaming, and `reader.cancel()` for native streams.
+- `Worker`/`WebSocket`, custom-element upgrade, and canvas 2D/WebGL.
 - `XMLHttpRequest`, Workers, WebSocket, canvas 2D/WebGL.
 - Full CSS selector engine, `innerHTML` parsing, real event bubbling/dispatch, layout/style computation.
 - ES module resolution is implemented in the probe via `install_module_loader`, not inside `run_pipeline`. QuickJS may still reject valid modern syntax: `quickjs_bug_report.md` documents a regex-literal-vs-division lookahead bug (`({m(){if(1)/[0-9a]/}})`); `quickjs_bug_report_v_mode_hyphen.md` documents `/-/v`; `quickjs_bug_report_capture_limit.md` documents 255+ capture groups. Node accepts all three.
@@ -436,7 +449,8 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 
 ```powershell
 cd c:\Users\Anand\Desktop\noc
-cargo test                              # 17 lib + 24 noc bin + 105 integration + 2 worker tests
+cargo test                              # 21 lib + 24 noc bin + 106 integration + 2 worker tests
+cargo test --test real_site_test -- --ignored   # network: React/Svelte TodoMVC end-to-end
 cargo run --bin noc -- https://todomvc.com/examples/react/dist/   # interactive TUI
 cargo run --bin noc -- --demo https://todomvc.com/examples/react/dist/  # scripted smoke test
 cargo run --example probe_sites         # regenerate missing_apis.md (default budget)

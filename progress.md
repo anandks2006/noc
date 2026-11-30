@@ -1,6 +1,44 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 36 — process isolation, module readiness, cookies, POST forms (2026-11-30)
+## Status: 🚧 Session 37 — CORS/abort/scheme, hash history, Svelte/React acceptance (2026-11-30)
+
+---
+
+## Session 37 — 2026-11-30
+
+Finished the P0/P1 review list and added DOM compatibility needed by real SPAs:
+
+- **Networking rules.** Cross-origin `fetch` now sends `Origin`, performs
+  preflight for non-simple requests, enforces CORS response headers, and
+  applies credential rules (cookies omitted for default/omit; `include`
+  requires exact origin + ACAC). `AbortSignal` cancels native requests with
+  `AbortError`. Concurrent fetches (`NOC_FETCH_MAX_CONCURRENT`, 64) and
+  redirects (`NOC_MAX_REDIRECTS`, 10) are bounded. Fetch accepts only HTTP(S);
+  navigation blocks `javascript:`/`data:` and remote→file.
+- **Hash routing and history.** Same-document hash navigation updates
+  URL/history and fires `hashchange` + `popstate` without reloading.
+  `history.pushState/replaceState/go/back/forward` are real; the TUI maps
+  `[`/`]` and Alt+Left/Right to in-page history.
+- **Real TodoMVC acceptance.** Added `tests/real_site_test.rs` (ignored):
+  React and Svelte builds pass add → double-click edit → complete →
+  Active/Completed → history back/forward → delete.
+- **Svelte 5 compatibility.** Installed Node/Element/Text accessor descriptors
+  on prototypes, added runtime `innerHTML` fragment parsing, `cloneNode`/
+  `importNode`, `composedPath()`, reflected `hidden`/`isContentEditable`,
+  `HTMLMediaElement`, and double-click/label/contenteditable interaction.
+- **Correct innerText.** Removed stale per-parent text accumulation; body text
+  is recomputed from the live tree after mutations, so removed React/Svelte
+  nodes disappear from snapshots.
+
+```text
+cargo test --offline -j 1
+  21 lib + 24 noc bin + 106 integration + 2 worker passed
+  2 ignored real-site tests (React/Svelte TodoMVC) pass when run explicitly
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
+
+Still open: Workers, WebSocket, custom-element lifecycle, full CORS
+redirect-hop fidelity, SameSite request context, deeper CSS.
 
 ---
 

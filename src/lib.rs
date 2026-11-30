@@ -551,6 +551,21 @@ fn storage_origin(base_url: Option<&str>) -> String {
 /// connection pool and TLS sessions across navigations and Back. The cookie
 /// jar is shared with the async fetch client so session cookies persist across
 /// pages and between document and `fetch()` requests.
+fn max_redirects() -> usize {
+    std::env::var("NOC_MAX_REDIRECTS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(10)
+}
+
+fn max_concurrent_fetches() -> usize {
+    std::env::var("NOC_FETCH_MAX_CONCURRENT")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(64)
+}
+
 pub(crate) fn shared_blocking_client() -> &'static reqwest::blocking::Client {
     static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -558,6 +573,7 @@ pub(crate) fn shared_blocking_client() -> &'static reqwest::blocking::Client {
             .use_rustls_tls()
             .user_agent(BROWSER_USER_AGENT)
             .cookie_provider(std::sync::Arc::clone(cookie_jar()))
+            .redirect(reqwest::redirect::Policy::limited(max_redirects()))
             .build()
             .expect("build shared blocking HTTP client")
     })
@@ -577,6 +593,7 @@ struct PendingTimer {
 struct PendingFetch {
     on_resolve: Persistent<Function<'static>>,
     on_reject: Persistent<Function<'static>>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 struct PendingRead {
@@ -1464,6 +1481,7 @@ pub fn dom_mock_js(node_records_js: &str, initial_text: &str, css_text: &str) ->
 
 const DOM_MOCK_TEMPLATE: &str = r##"
 var __inner_text__ = __INITIAL_TEXT__;
+var __inner_text_dirty__ = false;
 var __event_listeners__ = {};
 var __document_listeners__ = {};
 var __performance_marks__ = [];
@@ -1601,8 +1619,9 @@ var HTMLSelectElement = __html_element_class__('HTMLSelectElement');
 var HTMLTextAreaElement = __html_element_class__('HTMLTextAreaElement');
 var HTMLImageElement = __html_element_class__('HTMLImageElement');
 var HTMLCanvasElement = __html_element_class__('HTMLCanvasElement');
-var HTMLVideoElement = __html_element_class__('HTMLVideoElement');
-var HTMLAudioElement = __html_element_class__('HTMLAudioElement');
+var HTMLMediaElement = __html_element_class__('HTMLMediaElement');
+var HTMLVideoElement = __html_element_class__('HTMLVideoElement', HTMLMediaElement);
+var HTMLAudioElement = __html_element_class__('HTMLAudioElement', HTMLMediaElement);
 var HTMLBodyElement = __html_element_class__('HTMLBodyElement');
 var HTMLHeadElement = __html_element_class__('HTMLHeadElement');
 var HTMLHtmlElement = __html_element_class__('HTMLHtmlElement');
@@ -1726,6 +1745,7 @@ function __make_element__(tag, attrs, text) {
             }
             return this._content;
         },
+        cloneNode: function (deep) { return __clone_node__(this, !!deep); },
 
         // Lazily wrap `style` so `el.style.display = ...` participates in
         // background-change detection without paying for a Proxy per node.
@@ -2020,10 +2040,29 @@ function __make_element__(tag, attrs, text) {
             this._style_cache_version = -1;
             if (this === __body__) { __inner_text__ = this._text; }
         },
-        get innerText() { return this._text; },
+        get innerText() {
+            if (this === __body__) return __sync_inner_text__();
+            return this.textContent;
+        },
         set innerText(v) { this.textContent = v; },
-        get innerHTML() { return this._text; },
-        set innerHTML(v) { this.textContent = v; },
+        get innerHTML() { return this._children.length ? __serialize_children__(this) : this._text; },
+        set innerHTML(v) {
+            var fragment = __parse_html_fragment__(String(v));
+            var target = this._tag === 'template' ? this.content : this;
+            var oldChildren = target._children.slice();
+            for (var i = 0; i < oldChildren.length; i++) oldChildren[i]._parent = null;
+            target._children = [];
+            target._text = '';
+            var children = fragment._children.slice();
+            for (var j = 0; j < children.length; j++) {
+                children[j]._parent = target;
+                target._children.push(children[j]);
+            }
+            fragment._children = [];
+            if (oldChildren.length || children.length) {
+                __mo_queue__(target, 'childList', null, null, children, oldChildren);
+            }
+        },
 
         get type() {
             if (this._tag === 'input') return this._attrs.type || 'text';
@@ -2037,6 +2076,19 @@ function __make_element__(tag, attrs, text) {
         set name(v) { this._attrs.name = String(v); },
         get disabled() { return this.hasAttribute('disabled'); },
         set disabled(v) { if (v) this.setAttribute('disabled', ''); else this.removeAttribute('disabled'); },
+        get isContentEditable() {
+            var node = this;
+            while (node && node.nodeType === 1) {
+                var value = node.getAttribute('contenteditable');
+                if (value !== null) {
+                    return String(value).toLowerCase() !== 'false';
+                }
+                node = node._parent;
+            }
+            return false;
+        },
+        get hidden() { return this.hasAttribute('hidden'); },
+        set hidden(v) { if (v) this.setAttribute('hidden', ''); else this.removeAttribute('hidden'); },
         get checked() {
             if (this._tag !== 'input' || (this._attrs.type !== 'checkbox' && this._attrs.type !== 'radio')) return false;
             return this._checked !== null ? !!this._checked : this.hasAttribute('checked');
@@ -2246,15 +2298,10 @@ function __make_element__(tag, attrs, text) {
             this._children.push(child);
             if (child._parent !== undefined) child._parent = this;
             __mo_queue__(this, 'childList', null, null, [child], []);
-            var childText = (child.textContent !== undefined) ? String(child.textContent) : '';
-            this._text += childText;
-            if (this === __body__) {
-                __inner_text__ = this._text;
-            } else {
-                __body__._text += childText;
-                __inner_text__ = __body__._text;
-            }
             return child;
+        },
+        remove: function () {
+            if (this._parent) this._parent.removeChild(this);
         },
         removeChild: function (child) {
             var idx = this._children.indexOf(child);
@@ -2290,14 +2337,6 @@ function __make_element__(tag, attrs, text) {
             else this._children.splice(idx, 0, child);
             if (child._parent !== undefined) child._parent = this;
             __mo_queue__(this, 'childList', null, null, [child], []);
-            var childText = (child.textContent !== undefined) ? String(child.textContent) : '';
-            if (this === __body__) {
-                this._text += childText;
-                __inner_text__ = this._text;
-            } else {
-                __body__._text += childText;
-                __inner_text__ = __body__._text;
-            }
             return child;
         },
         replaceChild: function (newChild, oldChild) {
@@ -2447,6 +2486,232 @@ function __make_comment_node__(text) {
     var node = __make_element__('#comment', {}, text);
     return node;
 }
+
+// A small HTML fragment parser for runtime `innerHTML` and `<template>`.
+// It is intentionally limited but handles nested tags, quoted/boolean
+// attributes, comments, raw-text elements, entities, and void elements, which
+// is what Svelte-style template cloning needs.
+var __VOID_TAGS__ = {
+    area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1,
+    input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1
+};
+function __decode_entities__(text) {
+    return String(text)
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&#x27;/g, "'")
+        .replace(/&amp;/g, '&');
+}
+function __append_parsed_node__(parent, node) {
+    node._parent = parent;
+    parent._children.push(node);
+}
+function __sync_inner_text__() {
+    if (!__inner_text_dirty__) return __inner_text__;
+    var body = __body__ || null;
+    if (!body && typeof document !== 'undefined') body = document.body;
+    if (body) {
+        body._text = body.textContent;
+        __inner_text__ = body._text;
+    }
+    __inner_text_dirty__ = false;
+    return __inner_text__;
+}
+function __read_inner_text__() {
+    return __sync_inner_text__();
+}
+function __append_parsed_text__(parent, text) {
+    if (text === '') return;
+    __append_parsed_node__(parent, __make_text_node__(__decode_entities__(text)));
+}
+function __parse_html_fragment__(html) {
+    html = String(html);
+    var root = __make_element__('#fragment', {}, '');
+    var stack = [root];
+    var lower = html.toLowerCase();
+    var i = 0;
+    while (i < html.length) {
+        var lt = html.indexOf('<', i);
+        if (lt < 0) {
+            __append_parsed_text__(stack[stack.length - 1], html.slice(i));
+            break;
+        }
+        if (lt > i) __append_parsed_text__(stack[stack.length - 1], html.slice(i, lt));
+        if (html.substr(lt, 4) === '<!--') {
+            var commentEnd = html.indexOf('-->', lt + 4);
+            if (commentEnd < 0) commentEnd = html.length;
+            __append_parsed_node__(
+                stack[stack.length - 1],
+                __make_comment_node__(html.slice(lt + 4, commentEnd))
+            );
+            i = commentEnd + 3;
+            continue;
+        }
+        if (html[lt + 1] === '!' || html[lt + 1] === '?') {
+            var declEnd = html.indexOf('>', lt);
+            i = declEnd < 0 ? html.length : declEnd + 1;
+            continue;
+        }
+        if (html[lt + 1] === '/') {
+            var closeEnd = html.indexOf('>', lt);
+            if (closeEnd < 0) break;
+            var closeName = html.slice(lt + 2, closeEnd).trim().toLowerCase();
+            for (var s = stack.length - 1; s > 0; s--) {
+                if (stack[s]._tag === closeName) {
+                    stack.length = s;
+                    break;
+                }
+            }
+            i = closeEnd + 1;
+            continue;
+        }
+
+        var j = lt + 1;
+        var quote = null;
+        for (; j < html.length; j++) {
+            var ch = html[j];
+            if (quote) {
+                if (ch === quote) quote = null;
+                continue;
+            }
+            if (ch === '"' || ch === "'") {
+                quote = ch;
+                continue;
+            }
+            if (ch === '>') break;
+        }
+        var tagText = html.slice(lt + 1, j);
+        var selfClose = /\/\s*$/.test(tagText);
+        if (selfClose) tagText = tagText.replace(/\/\s*$/, '');
+        var tagMatch = /^([a-zA-Z][\w:-]*)/.exec(tagText);
+        if (!tagMatch) {
+            i = j + 1;
+            continue;
+        }
+        var tag = tagMatch[1].toLowerCase();
+        var attrs = {};
+        var attrText = tagText.slice(tagMatch[0].length);
+        var attrRe = /([^\s=\/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+        var attrMatch;
+        while ((attrMatch = attrRe.exec(attrText))) {
+            var attrName = attrMatch[1].toLowerCase();
+            var attrValue = attrMatch[2] !== undefined ? attrMatch[2]
+                : attrMatch[3] !== undefined ? attrMatch[3]
+                : attrMatch[4] !== undefined ? attrMatch[4]
+                : '';
+            attrs[attrName] = __decode_entities__(attrValue);
+        }
+
+        var el = __make_element__(tag, attrs, '');
+        __append_parsed_node__(stack[stack.length - 1], el);
+
+        if (tag === 'script' || tag === 'style' || tag === 'textarea' || tag === 'title') {
+            var rawClose = lower.indexOf('</' + tag, j + 1);
+            if (rawClose >= 0) {
+                el._text = html.slice(j + 1, rawClose);
+                if (tag === 'textarea') el._value = el._text;
+                var rawEnd = html.indexOf('>', rawClose);
+                i = rawEnd < 0 ? html.length : rawEnd + 1;
+                continue;
+            }
+        }
+        if (!selfClose && !__VOID_TAGS__[tag]) stack.push(el);
+        i = j + 1;
+    }
+    return root;
+}
+function __serialize_children__(node) {
+    var out = '';
+    for (var i = 0; i < node._children.length; i++) {
+        var child = node._children[i];
+        if (child._tag === '#text') {
+            out += child._text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        } else if (child._tag === '#comment') {
+            out += '<!--' + child._text + '-->';
+        } else {
+            out += '<' + child._tag;
+            for (var name in child._attrs) {
+                if (!Object.prototype.hasOwnProperty.call(child._attrs, name)) continue;
+                out += ' ' + name + '="' + String(child._attrs[name]).replace(/"/g, '&quot;') + '"';
+            }
+            out += '>';
+            if (!__VOID_TAGS__[child._tag]) {
+                out += __serialize_children__(child) + '</' + child._tag + '>';
+            }
+        }
+    }
+    return out;
+}
+function __clone_node__(node, deep) {
+    var clone;
+    if (node._tag === '#text') {
+        clone = __make_text_node__(node._text);
+    } else if (node._tag === '#comment') {
+        clone = __make_comment_node__(node._text);
+    } else {
+        clone = __make_element__(node._tag, {}, '');
+        clone._attrs = {};
+        for (var name in node._attrs) {
+            if (Object.prototype.hasOwnProperty.call(node._attrs, name)) {
+                clone._attrs[name] = node._attrs[name];
+            }
+        }
+        if (node._tag === 'input' || node._tag === 'textarea' || node._tag === 'select') {
+            clone._value = node.value;
+            clone._checked = node.checked;
+        }
+    }
+    if (deep && node._children && node._children.length) {
+        for (var i = 0; i < node._children.length; i++) {
+            var child = __clone_node__(node._children[i], true);
+            child._parent = clone;
+            clone._children.push(child);
+        }
+    }
+    if (deep && node._tag === 'template' && node._content) {
+        clone._content = __clone_node__(node._content, true);
+        clone._content._parent = null;
+    }
+    return clone;
+}
+
+// Browser DOM accessors live on Node/Element/Text prototypes. Some libraries
+// (notably Svelte 5) feature-detect with
+// `Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get`.
+// NOC's mock installs accessors per node object, so mirror the same descriptor
+// functions onto the prototypes. Instance accessors still shadow these, so
+// behaviour is unchanged.
+(function install_node_prototype_accessors() {
+    var names = [
+        'firstChild', 'lastChild', 'nextSibling', 'previousSibling',
+        'parentNode', 'parentElement', 'ownerDocument',
+        'nodeType', 'nodeName', 'tagName',
+        'textContent', 'childNodes', 'children'
+    ];
+    function install(proto) {
+        if (!proto) return;
+        var sample = __make_element__('div', {}, 'sample');
+        var text = __make_text_node__('x');
+        text._parent = sample;
+        sample._children = [text];
+        for (var i = 0; i < names.length; i++) {
+            var name = names[i];
+            if (Object.getOwnPropertyDescriptor(proto, name)) continue;
+            var descriptor = Object.getOwnPropertyDescriptor(sample, name);
+            if (descriptor) {
+                try { Object.defineProperty(proto, name, descriptor); } catch (e) {}
+            }
+        }
+    }
+    install(Node.prototype);
+    install(Element.prototype);
+    install(Text.prototype);
+    install(Comment.prototype);
+    install(Document.prototype);
+    install(DocumentFragment.prototype);
+})();
 function __node_arg__(value) {
     if (typeof value === 'string' || typeof value === 'number') {
         return __make_text_node__(String(value));
@@ -2550,6 +2815,7 @@ function __mo_schedule__() {
 
 function __mo_queue__(target, type, attributeName, oldValue, addedNodes, removedNodes) {
     __dom_version__++;
+    __inner_text_dirty__ = true;
     if (!__mutation_observers__.length) return;
     var prev = null;
     var next = null;
@@ -2849,6 +3115,18 @@ Event.prototype.stopImmediatePropagation = function () {
     this._stop = true;
     this._stopImmediate = true;
 };
+Event.prototype.composedPath = function () {
+    if (this._path) return this._path.slice();
+    var path = [];
+    var node = this.target;
+    while (node) {
+        path.push(node);
+        if (node === document) node = window;
+        else if (node === window || node === globalThis) node = null;
+        else node = node._parent || (node === __document_element__ ? document : null);
+    }
+    return path;
+};
 
 EventTarget.prototype.addEventListener = function (type, fn, options) {
     __add_listener__(this, type, fn, options);
@@ -2999,8 +3277,13 @@ function __dispatch_event__(target, event) {
             else node = null;
         }
     }
+    event._path = path;
     for (var i = 0; i < path.length; i++) {
         event.currentTarget = path[i];
+        if (typeof __noc_event_trace__ !== 'undefined') {            var __tlist = __listener_list__(path[i], event.type);
+            __console_log__('[event] ' + event.type + ' -> ' + (path[i]._tag || path[i].nodeName || '?')
+                + ' (' + __tlist.length + ' listeners)');
+        }
         __call_listeners__(path[i], event);
         if (event._stop) break;
         if (!event.bubbles && i === 0) break;
@@ -3724,6 +4007,7 @@ var document = {
         __created_elements__.push(node);
         return node;
     },
+    importNode: function (node, deep) { return __clone_node__(node, !!deep); },
     createRange: function () { return new Range(); },
     createTreeWalker: function (root, whatToShow, filter) {
         return new TreeWalker(root, whatToShow, filter);
@@ -3785,6 +4069,7 @@ var __location_state__ = {
     hash: '',
     origin: 'https://example.invalid'
 };
+var __cors_enabled__ = false;
 function __apply_location_url__(value) {
     try {
         var u = new URL(String(value), __location_state__.href);
@@ -3800,10 +4085,46 @@ function __apply_location_url__(value) {
         return null;
     }
 }
-function __set_location_base__(href) { __apply_location_url__(href); }
+function __set_location_base__(href) { __cors_enabled__ = true; __apply_location_url__(href); }
 function __navigate__(value) {
-    var u = __apply_location_url__(value);
-    if (!u) return;
+    var before = __location_state__.href;
+    var u;
+    try {
+        u = new URL(String(value), before);
+    } catch (e) {
+        return;
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        // Only allow file navigation from an already-file document. This
+        // blocks javascript:, data:, and remote pages reaching local files.
+        if (!(u.protocol === 'file:' && __location_state__.protocol === 'file:')) {
+            if (typeof __console_log__ === 'function') {
+                __console_log__('[navigation blocked] unsupported scheme ' + u.protocol);
+            }
+            return;
+        }
+    }
+    // Same-document fragment navigation: update history and fire hashchange,
+    // but do not ask the host to reload the page.
+    try {
+        var oldUrl = new URL(before);
+        if (oldUrl.protocol === u.protocol
+            && oldUrl.host === u.host
+            && oldUrl.pathname === u.pathname
+            && oldUrl.search === u.search
+            && before !== u.href) {
+            __history_update__(__history_state__.state, '', u.href, false);
+            __dispatch_event__(window, new Event('hashchange', { bubbles: false }));
+            // Some history routers (React Router's hash history) listen only
+            // for popstate. Fragment navigation creates a same-document history
+            // entry, so mirror the traversal event too.
+            var pop = new Event('popstate', { bubbles: false });
+            pop.state = __history_state__.state;
+            __dispatch_event__(window, pop);
+            return;
+        }
+    } catch (e) {}
+    __apply_location_url__(u.href);
     if (typeof __native_navigate__ === 'function') __native_navigate__(u.href);
     __dispatch_event__(window, new Event('navigate', { bubbles: false }));
 }
@@ -3815,6 +4136,12 @@ var location = {
     get pathname() { return __location_state__.pathname; },
     get search() { return __location_state__.search; },
     get hash() { return __location_state__.hash; },
+    set hash(v) {
+        var next = String(v);
+        if (next && next.charAt(0) !== '#') next = '#' + next;
+        if (!next) next = __location_state__.pathname + __location_state__.search;
+        __navigate__(next);
+    },
     get origin() { return __location_state__.origin; },
     assign: function (url) { __navigate__(url); },
     replace: function (url) { __navigate__(url); },
@@ -3989,20 +4316,61 @@ var __selection__ = {
 function getSelection() {
     return __selection__;
 }
-var __history_state__ = { state: null, length: 1 };
+var __history_state__ = { state: null, length: 1, entries: [], index: 0 };
+function __history_ensure__() {
+    var hs = __history_state__;
+    if (!hs.entries.length) {
+        hs.entries = [{ state: hs.state, url: __location_state__.href }];
+        hs.index = 0;
+        hs.length = 1;
+    }
+}
 function __history_update__(state, title, url, replace) {
-    __history_state__.state = state === undefined ? null : state;
+    var hs = __history_state__;
+    __history_ensure__();
+    hs.state = state === undefined ? null : state;
     if (url !== undefined && url !== null) __apply_location_url__(url);
-    if (!replace) __history_state__.length += 1;
+    var entry = { state: hs.state, url: __location_state__.href };
+    if (replace) {
+        hs.entries[hs.index] = entry;
+    } else {
+        hs.entries = hs.entries.slice(0, hs.index + 1);
+        hs.entries.push(entry);
+        hs.index = hs.entries.length - 1;
+    }
+    hs.length = hs.entries.length;
+}
+function __history_go__(delta) {
+    var hs = __history_state__;
+    __history_ensure__();
+    delta = Number(delta);
+    if (!isFinite(delta)) return false;
+    var target = hs.index + Math.trunc(delta);
+    if (target < 0 || target >= hs.entries.length) return false;
+    var oldHash = __location_state__.hash;
+    hs.index = target;
+    hs.state = hs.entries[target].state;
+    __apply_location_url__(hs.entries[target].url);
+    if (typeof __noc_event_trace__ !== 'undefined') {
+        __console_log__('[history] go ' + delta + ' -> ' + __location_state__.href
+            + ' idx=' + hs.index + '/' + hs.entries.length);
+    }
+    var event = new Event('popstate', { bubbles: false });
+    event.state = hs.state;
+    __dispatch_event__(window, event);
+    if (oldHash !== __location_state__.hash) {
+        __dispatch_event__(window, new Event('hashchange', { bubbles: false }));
+    }
+    return true;
 }
 var history = {
     get state() { return __history_state__.state; },
     get length() { return __history_state__.length; },
     pushState: function (state, title, url) { __history_update__(state, title, url, false); },
     replaceState: function (state, title, url) { __history_update__(state, title, url, true); },
-    go: function () {},
-    back: function () {},
-    forward: function () {}
+    go: function (delta) { __history_go__(delta); },
+    back: function () { __history_go__(-1); },
+    forward: function () { __history_go__(1); }
 };
 var localStorage = {
     _data: {},
@@ -5944,6 +6312,9 @@ fn pump_events(
                 } = event_loop.borrow_mut().timers.remove(idx);
                 match callback.clone().restore(ctx) {
                     Ok(func) => {
+                        if std::env::var_os("NOC_TRACE_EVENTS").is_some() {
+                            eprintln!("[noc-timer] fire #{timer_id}");
+                        }
                         let (result, tripped) =
                             call_with_budget(|| func.call::<_, rquickjs::Value>(()));
                         if tripped {
@@ -6213,6 +6584,14 @@ fn run_pipeline_inner_ext(
         .use_rustls_tls()
         .user_agent(BROWSER_USER_AGENT)
         .cookie_provider(std::sync::Arc::clone(cookie_jar()))
+        .redirect(reqwest::redirect::Policy::limited(max_redirects()))
+        .build()?;
+    // Cross-origin requests with credentials=omit/same-origin must not attach
+    // cookies. This client has no cookie provider.
+    let http_client_no_cookies = reqwest::Client::builder()
+        .use_rustls_tls()
+        .user_agent(BROWSER_USER_AGENT)
+        .redirect(reqwest::redirect::Policy::limited(max_redirects()))
         .build()?;
     let script_client = shared_blocking_client().clone();
     let (loop_tx, mut loop_rx) = tokio::sync::mpsc::unbounded_channel::<LoopMsg>();
@@ -6449,6 +6828,7 @@ fn run_pipeline_inner_ext(
             {
                 let el_state = Rc::clone(&event_loop);
                 let client = http_client.clone();
+                let no_cookies = http_client_no_cookies.clone();
                 let handle = tokio_handle.clone();
                 let tx = loop_tx.clone();
                 globals.set(
@@ -6459,6 +6839,7 @@ fn run_pipeline_inner_ext(
                               method: String,
                               headers_json: String,
                               body: Option<String>,
+                              use_cookies: bool,
                               on_resolve: Function<'_>,
                               on_reject: Function<'_>| {
                             let resolve_ctx = on_resolve.ctx().clone();
@@ -6477,15 +6858,34 @@ fn run_pipeline_inner_ext(
                             state.next_id += 1;
                             let stream_id = state.next_id;
                             state.next_id += 1;
+                            let over_limit = state.fetches.len() >= max_concurrent_fetches();
+                            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
                             state.fetches.insert(
                                 id,
                                 PendingFetch {
                                     on_resolve: p_resolve,
                                     on_reject: p_reject,
+                                    cancel: if over_limit { None } else { Some(cancel_tx) },
                                 },
                             );
+                            drop(state);
 
-                            let client = client.clone();
+                            if over_limit {
+                                let _ = tx.send(LoopMsg::FetchHeaders {
+                                    id,
+                                    result: Err(format!(
+                                        "Too many concurrent requests (limit {})",
+                                        max_concurrent_fetches()
+                                    )),
+                                });
+                                return id;
+                            }
+
+                            let client = if use_cookies {
+                                client.clone()
+                            } else {
+                                no_cookies.clone()
+                            };
                             let tx = tx.clone();
                             let stream_handle = handle.clone();
                             handle.spawn(async move {
@@ -6496,7 +6896,20 @@ fn run_pipeline_inner_ext(
                                 if let Some(body) = body {
                                     request = request.body(body);
                                 }
-                                match request.send().await {
+                                let response = tokio::select! {
+                                    result = request.send() => Some(result),
+                                    _ = cancel_rx => None,
+                                };
+                                let Some(response) = response else {
+                                    let _ = tx.send(LoopMsg::FetchHeaders {
+                                        id,
+                                        result: Err(
+                                            "AbortError: The operation was aborted.".to_string(),
+                                        ),
+                                    });
+                                    return;
+                                };
+                                match response {
                                     Ok(resp) => {
                                         let status = resp.status().as_u16();
                                         if std::env::var_os("NOC_TRACE_FETCH").is_some() {
@@ -6558,8 +6971,24 @@ fn run_pipeline_inner_ext(
                                     }
                                 }
                             });
+                            id
                         },
                     )?,
+                )?;
+            }
+
+            // Bridge: __native_fetch_abort__(id) cancels a pending request.
+            {
+                let el_state = Rc::clone(&event_loop);
+                globals.set(
+                    "__native_fetch_abort__",
+                    Function::new(ctx.clone(), move |id: usize| {
+                        if let Some(pending) = el_state.borrow_mut().fetches.remove(&id) {
+                            if let Some(cancel) = pending.cancel {
+                                let _ = cancel.send(());
+                            }
+                        }
+                    })?,
                 )?;
             }
 
@@ -6836,39 +7265,221 @@ function __response_from_native__(status, headersJson, streamId) {
     return response;
 }
 
-function fetch(input, init) {
-    var request = input instanceof Request ? input : new Request(input, init);
-    var headers = {};
-    request.headers.forEach(function (value, name) {
-        if (name !== 'cookie' && name !== 'host') headers[name] = value;
-    });
-    var body = null;
-    if (request.body !== null && request.body !== undefined
-        && request.method !== 'GET' && request.method !== 'HEAD') {
-        if (typeof request.body === 'string') {
-            body = request.body;
-        } else if (typeof URLSearchParams !== 'undefined' && request.body instanceof URLSearchParams) {
-            headers['content-type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
-            body = request.body.toString();
-        } else if (typeof Blob !== 'undefined' && request.body instanceof Blob) {
-            body = new TextDecoder('utf-8').decode(request.body._bytes);
-        } else {
-            body = String(request.body);
-        }
-    }
-    return new Promise(function(resolve, reject) {
-        __native_fetch__(
-            request.url,
-            request.method,
+var __CORS_SAFELISTED_HEADERS__ = {
+    'accept': 1, 'accept-language': 1, 'content-language': 1,
+    'content-type': 1, 'range': 1
+};
+var __CORS_SAFELISTED_RESPONSE_HEADERS__ = {
+    'cache-control': 1, 'content-language': 1, 'content-length': 1,
+    'content-type': 1, 'expires': 1, 'last-modified': 1, 'pragma': 1
+};
+function __fetch_origin__(url) {
+    try { return new URL(String(url)).origin; } catch (e) { return 'null'; }
+}
+function __fetch_scheme__(url) {
+    try { return new URL(String(url)).protocol; } catch (e) { return ''; }
+}
+function __cors_simple_method__(method) {
+    method = String(method).toUpperCase();
+    return method === 'GET' || method === 'HEAD' || method === 'POST';
+}
+function __cors_simple_header__(name, value) {
+    name = String(name).toLowerCase();
+    if (!__CORS_SAFELISTED_HEADERS__[name]) return false;
+    if (name !== 'content-type') return true;
+    value = String(value).toLowerCase().split(';')[0].trim();
+    return value === 'application/x-www-form-urlencoded'
+        || value === 'multipart/form-data'
+        || value === 'text/plain';
+}
+function __start_native_fetch__(url, method, headers, body, useCookies) {
+    var control = { id: 0 };
+    control.promise = new Promise(function (resolve, reject) {
+        control.id = __native_fetch__(
+            url,
+            method,
             JSON.stringify(headers),
             body,
-            function(status, headersJson, streamId) {
+            useCookies,
+            function (status, headersJson, streamId) {
                 resolve(__response_from_native__(status, headersJson, streamId));
             },
-            function(errMsg) {
+            function (errMsg) {
                 reject(new Error(errMsg));
             }
         );
+    });
+    return control;
+}
+function __cors_preflight__(url, method, headers) {
+    var names = [];
+    for (var name in headers) {
+        if (!Object.prototype.hasOwnProperty.call(headers, name)) continue;
+        if (name === 'origin') continue;
+        if (!__cors_simple_header__(name, headers[name])) {
+            names.push(name);
+        }
+    }
+    var preflight = {
+        origin: location.origin,
+        'access-control-request-method': method
+    };
+    if (names.length) preflight['access-control-request-headers'] = names.join(',');
+    return __start_native_fetch__(url, 'OPTIONS', preflight, null, false).promise
+        .then(function (response) {
+            var allowOrigin = response.headers.get('access-control-allow-origin');
+            if (allowOrigin !== '*' && allowOrigin !== location.origin) {
+                throw new TypeError('CORS preflight: origin not allowed');
+            }
+            var allowMethods = (response.headers.get('access-control-allow-methods') || '')
+                .toLowerCase().split(',').map(function (s) { return s.trim(); });
+            if (allowMethods.indexOf('*') === -1
+                && allowMethods.indexOf(String(method).toLowerCase()) === -1) {
+                throw new TypeError('CORS preflight: method not allowed');
+            }
+            var allowHeaders = (response.headers.get('access-control-allow-headers') || '')
+                .toLowerCase().split(',').map(function (s) { return s.trim(); });
+            for (var i = 0; i < names.length; i++) {
+                if (allowHeaders.indexOf('*') === -1
+                    && allowHeaders.indexOf(names[i].toLowerCase()) === -1) {
+                    throw new TypeError('CORS preflight: header not allowed: ' + names[i]);
+                }
+            }
+            return true;
+        });
+}
+function __cors_validate_response__(response, credentialsInclude) {
+    var allowOrigin = response.headers.get('access-control-allow-origin');
+    if (allowOrigin !== '*' && allowOrigin !== location.origin) {
+        throw new TypeError('CORS: origin not allowed');
+    }
+    if (credentialsInclude) {
+        if (allowOrigin === '*') throw new TypeError('CORS: wildcard origin with credentials');
+        if (response.headers.get('access-control-allow-credentials') !== 'true') {
+            throw new TypeError('CORS: credentials not allowed');
+        }
+    }
+    var exposed = (response.headers.get('access-control-expose-headers') || '')
+        .toLowerCase().split(',').map(function (s) { return s.trim(); });
+    var filtered = {};
+    response.headers.forEach(function (value, name) {
+        if (__CORS_SAFELISTED_RESPONSE_HEADERS__[name]
+            || name.indexOf('access-control-') === 0
+            || exposed.indexOf(name) !== -1
+            || exposed.indexOf('*') !== -1) {
+            filtered[name] = value;
+        }
+    });
+    response.headers = new Headers(filtered);
+}
+
+function fetch(input, init) {
+    var request = input instanceof Request ? input : new Request(input, init);
+    return new Promise(function (resolve, reject) {
+        var scheme = __fetch_scheme__(request.url);
+        if (scheme !== 'http:' && scheme !== 'https:') {
+            reject(new TypeError('fetch: unsupported URL scheme ' + (scheme || '(invalid)')));
+            return;
+        }
+
+        var sameOrigin = !__cors_enabled__
+            || __fetch_origin__(request.url) === location.origin;
+        var enforceCors = __cors_enabled__ && !sameOrigin;
+        var credentials = request.credentials || 'same-origin';
+        var includeCredentials = sameOrigin
+            ? credentials !== 'omit'
+            : credentials === 'include';
+
+        var headers = {};
+        request.headers.forEach(function (value, name) {
+            if (name !== 'cookie' && name !== 'host') headers[name] = value;
+        });
+        if (enforceCors && request.mode !== 'no-cors') headers.origin = location.origin;
+
+        var body = null;
+        if (request.body !== null && request.body !== undefined
+            && request.method !== 'GET' && request.method !== 'HEAD') {
+            if (typeof request.body === 'string') {
+                body = request.body;
+            } else if (typeof URLSearchParams !== 'undefined' && request.body instanceof URLSearchParams) {
+                headers['content-type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+                body = request.body.toString();
+            } else if (typeof Blob !== 'undefined' && request.body instanceof Blob) {
+                body = new TextDecoder('utf-8').decode(request.body._bytes);
+            } else {
+                body = String(request.body);
+            }
+        }
+
+        var simple = __cors_simple_method__(request.method);
+        if (simple) {
+            for (var name in headers) {
+                if (name === 'origin') continue;
+                if (!__cors_simple_header__(name, headers[name])) {
+                    simple = false;
+                    break;
+                }
+            }
+        }
+
+        var controls = [];
+        var settled = false;
+        var signal = request.signal;
+        function cleanup() {
+            if (signal) signal.removeEventListener('abort', onAbort);
+        }
+        function finishResolve(response) {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(response);
+        }
+        function finishReject(error) {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(error);
+        }
+        function onAbort() {
+            for (var i = 0; i < controls.length; i++) {
+                if (controls[i].id) __native_fetch_abort__(controls[i].id);
+            }
+            finishReject(__abort_error__(signal.reason));
+        }
+        if (signal && signal.aborted) {
+            finishReject(__abort_error__(signal.reason));
+            return;
+        }
+        if (signal) signal.addEventListener('abort', onAbort);
+
+        var chain;
+        if (enforceCors && request.mode !== 'no-cors' && !simple) {
+            controls.push({ id: 0, promise: __cors_preflight__(request.url, request.method, headers) });
+            chain = controls[0].promise.then(function () {
+                var control = __start_native_fetch__(
+                    request.url, request.method, headers, body, includeCredentials
+                );
+                controls.push(control);
+                return control.promise;
+            });
+        } else {
+            var control = __start_native_fetch__(
+                request.url, request.method, headers, body, includeCredentials
+            );
+            controls.push(control);
+            chain = control.promise;
+        }
+        chain.then(function (response) {
+            try {
+                if (enforceCors && request.mode !== 'no-cors') {
+                    __cors_validate_response__(response, includeCredentials);
+                }
+            } catch (error) {
+                finishReject(error);
+                return;
+            }
+            finishResolve(response);
+        }, finishReject);
     });
 }
 "#;
@@ -6881,6 +7492,9 @@ function fetch(input, init) {
 
             ctx.eval::<(), _>(bootstrap)?;
             phase!("bootstrap JS");
+            if std::env::var_os("NOC_TRACE_EVENTS").is_some() {
+                let _ = ctx.eval::<(), _>("globalThis.__noc_event_trace__ = true;");
+            }
 
             if let Some(base) = base_url {
                 let expr = format!("__set_location_base__({})", js_string_literal(base));
@@ -7029,7 +7643,7 @@ function fetch(input, init) {
             phase!("interactive ready");
 
             // ── 7. Read back final innerText + rendered visible text ─────────────
-            let result: String = ctx.eval("__inner_text__")?;
+            let result: String = ctx.eval("__read_inner_text__()")?;
             let rendered: String = ctx
                 .eval("__render_visible_text__()")
                 .unwrap_or_else(|_| result.clone());
