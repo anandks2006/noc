@@ -1,1 +1,28 @@
-/target
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Debug symbols and crash dumps
+*.pdb
+*.dSYM/
+*.stackdump
+
+# Local test/capture artifacts
+*.out
+*.err
+*.log
+*.tmp
+*.bak
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local environment/secret files
+.env
+.env.*

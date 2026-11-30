@@ -11,6 +11,10 @@ path = "src/lib.rs"
 name = "noc-spike"
 path = "src/main.rs"
 
+[[bin]]
+name = "noc"
+path = "src/bin/noc.rs"
+
 [dependencies]
 # QuickJS-NG bindings (latest)
 rquickjs = { version = "0.15", features = ["full"] }
@@ -25,8 +29,26 @@ futures-util = "0.3"
 html5ever = "0.40"
 markup5ever_rcdom = "0.40"
 
+# URL parsing (already in reqwest's dependency tree) + JSON for the JS bridge
+url = "2"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+
 # Async runtime (current_thread event loop + mock server in tests)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
 
 # Error handling
 anyhow = "1"
+
+# Faster, lower-fragmentation allocator for the TUI binary
+mimalloc = "0.1"
+
+# Web Crypto: ECDSA P-256 + SHA-256 (real key material stays Rust-side)
+p256 = { version = "0.13", features = ["ecdsa"] }
+sha2 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+# Terminal UI
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+unicode-width = "0.2"

@@ -1,0 +1,122 @@
+# Known limitations — tracked debt
+
+This file records behaviour that is deliberately incomplete or skipped. It is
+not a bug list for upstream sites; it is the list of things this browser spike
+knows it does not do yet, so they are not quietly lost.
+
+Last updated: 2026-11-30 (session 33).
+
+## MutationObserver
+
+Implemented in session 19: `childList`, `attributes`, `characterData`, basic
+`subtree`, `attributeFilter`, old-value options, `takeRecords`, `disconnect`,
+and Promise-microtask delivery.
+
+Fixed in session 32: MO-1 (`replaceChild`/`append`/`prepend`/`before`/`after`),
+MO-2 (record `previousSibling`/`nextSibling`), MO-3 (`element.style.x = ...`
+emits an `attributes` record for `style`), MO-4 (`textContent` records an added
+replacement text node), MO-5 (`FILTER_REJECT` prunes the subtree), and MO-6
+(TreeWalker child/sibling methods descend through skipped nodes).
+
+| ID | Gap | Consequence |
+|---|---|---|
+| MO-7 | Shadow-root/subtree crossing is not modelled | **Deferred until Shadow DOM exists.** Mutations inside a shadow root cannot be observed because `attachShadow`/`ShadowRoot` themselves are not built; a partial traversal model would be misleading |
+
+## Interactive browser session (session 23)
+
+Implemented: numbered links/buttons/inputs, focus navigation, real click and
+navigation, text input/textarea editing, checkbox/radio/select toggling, button
+activation, and form submit dispatch/serialization.
+
+Tracked gaps:
+
+| ID | Gap |
+|---|---|
+| IX-3 | `contenteditable` and double-click-to-edit are not implemented |
+| IX-4 | Form POST is constructed and reported but not sent; only GET navigates |
+| IX-5 | Hash links (`#/active`, `#/completed`) are ignored, so TodoMVC filter links do not change the route |
+| IX-6 | Select controls cycle options with Enter/Space; there is no native dropdown |
+| IX-7 | Link navigation reloads the page in a fresh session; there is no bfcache/client-side route preservation |
+| IX-8 | Form serialization is basic: no file inputs, image submit coordinates, enctype variants, or submitter overrides |
+| IX-9 | Focus is keyboard-only; there is no mouse/terminal pointer hit-testing |
+| IX-10 | Interactive initial settle is capped at 2 s and each post-command pump at 30 ms; timers more than 100 ms away on load (30 ms after commands) stay pending (a responsiveness bound, not a separate engine) |
+| IX-11 | `b` back repaints a bounded in-memory page cache and then refetches/re-executes the page; there is no forward history, bfcache, or module-source cache, so the refreshed heavy page can still take seconds to load |
+| IX-12 | `UiEvent::Preview` paints static text before slow modules settle; preview elements are not interactive and activation/focus/back keys are ignored until the final `Loaded` snapshot |
+| IX-13 | The Back cache holds at most 6 entries / 4 MiB each / 12 MiB total; larger pages show the normal loading screen on Back instead of being cached |
+| IX-14 | Background re-render is coalesced to 80 ms and triggers only on `__dom_version__` changes (tree/attribute/`.style` writes). Layout/paint-only changes and mutations that never touch the mock DOM are not detected; very busy pages still push full snapshots. Element indices are positional, so a re-render that reorders controls can shift what a focused control refers to |
+| IX-15 | Semantic rendering is text markers only (no bold). `<ol start>`/`value` are ignored (sibling count), table cells are flattened to one line (nested blocks in a cell lose structure), and controls inside cells are registered but cell text is collapsed |
+| IX-16 | External stylesheets are fetched for `media=all/screen` only; `@import`, media-query evaluation, CSP/SRI, and load-order fidelity are not implemented. Fetched sheets are appended after inline `<style>`, so later rules win selector ties. Caps: 16 sheets, 8 MiB total, 2 MiB each |
+| IX-17 | CSS support is still limited to `#id` / `.class` / `tag` / simple `tag#id.class` selectors; descendant/combinator/pseudo/attribute selectors and most properties are ignored |
+| IX-18 | QuickJS has a 512 MiB default heap cap (`NOC_JS_HEAP_MB`, `0` disables). Pages over the cap fail with a recoverable "page too heavy" error; a page that legitimately needs more must raise the limit. QuickJS reports allocation failure with an empty exception message, so some failures are classified by the formatted error text or ≥95% heap usage |
+| IX-19 | mimalloc is installed only in the `noc` binary; the library, `noc-spike` CLI, and test binaries use the system allocator |
+
+## Session 32 scope notes
+
+| Area | Deliberately not done |
+|---|---|
+| Mouse | Hit-testing maps a cell to the element whose `[n]` marker/label span covers it; it is not glyph-perfect beyond that span. Mouse capture is crossterm-native (WinAPI on Windows, ANSI on Unix). Clicking non-interactive text is a no-op |
+| Wrapping | Long lines wrap to terminal width; scroll/mouse/focus use visual rows. Tokens are split at the width boundary, so a marker wider than the entire terminal (never in practice) would split across rows. Wrapping is rebuilt for the whole document on each snapshot/width change; very large pages pay that O(lines) cost |
+| Resize | Resize recomputes width, wrapping, viewport height, clamps scroll/visual row, re-ensures focus visibility, and clears/redraws |
+| Find | `/` searches literal substrings (ASCII case-insensitive), highlights all matches, `Enter` jumps to the next, `Esc` clears. No regex, whole-word, or reverse search |
+| Copy | `y` yanks the visible viewport as newline-joined text using OSC 52 (no clipboard crate). No visual selection UI, no line-range selection, no bracketed-paste handling; terminal paste arrives as ordinary key input |
+| Unicode | `unicode-width` is used for marker hit-testing columns. Rendering width is ratatui's; wide CJK/emoji do not shift mouse targets. No grapheme-cluster editing or emoji ZWJ cursor rules |
+| CSS | Deferred: full cascade/`!important`/origin, media queries, pseudo-elements, `:hover`/`:focus` state, general sibling `~`, `:not`/`:is`/`:where`, `@import`, and properties beyond `display`/`visibility` (plus custom properties). Hover-only controls (e.g., TodoMVC per-item delete) are correctly hidden and currently unreachable |
+| TodoMVC demo | Per-item delete is hover-only and now correctly hidden; `--demo` uses **Clear completed** for the delete step. Add/complete/delete still verified end to end |
+| Range/Selection | Minimal programmatic `Range`/`Selection` only (`selectNode`, `selectNodeContents`, `setStart`/`setEnd`, `collapse`, `cloneRange`, `toString`, `addRange`/`removeAllRanges`). No selection UI, contenteditable editing, or multi-range selections |
+| Templates | Parsed `<template>` children are moved to `template.content` and excluded from rendering. `innerHTML` parsing for template content is not implemented |
+| Fragments | `appendChild`/`insertBefore` move a fragment's children and clear it. `replaceChildren` and fragment `innerHTML` parsing are not implemented |
+| Images | Only `alt` is rendered (`[image: alt]` / `[image]`). No `src`, `title`, dimensions, lazy loading, or image decoding |
+| Live CSS | Class/attribute/style changes re-render and invalidate the computed-style cache. There is still no `:hover`/`:focus` state, media-query evaluation, or full cascade |
+| Modules | Circular and dynamic imports work. Static module evaluation failures are logged and recorded in `__noc_errors__`, but are not catchable by page code (matching browser static-import semantics); dynamic `import()` failures are catchable promises |
+| Rejections | Unhandled rejections are logged to stderr (`[js unhandled rejection] ...`). There is no `unhandledrejection` DOM event and no TUI warning surface |
+| Teardown | Navigation drops the old context and clears its timers/fetches; a test proves old-page timers do not fire. In-flight host fetch tasks may finish and send to a dropped channel (their results are discarded) |
+| Time budget | `NOC_SCRIPT_BUDGET_MS` (default 3000, `0` disables) uses the QuickJS interrupt handler. It is wall-clock and blocking module downloads are added back; other blocking Rust bridges inside eval are not individually discounted. Timer/fetch/promise callbacks are armed separately. A page that legitimately needs more than the budget reports "page unresponsive" until the limit is raised |
+
+## Other currently known gaps
+
+These were observed during the session-20/21 rechecks and are not fixed in this
+round.
+
+| ID | Gap | Observed at |
+|---|---|---|
+| JS-1 | `TypeError: not a function` at `617936.*.js:184:3925` (call site not yet diagnosed) | chatgpt.com |
+| API-1 | `r.append` is not a function (likely `URLSearchParams.append` / `FormData.append` / `Headers.append`; not diagnosed) | hoppscotch.io |
+| CSS-1 | `CSS` / `CSSStyleSheet` / `adoptedStyleSheets` are not implemented | vaadin.com: `ReferenceError: CSS is not defined` in `vaadin-button.js` |
+| DOM-1 | `document.createHTMLDocument` is not implemented | youtube.com `webcomponents-sd.js`: `cannot read property 'createHTMLDocument' of undefined` |
+| PERF-3 | `performance.timing` is a static zero-valued Navigation Timing object, not real navigation data; `getEntriesByType('navigation')` / `PerformanceNavigationTiming` are not implemented | accepted for YouTube's telemetry-only `responseStart` read; real navigation metrics would need actual data |
+| CANVAS-1 | `HTMLCanvasElement.getContext` is not implemented | youtube.com |
+| NET-1 | `WebSocket` is not implemented | tradingview.com |
+
+## Structural gaps (not leaf stubs)
+
+These remain deliberately unbuilt because they are subsystems, not small fixes:
+
+1. **Custom elements + Shadow DOM** — `customElements.define/get/whenDefined`,
+   lifecycle callbacks, `attachShadow`, `ShadowRoot`, slots, shadow-aware
+   selectors/styles, and constructable stylesheets.
+2. **WebSocket** — real async TCP/TLS client, readyState, send/close, events,
+   binary frames, and backpressure.
+3. **Canvas** — `HTMLCanvasElement.getContext` and real 2D/WebGL rendering.
+4. **Constructable stylesheets** — `CSS`, `CSSStyleSheet`, `adoptedStyleSheets`
+   (also tracked as CSS-1 above).
+
+## Recently cleared
+
+- `URL.prototype.searchParams` (session 20).
+- `Blob` with `size` / `type` / `text()` / `arrayBuffer()` (session 20).
+- `NodeFilter`, `document.createTreeWalker`, and `document.createNodeIterator`
+  (session 20).
+- `File` with `name` / `lastModified` on top of `Blob` (session 21).
+- `classList.replace` (session 21).
+- `document.currentScript` (session 21).
+- `performance.mark()` returning a `PerformanceEntry`-shaped object with
+  `startTime` (session 21).
+- `performance.timing.responseStart` (static zero object; cleared the
+  YouTube instrumentation read, session 21).
+- Numbered interactive controls, focus/highlight, real click/navigation, text
+  input/textarea, checkbox/radio/select, form submit dispatch + GET
+  serialization (session 23). See the IX-* gaps above for the intentional
+  limits.
+- Interactive session unified onto the real async engine: real fetch/
+  streaming, timers, and module loader; the separate stub runtime is gone
+  (session 24).

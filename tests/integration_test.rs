@@ -7,7 +7,37 @@
 /// Test pages live in `test_pages/` relative to the workspace root (Cargo sets the
 /// working directory to the workspace root when running `cargo test`).
 use noc_spike::run_pipeline;
+use rquickjs::{CatchResultExt, Context, Module, Runtime};
+use std::collections::HashMap;
 use std::fs;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+fn t0() -> Instant {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    *T0.get_or_init(Instant::now)
+}
+
+fn timed<F: FnOnce()>(name: &str, f: F) {
+    let start = Instant::now();
+    println!(
+        "[{:6.1}ms] {:?} START {} on {:?}",
+        (start - t0()).as_secs_f64() * 1000.0,
+        start,
+        name,
+        std::thread::current().id()
+    );
+    f();
+    let end = Instant::now();
+    println!(
+        "[{:6.1}ms] {:?} END   {} (took {:.1}ms) on {:?}",
+        (end - t0()).as_secs_f64() * 1000.0,
+        end,
+        name,
+        (end - start).as_secs_f64() * 1000.0,
+        std::thread::current().id()
+    );
+}
 
 // ── Helper ────────────────────────────────────────────────────────────────────
 
@@ -21,74 +51,81 @@ fn load_and_run(rel_path: &str) -> String {
 
 #[test]
 fn test_static_html() {
-    let output = load_and_run("test_pages/static.html");
-    assert_eq!(
-        output,
-        "Static Test Hello from static HTML This is a paragraph with bold text . No JavaScript required.",
-        "static.html: unexpected output"
-    );
+    timed("test_static_html", || {
+        let output = load_and_run("test_pages/static.html");
+        assert_eq!(
+            output,
+            "Static Test Hello from static HTML This is a paragraph with bold text . No JavaScript required.",
+            "static.html: unexpected output"
+        );
+    });
 }
 
 #[test]
 fn test_dynamic_js_sets_innertext() {
-    let output = load_and_run("test_pages/dynamic.html");
-    assert_eq!(
-        output,
-        "hello from javascript",
-        "dynamic.html: expected JS to overwrite innerText"
-    );
+    timed("test_dynamic_js_sets_innertext", || {
+        let output = load_and_run("test_pages/dynamic.html");
+        assert_eq!(
+            output, "hello from javascript",
+            "dynamic.html: expected JS to overwrite innerText"
+        );
+    });
 }
 
 // ── Task 2a: setTimeout ───────────────────────────────────────────────────────
 
 #[test]
 fn test_settimeout_callback_runs() {
-    let output = load_and_run("test_pages/timers.html");
-    assert_eq!(
-        output,
-        "after timer",
-        "timers.html: setTimeout callback did not run or did not set innerText"
-    );
+    timed("test_settimeout_callback_runs", || {
+        let output = load_and_run("test_pages/timers.html");
+        assert_eq!(
+            output, "after timer",
+            "timers.html: setTimeout callback did not run or did not set innerText"
+        );
+    });
 }
 
 // ── Task 2b: createElement / appendChild / querySelector ─────────────────────
 
 #[test]
 fn test_dom_mutation_appends_text() {
-    let output = load_and_run("test_pages/dom_mutate.html");
-    assert!(
-        output.contains("injected paragraph"),
-        "dom_mutate.html: expected 'injected paragraph' in output, got: {:?}",
-        output
-    );
+    timed("test_dom_mutation_appends_text", || {
+        let output = load_and_run("test_pages/dom_mutate.html");
+        assert!(
+            output.contains("injected paragraph"),
+            "dom_mutate.html: expected 'injected paragraph' in output, got: {:?}",
+            output
+        );
+    });
 }
 
 // ── Task 3: real wall-clock timer ordering & cancellation ─────────────────────
 
 #[test]
 fn test_timer_order_respects_wall_clock_delay() {
-    // timer_order.html registers 200ms FIRST, then 10ms SECOND.
-    // Real wall-clock ordering must fire 10ms before 200ms.
-    let output = load_and_run("test_pages/timer_order.html");
-    assert_eq!(
-        output,
-        "start,10ms,200ms",
-        "timer_order.html: expected 10ms timer to fire before 200ms timer"
-    );
+    timed("test_timer_order_respects_wall_clock_delay", || {
+        let output = load_and_run("test_pages/timer_order.html");
+        assert_eq!(
+            output, "start,10ms,200ms",
+            "timer_order.html: expected 10ms timer to fire before 200ms timer"
+        );
+    });
 }
 
 #[test]
 fn test_clear_timeout_cancels_timer() {
-    let html = r#"
-        <html><body><script>
-            document.body.innerText = "init";
-            var id1 = setTimeout(function() { document.body.innerText += ",cancelled"; }, 50);
-            setTimeout(function() { document.body.innerText += ",kept"; }, 10);
-            clearTimeout(id1);
-        </script></body></html>
-    "#;
-    let output = run_pipeline(html).expect("pipeline failed");
-    assert_eq!(output, "init,kept");
+    timed("test_clear_timeout_cancels_timer", || {
+        let html = r#"
+            <html><body><script>
+                document.body.innerText = "init";
+                var id1 = setTimeout(function() { document.body.innerText += ",cancelled"; }, 50);
+                setTimeout(function() { document.body.innerText += ",kept"; }, 10);
+                clearTimeout(id1);
+            </script></body></html>
+        "#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "init,kept");
+    });
 }
 
 // ── Task 2: async fetch() + non-blocking event loop concurrency ──────────────
@@ -102,9 +139,7 @@ fn spawn_delayed_mock_server_with_status(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock server");
-    std_listener
-        .set_nonblocking(true)
-        .expect("set_nonblocking");
+    std_listener.set_nonblocking(true).expect("set_nonblocking");
     let addr = std_listener.local_addr().expect("local_addr");
     let url = format!("http://127.0.0.1:{}/delayed", addr.port());
 
@@ -159,74 +194,79 @@ fn spawn_delayed_mock_server(delay_ms: u64, body: &'static str) -> String {
 
 #[test]
 fn test_fetch_and_timer_concurrency() {
-    let url = spawn_delayed_mock_server(150, "from-fetch");
-    let template =
-        fs::read_to_string("test_pages/fetch_and_timer.html").expect("read fetch_and_timer.html");
-    let html = template.replace("__MOCK_URL__", &url);
+    timed("test_fetch_and_timer_concurrency", || {
+        let url = spawn_delayed_mock_server(150, "from-fetch");
+        let template = fs::read_to_string("test_pages/fetch_and_timer.html")
+            .expect("read fetch_and_timer.html");
+        let html = template.replace("__MOCK_URL__", &url);
 
-    let output = run_pipeline(&html).expect("pipeline failed");
-    assert_eq!(
-        output,
-        "timer,fetch",
-        "expected 10ms timer to complete before 150ms fetch"
-    );
+        let output = run_pipeline(&html).expect("pipeline failed");
+        assert_eq!(
+            output, "timer,fetch",
+            "expected 10ms timer to complete before 150ms fetch"
+        );
+    });
 }
 
 // ── Task 1 (Session 5): concurrent fetches ────────────────────────────────────
 
 #[test]
 fn test_concurrent_fetches() {
-    let url_a = spawn_delayed_mock_server(200, "A");
-    let url_b = spawn_delayed_mock_server(50, "B");
+    timed("test_concurrent_fetches", || {
+        let url_a = spawn_delayed_mock_server(200, "A");
+        let url_b = spawn_delayed_mock_server(50, "B");
 
-    let template =
-        fs::read_to_string("test_pages/fetch_concurrent.html").expect("read fetch_concurrent.html");
-    let html = template
-        .replace("__URL_A__", &url_a)
-        .replace("__URL_B__", &url_b);
+        let template = fs::read_to_string("test_pages/fetch_concurrent.html")
+            .expect("read fetch_concurrent.html");
+        let html = template
+            .replace("__URL_A__", &url_a)
+            .replace("__URL_B__", &url_b);
 
-    let output = run_pipeline(&html).expect("pipeline failed");
-    assert_eq!(
-        output,
-        "order:B,A|A=A|B=B",
-        "expected faster fetch B (50ms) to resolve before slower fetch A (200ms), with unswapped bodies"
-    );
+        let output = run_pipeline(&html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "order:B,A|A=A|B=B",
+            "expected faster fetch B (50ms) to resolve before slower fetch A (200ms), with unswapped bodies"
+        );
+    });
 }
 
 // ── Task 2 (Session 5): 404 resolves with ok=false vs network error rejects ───
 
 #[test]
 fn test_fetch_404_resolves_with_ok_false() {
-    let url = spawn_delayed_mock_server_with_status("404 Not Found", 0, "not found");
-    let template = fs::read_to_string("test_pages/fetch_404.html").expect("read fetch_404.html");
-    let html = template.replace("__MOCK_URL__", &url);
+    timed("test_fetch_404_resolves_with_ok_false", || {
+        let url = spawn_delayed_mock_server_with_status("404 Not Found", 0, "not found");
+        let template =
+            fs::read_to_string("test_pages/fetch_404.html").expect("read fetch_404.html");
+        let html = template.replace("__MOCK_URL__", &url);
 
-    let output = run_pipeline(&html).expect("pipeline failed");
-    assert_eq!(
-        output,
-        "resolved:ok=false,status=404,body=not found",
-        "404 must resolve with ok=false and status=404, not reject"
-    );
+        let output = run_pipeline(&html).expect("pipeline failed");
+        assert_eq!(
+            output, "resolved:ok=false,status=404,body=not found",
+            "404 must resolve with ok=false and status=404, not reject"
+        );
+    });
 }
 
 #[test]
 fn test_fetch_network_error_rejects() {
-    // Bind a port and immediately drop the listener so connection is guaranteed refused.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let unused_port = listener.local_addr().expect("local_addr").port();
-    drop(listener);
+    timed("test_fetch_network_error_rejects", || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let unused_port = listener.local_addr().expect("local_addr").port();
+        drop(listener);
 
-    let url = format!("http://127.0.0.1:{}/unreachable", unused_port);
-    let template = fs::read_to_string("test_pages/fetch_network_error.html")
-        .expect("read fetch_network_error.html");
-    let html = template.replace("__MOCK_URL__", &url);
+        let url = format!("http://127.0.0.1:{}/unreachable", unused_port);
+        let template = fs::read_to_string("test_pages/fetch_network_error.html")
+            .expect("read fetch_network_error.html");
+        let html = template.replace("__MOCK_URL__", &url);
 
-    let output = run_pipeline(&html).expect("pipeline failed");
-    assert_eq!(
-        output,
-        "rejected:true",
-        "connection refused must reject the fetch Promise and trigger .catch()"
-    );
+        let output = run_pipeline(&html).expect("pipeline failed");
+        assert_eq!(
+            output, "rejected:true",
+            "connection refused must reject the fetch Promise and trigger .catch()"
+        );
+    });
 }
 
 // ── Task 3 (Session 5): streaming response.body.getReader() ───────────────────
@@ -238,9 +278,7 @@ fn spawn_chunked_streaming_server(chunks: &'static [&'static str], delay_ms: u64
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind streaming server");
-    std_listener
-        .set_nonblocking(true)
-        .expect("set_nonblocking");
+    std_listener.set_nonblocking(true).expect("set_nonblocking");
     let addr = std_listener.local_addr().expect("local_addr");
     let url = format!("http://127.0.0.1:{}/stream", addr.port());
 
@@ -267,7 +305,8 @@ fn spawn_chunked_streaming_server(chunks: &'static [&'static str], delay_ms: u64
                     }
                 }
 
-                let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let headers =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
                 let _ = socket.write_all(headers.as_bytes()).await;
                 let _ = socket.flush().await;
 
@@ -290,15 +329,1979 @@ fn spawn_chunked_streaming_server(chunks: &'static [&'static str], delay_ms: u64
 
 #[test]
 fn test_fetch_streaming_chunks() {
-    let url = spawn_chunked_streaming_server(&["alpha-", "beta-", "gamma"], 50);
-    let template =
-        fs::read_to_string("test_pages/fetch_streaming.html").expect("read fetch_streaming.html");
-    let html = template.replace("__MOCK_URL__", &url);
+    timed("test_fetch_streaming_chunks", || {
+        let url = spawn_chunked_streaming_server(&["alpha-", "beta-", "gamma"], 50);
+        let template = fs::read_to_string("test_pages/fetch_streaming.html")
+            .expect("read fetch_streaming.html");
+        let html = template.replace("__MOCK_URL__", &url);
 
-    let output = run_pipeline(&html).expect("pipeline failed");
+        let output = run_pipeline(&html).expect("pipeline failed");
+        assert_eq!(
+            output, "count=3|body=alpha-beta-gamma",
+            "expected 3 separate streamed chunks concatenating to 'alpha-beta-gamma'"
+        );
+    });
+}
+
+// ── Session 7: parsed DOM registry + attributes/dataset ──────────────────────
+
+#[test]
+fn test_parsed_dom_registry_attributes_and_dataset() {
+    timed("test_parsed_dom_registry_attributes_and_dataset", || {
+        let html = r#"<!DOCTYPE html>
+<html data-app="x"><head><title>T</title></head><body>
+<div id="root" class="app shell" data-theme="dark" data-user-id="42"></div>
+<script>
+  var root = document.getElementById('root');
+  var viaSelector = document.querySelector('#root');
+  var parts = [];
+  parts.push('same=' + (root === viaSelector));
+  parts.push('tag=' + root.tagName);
+  parts.push('id=' + root.getAttribute('id'));
+  parts.push('cls=' + root.className);
+  parts.push('theme=' + root.dataset.theme);
+  parts.push('userId=' + root.dataset.userId);
+  root.dataset.theme = 'light';
+  parts.push('theme2=' + root.getAttribute('data-theme'));
+  root.setAttribute('data-extra', 'yes');
+  parts.push('extra=' + root.dataset.extra);
+  root.removeAttribute('data-extra');
+  parts.push('removed=' + root.hasAttribute('data-extra'));
+  parts.push('html=' + document.documentElement.tagName);
+  document.body.innerText = parts.join('|');
+</script>
+</body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "same=true|tag=DIV|id=root|cls=app shell|theme=dark|userId=42|theme2=light|extra=yes|removed=false|html=HTML"
+        );
+    });
+}
+
+#[test]
+fn test_created_element_attributes_and_dataset() {
+    timed("test_created_element_attributes_and_dataset", || {
+        let html = r#"<html><body><script>
+  var el = document.createElement('div');
+  el.setAttribute('data-count', '7');
+  el.dataset.name = 'widget';
+  var parts = [
+    el.getAttribute('data-count'),
+    el.dataset.count,
+    el.getAttribute('data-name'),
+    el.dataset.name
+  ];
+  el.removeAttribute('data-count');
+  parts.push(String(el.hasAttribute('data-count')));
+  parts.push(String(el.dataset.count === undefined));
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "7|7|widget|widget|false|true");
+    });
+}
+
+// ── Session 7: URL constructor + performance stub ────────────────────────────
+
+#[test]
+fn test_url_constructor_and_performance_stub() {
+    timed("test_url_constructor_and_performance_stub", || {
+        let html = r#"<html><body><script>
+  var u = new URL('/a/b?x=1&y=2', 'https://example.com/base/');
+  var parts = [u.href, u.pathname, u.search, u.hostname, u.origin, u.protocol];
+  u.href = 'http://other.test:8080/z?q=9#frag';
+  parts.push(u.href, u.pathname, u.search, u.hostname, u.host, u.port, u.hash);
+  var t1 = performance.now();
+  performance.mark('start');
+  var t2 = performance.now();
+  parts.push(typeof t1, t2 >= t1, performance.getEntriesByName('start').length);
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "https://example.com/a/b?x=1&y=2|/a/b|?x=1&y=2|example.com|https://example.com|https:|http://other.test:8080/z?q=9#frag|/z|?q=9|other.test|other.test:8080|8080|#frag|number|true|1"
+        );
+    });
+}
+
+// ── Session 15: URLSearchParams leaf stub ─────────────────────────────────────
+
+#[test]
+fn test_url_search_params() {
+    timed("test_url_search_params", || {
+        let html = r#"<html><body><script>
+  var p = new URLSearchParams('a=1&b=hello+world&a=3&flag&enc=%7E');
+  var parts = [p.get('a'), p.get('b'), p.has('flag'), p.get('flag'), p.has('missing'), p.toString()];
+  p.set('a', '9');
+  parts.push(p.get('a'), p.toString());
+  var q = new URLSearchParams('?x=1');
+  parts.push(q.get('x'), q.toString());
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "1|hello world|true||false|a=1&b=hello+world&a=3&flag=&enc=%7E|9|a=9&b=hello+world&flag=&enc=%7E|1|x=1"
+        );
+    });
+}
+
+#[test]
+fn test_url_search_params_accessor() {
+    timed("test_url_search_params_accessor", || {
+        let html = r#"<html><body><script>
+  var u = new URL('https://example.com/p?a=1&b=two');
+  var p = u.searchParams;
+  document.body.innerText = [p.get('a'), p.get('b'), p.toString(), p instanceof URLSearchParams].join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "1|two|a=1&b=two|true");
+    });
+}
+
+#[test]
+fn test_blob_basic() {
+    timed("test_blob_basic", || {
+        let html = r#"<html><body><script>
+  var b = new Blob(['hi', ' ', 'there'], {type: 'Text/Plain'});
+  var parts = [String(b.size), b.type, String(b instanceof Blob)];
+  b.text().then(function (text) {
+    parts.push(text);
+    return b.arrayBuffer();
+  }).then(function (ab) {
+    parts.push(String(ab.byteLength), String(new Uint8Array(ab)[0]));
+    document.body.innerText = parts.join('|');
+  });
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "8|text/plain|true|hi there|8|104");
+    });
+}
+
+#[test]
+fn test_node_filter_tree_walker_and_iterator() {
+    timed("test_node_filter_tree_walker_and_iterator", || {
+        let html = r#"<html><body><div id="root"><span id="a">A</span><!--c--><span id="b">B</span></div><script>
+  var root = document.getElementById('root');
+  var walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  var ids = [];
+  var n;
+  while ((n = walker.nextNode())) ids.push(n.id);
+
+  var iter = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+  var ids2 = [];
+  var x;
+  while ((x = iter.nextNode())) ids2.push(x.id);
+
+  document.body.innerText = [
+    ids.join(','),
+    ids2.join(','),
+    String(NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT),
+    String(NodeFilter.SHOW_ALL),
+    String(NodeFilter.FILTER_SKIP),
+    typeof document.createTreeWalker,
+    typeof document.createNodeIterator
+  ].join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "a,b|root,a,b|5|4294967295|3|function|function"
+        );
+    });
+}
+
+#[test]
+fn test_file_extends_blob() {
+    timed("test_file_extends_blob", || {
+        let html = r#"<html><body><script>
+  var f = new File(['abc'], 'x.txt', {type: 'Text/Plain', lastModified: 123});
+  var parts = [f.name, String(f.lastModified), f.type, String(f.size),
+    String(f instanceof Blob), String(f instanceof File)];
+  f.text().then(function (text) {
+    parts.push(text);
+    document.body.innerText = parts.join('|');
+  });
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "x.txt|123|text/plain|3|true|true|abc");
+    });
+}
+
+#[test]
+fn test_classlist_replace() {
+    timed("test_classlist_replace", || {
+        let html = r#"<html><body><script>
+  var el = document.createElement('div');
+  el.className = 'a b c';
+  var parts = [];
+  parts.push(el.classList.replace('b', 'd'), el.className);
+  parts.push(el.classList.replace('a', 'c'), el.className);
+  parts.push(el.classList.replace('x', 'y'), el.className);
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "true|a d c|true|d c|false|d c");
+    });
+}
+
+#[test]
+fn test_document_current_script() {
+    timed("test_document_current_script", || {
+        let html = r#"<html><body><script id="first">
+  var first = document.currentScript && document.currentScript.id;
+  setTimeout(function () {
+    document.body.innerText = 'sync=' + first + '|async=' + String(document.currentScript);
+  }, 0);
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "sync=first|async=null");
+    });
+}
+
+#[test]
+fn test_performance_mark_and_timing() {
+    timed("test_performance_mark_and_timing", || {
+        let html = r#"<html><body><script>
+  var m = performance.mark('m1');
+  var parts = [
+    m.name,
+    m.entryType,
+    typeof m.startTime,
+    String(m.duration),
+    String(performance.getEntriesByName('m1')[0] === m),
+    String(performance.timeOrigin > 0),
+    String(performance.timing.responseStart)
+  ];
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "m1|mark|number|0|true|true|0");
+    });
+}
+
+#[test]
+fn test_query_selector_is_scoped_to_element_root() {
+    timed("test_query_selector_is_scoped_to_element_root", || {
+        let html = r#"<html><body>
+<div id="inner"><span class="x">inner</span></div>
+<span class="x">outer</span>
+<script>
+  var inner = document.getElementById('inner');
+  var scoped = inner.querySelectorAll('.x');
+  var first = inner.querySelector('.x');
+  document.body.innerText = [String(scoped.length), first.textContent, String(document.querySelectorAll('.x').length)].join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "1|inner|2");
+    });
+}
+
+#[test]
+fn test_form_control_properties() {
+    timed("test_form_control_properties", || {
+        let html = r#"<html><body>
+<form id="f" action="/go" method="get">
+  <input id="t" name="q" value="hello">
+  <input id="c" type="checkbox" name="done" checked>
+  <select id="s" name="choice"><option value="a">A</option><option value="b" selected>B</option></select>
+  <textarea id="ta" name="notes">hi</textarea>
+</form>
+<script>
+  var t = document.getElementById('t');
+  var c = document.getElementById('c');
+  var s = document.getElementById('s');
+  var ta = document.getElementById('ta');
+  var parts = [t.value, String(c.checked), s.value, String(s.selectedIndex), ta.value,
+    String(t.form === document.getElementById('f'))];
+  t.value = 'bye';
+  c.checked = false;
+  s.value = 'a';
+  ta.value = 'yo';
+  parts.push(t.value, String(c.checked), s.value, ta.value);
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "hello|true|b|1|hi|true|bye|false|a|yo");
+    });
+}
+
+// ── Session 7: shared context + sloppy classic scripts ───────────────────────
+
+#[test]
+fn test_inline_scripts_share_sloppy_global_context() {
+    timed("test_inline_scripts_share_sloppy_global_context", || {
+        let html = r#"<html><body>
+<script>
+  var firstVar = 'one';
+  implicitGlobal = 'two';
+</script>
+<script>
+  document.body.innerText = firstVar + '|' + implicitGlobal + '|' + (typeof implicitGlobal);
+</script>
+</body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "one|two|string");
+    });
+}
+
+// ── Session 8: parsed text/comment tree, streams, recursive modules ─────────
+
+#[test]
+fn test_parsed_comment_previous_sibling_data() {
+    timed("test_parsed_comment_previous_sibling_data", || {
+        // Mirrors React streaming SSR markers: <template id="B:0"> is preceded
+        // by the comment <!--$?-->, and $RC writes previousSibling.data = "$~".
+        let html = r#"<!DOCTYPE html><html><body><!--$?--><template id="B:0"></template>
+<script>
+  var t = document.getElementById('B:0');
+  var prev = t.previousSibling;
+  var parts = [String(prev && prev.nodeType), prev && prev.data];
+  prev.data = '$~';
+  parts.push(prev.data);
+  parts.push(document.getElementById('B:0').previousSibling.data);
+  parts.push(String(prev.parentNode === document.body));
+  document.body.innerText = parts.join('|');
+</script>
+</body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "8|$?|$~|$~|true");
+    });
+}
+
+#[test]
+fn test_parsed_text_node_data_and_create_text_node() {
+    timed("test_parsed_text_node_data_and_create_text_node", || {
+        let html = r#"<!DOCTYPE html><html><body>
+<div id="x">hello</div>
+<script>
+  var first = document.getElementById('x').firstChild;
+  var parts = [String(first.nodeType), first.data];
+  first.data = 'bye';
+  parts.push(document.getElementById('x').textContent);
+  var created = document.createTextNode('a');
+  var div = document.createElement('div');
+  div.appendChild(created);
+  created.data = 'b';
+  parts.push(String(created.nodeType), created.data, div.textContent, String(div.firstChild === created));
+  document.body.innerText = parts.join('|');
+</script>
+</body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "3|hello|bye|3|b|b|true");
+    });
+}
+
+#[test]
+fn test_deep_native_call_recursion_is_catchable() {
+    timed("test_deep_native_call_recursion_is_catchable", || {
+        // Function.prototype.call adds native frames, similar to the rspack
+        // module-require chain that previously overflowed the process stack.
+        let html = r#"<html><body><script>
+  function descend(n) { return descend.call(null, n + 1); }
+  var result = 'none';
+  try { descend(0); } catch (e) { result = e.name + ':' + String(e.message || ''); }
+  document.body.innerText = result;
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert!(
+            output.starts_with("RangeError") || output.starts_with("InternalError"),
+            "expected a catchable stack error, got: {:?}",
+            output
+        );
+    });
+}
+
+#[test]
+fn test_deep_module_native_recursion_is_catchable() {
+    // A module top-level uses the same production runtime helper and stack
+    // limits as run_pipeline. Native `call` frames mimic a deep rspack module
+    // factory chain.
+    let handle = std::thread::Builder::new()
+        .name("deep-module-test".to_string())
+        .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(|| {
+            let rt = noc_spike::new_js_runtime().expect("runtime");
+            let ctx = Context::full(&rt).expect("ctx");
+            ctx.with(|ctx| {
+                let source = r#"
+                    globalThis.__deep_result__ = 'none';
+                    function descend(n) { return descend.call(null, n + 1); }
+                    try { descend(0); } catch (e) { globalThis.__deep_result__ = e.name; }
+                "#;
+                let module =
+                    Module::declare(ctx.clone(), "deep-module", source).expect("declare");
+                let (_module, promise) = module.eval().expect("module eval");
+                ctx.drain_jobs().expect("drain jobs");
+                let _ = promise.finish::<rquickjs::Value>();
+                ctx.eval::<String, _>("globalThis.__deep_result__")
+                    .expect("read result")
+            })
+        })
+        .expect("spawn deep-module thread");
+    let result = handle.join().expect("join deep-module thread");
+    assert!(
+        result == "RangeError" || result == "InternalError",
+        "expected a catchable stack error, got: {result:?}"
+    );
+}
+
+#[test]
+fn test_mutation_observer_child_attributes_character_data() {
+    timed("test_mutation_observer_child_attributes_character_data", || {
+        let html = r#"<html><body><div id="box">hello</div><script>
+  var box = document.getElementById('box');
+  var text = box.firstChild;
+  var log = [];
+  var mo = new MutationObserver(function (records) {
+    for (var i = 0; i < records.length; i++) {
+      var r = records[i];
+      var entry = r.type + ':' + (r.target === box ? 'box' : r.target === text ? 'text' : 'other');
+      if (r.type === 'childList') entry += ':+' + r.addedNodes.length + ':-' + r.removedNodes.length;
+      if (r.type === 'attributes') entry += ':' + r.attributeName + ':' + String(r.oldValue);
+      if (r.type === 'characterData') entry += ':' + String(r.oldValue);
+      log.push(entry);
+    }
+    document.body.innerText = 'async=' + window.__phase__ + '|' + log.join('|') +
+      '|mo=' + (mo instanceof MutationObserver) + '|rec=' + (records[0] instanceof MutationRecord);
+  });
+  mo.observe(box, {childList: true, attributes: true, characterData: true,
+    subtree: true, attributeOldValue: true, characterDataOldValue: true});
+  window.__phase__ = 'script';
+  var span = document.createElement('span');
+  box.appendChild(span);
+  span.setAttribute('data-x', '1');
+  span.setAttribute('data-x', '2');
+  text.data = 'bye';
+  box.removeChild(span);
+  document.body.innerText = 'after-script';
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "async=script|childList:box:+1:-0|attributes:other:data-x:null|attributes:other:data-x:1|characterData:text:hello|childList:box:+0:-1|mo=true|rec=true"
+        );
+    });
+}
+
+#[test]
+fn test_mutation_observer_take_records_and_disconnect() {
+    timed("test_mutation_observer_take_records_and_disconnect", || {
+        let html = r#"<html><body><div id="box"></div><script>
+  var box = document.getElementById('box');
+  var calls = 0;
+  var mo = new MutationObserver(function () { calls++; });
+  mo.observe(box, {attributes: true, attributeOldValue: true});
+  box.setAttribute('a', '1');
+  var taken = mo.takeRecords();
+  var first = taken.length ? taken[0].type + ':' + taken[0].attributeName + ':' + String(taken[0].oldValue) : 'none';
+  mo.disconnect();
+  box.setAttribute('a', '2');
+  Promise.resolve().then(function () {
+    document.body.innerText = first + '|calls=' + calls;
+  });
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "attributes:a:null|calls=0");
+    });
+}
+
+#[test]
+fn test_mutation_observer_document_subtree() {
+    timed("test_mutation_observer_document_subtree", || {
+        let html = r#"<html><body><div id="box"></div><script>
+  var box = document.getElementById('box');
+  var count = 0;
+  var mo = new MutationObserver(function (records) { count += records.length; });
+  mo.observe(document, {childList: true, subtree: true});
+  var span = document.createElement('span');
+  box.appendChild(span);
+  box.removeChild(span);
+  Promise.resolve().then(function () { document.body.innerText = 'doc=' + count; });
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "doc=2");
+    });
+}
+
+#[test]
+fn test_readable_stream_start_enqueue_close() {
+    timed("test_readable_stream_start_enqueue_close", || {
+        let html = r#"<html><body><script>
+  var out = [];
+  var stream = new ReadableStream({
+    start: function (controller) {
+      controller.enqueue('a');
+      controller.enqueue('b');
+      controller.close();
+    }
+  });
+  var reader = stream.getReader();
+  reader.read().then(function (r) {
+    out.push(r.value);
+    return reader.read();
+  }).then(function (r) {
+    out.push(r.value);
+    return reader.read();
+  }).then(function (r) {
+    out.push(String(r.done));
+    document.body.innerText = out.join('|');
+  });
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "a|b|true");
+    });
+}
+
+#[test]
+fn test_readable_stream_pull_controller() {
+    timed("test_readable_stream_pull_controller", || {
+        let html = r#"<html><body><script>
+  var out = [];
+  var n = 0;
+  var stream = new ReadableStream({
+    pull: function (controller) {
+      if (n < 2) controller.enqueue('p' + (n++));
+      else controller.close();
+    }
+  });
+  var reader = stream.getReader();
+  function next() {
+    return reader.read().then(function (r) {
+      out.push(r.done ? 'done' : r.value);
+      if (!r.done) return next();
+    });
+  }
+  next().then(function () { document.body.innerText = out.join('|'); });
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "p0|p1|done");
+    });
+}
+
+#[test]
+fn test_text_encoder_stream_pipe_through() {
+    timed("test_text_encoder_stream_pipe_through", || {
+        let html = r#"<html><body><script>
+  var source = new ReadableStream({
+    start: function (controller) {
+      controller.enqueue('hé');
+      controller.close();
+    }
+  });
+  var encoded = source.pipeThrough(new TextEncoderStream());
+  encoded.getReader().read().then(function (r) {
+    document.body.innerText = r.value.length + ':' + Array.prototype.join.call(r.value, ',');
+  });
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "3:104,195,169");
+    });
+}
+
+#[test]
+fn test_text_decoder_utf8() {
+    timed("test_text_decoder_utf8", || {
+        let html = r#"<html><body><script>
+  var parts = [];
+  parts.push(new TextDecoder().decode(new Uint8Array([0x68, 0xC3, 0xA9])));
+  parts.push(new TextDecoder('utf8').decode(new Uint8Array([0xF0, 0x9F, 0x98, 0x80])));
+  parts.push(new TextDecoder().decode(new Uint8Array([0xEF, 0xBB, 0xBF, 0x61])));
+  parts.push(new TextDecoder().decode({0: 0x68, 1: 0x69, length: 2}));
+  var u8 = new Uint8Array([0x68, 0xC3, 0xA9]);
+  parts.push(new TextDecoder().decode(u8.buffer));
+  parts.push(new TextDecoder().decode(u8.subarray(1)));
+  parts.push(new TextDecoder().decode(new Uint8Array([0xFF])));
+  var unsupported = '';
+  try { new TextDecoder('utf-16le'); } catch (e) { unsupported = e.name + ':' + e.message; }
+  parts.push(unsupported);
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "hé|😀|a|hi|hé|é|�|RangeError:unsupported encoding: utf-16le"
+        );
+    });
+}
+
+#[test]
+fn test_storage_methods_and_length() {
+    timed("test_storage_methods_and_length", || {
+        let html = r#"<html><body><script>
+  localStorage.setItem('a', 1);
+  localStorage.setItem('b', 'two');
+  var parts = [localStorage.length, localStorage.key(0), localStorage.key(1), localStorage.getItem('a'), localStorage.getItem('b')];
+  localStorage.removeItem('a');
+  parts.push(localStorage.length, localStorage.key(0), String(localStorage.getItem('a')));
+  localStorage.clear();
+  parts.push(localStorage.length, String(localStorage.key(0)));
+  sessionStorage.setItem('x', 'y');
+  parts.push(sessionStorage.length, sessionStorage.getItem('x'), String(localStorage.getItem('x')));
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "2|a|b|1|two|1|b|null|0|null|1|y|null");
+    });
+}
+
+#[test]
+fn test_document_cookie_expiry_and_parsing() {
+    timed("test_document_cookie_expiry_and_parsing", || {
+        let html = r#"<html><body><script>
+  var parts = [];
+  document.cookie = 'a=1';
+  document.cookie = 'b=2; max-age=3600';
+  parts.push(document.cookie);
+  document.cookie = 'a=3';
+  parts.push(document.cookie);
+  document.cookie = 'b=; max-age=0';
+  parts.push(document.cookie);
+  document.cookie = 'c=old; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+  parts.push(document.cookie);
+  document.cookie = 'd=future; expires=Wed, 31 Dec 2099 23:59:59 GMT';
+  parts.push(document.cookie);
+  document.cookie = 'e=x=y';
+  parts.push(document.cookie);
+  document.cookie = 'f=1; max-age=3600; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+  parts.push(document.cookie);
+  document.cookie = 'g=1; max-age=0; expires=Wed, 31 Dec 2099 23:59:59 GMT';
+  parts.push(document.cookie);
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "a=1; b=2|a=3; b=2|a=3|a=3|a=3; d=future|a=3; d=future; e=x=y|a=3; d=future; e=x=y; f=1|a=3; d=future; e=x=y; f=1"
+        );
+    });
+}
+
+#[test]
+fn test_minimal_intl_stubs() {
+    timed("test_minimal_intl_stubs", || {
+        let html = r#"<html><body><script>
+  var parts = [];
+  var c = new Intl.Collator('en', {sensitivity: 'base'});
+  parts.push(String(c.compare('a', 'A')), String(c.compare('a', 'b')), c.resolvedOptions().sensitivity);
+  var nf = new Intl.NumberFormat('en-US');
+  parts.push(nf.format(1234.5), nf.format(0.12345), nf.format(NaN), nf.format(-1234.567));
+  parts.push(new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).format(1234.5));
+  parts.push(new Intl.NumberFormat('en-US', {style: 'percent'}).format(0.25));
+  parts.push(new Intl.NumberFormat('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}).format(1));
+  var dt = new Intl.DateTimeFormat('en-US');
+  parts.push(dt.format(new Date(2020, 0, 2)));
+  var dt2 = new Intl.DateTimeFormat('en-US', {year: 'numeric', month: 'short', day: '2-digit'});
+  parts.push(dt2.format(new Date(2020, 0, 2)));
+  var pr = new Intl.PluralRules('en');
+  parts.push(pr.select(1), pr.select(2), pr.select(0));
+  var pro = new Intl.PluralRules('en', {type: 'ordinal'});
+  parts.push(pro.select(1), pro.select(2), pro.select(3), pro.select(4), pro.select(11));
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "0|-1|base|1,234.5|0.123|NaN|-1,234.567|$1,234.50|25%|1.00|1/2/2020|Jan 02 2020|one|other|other|one|two|few|other|other"
+        );
+    });
+}
+
+#[test]
+fn test_intl_supported_locales_of_guard() {
+    timed("test_intl_supported_locales_of_guard", || {
+        let html = r#"<html><body><script>
+  var parts = [];
+  parts.push(Intl.NumberFormat.supportedLocalesOf(['en-US', 'fr-FR']).join(','));
+  parts.push(Intl.Collator.supportedLocalesOf('de-DE').join(','));
+  parts.push(String(Intl.DateTimeFormat.supportedLocalesOf([]).length));
+  var looping = {
+    toString: function () {
+      return Intl.NumberFormat.supportedLocalesOf([looping]);
+    }
+  };
+  try {
+    Intl.NumberFormat.supportedLocalesOf([looping]);
+    parts.push('no-throw');
+  } catch (e) {
+    parts.push(String(e.message || e));
+  }
+  parts.push(Intl.NumberFormat.supportedLocalesOf(['en-US']).join(','));
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "en-US,fr-FR|de-DE|0|Intl.*.supportedLocalesOf recursion depth exceeded|en-US"
+        );
+    });
+}
+
+#[test]
+fn test_text_encoder_utf8() {
+    timed("test_text_encoder_utf8", || {
+        let html = r#"<html><body><script>
+  var e = new TextEncoder();
+  var bytes = e.encode('hé');
+  var dest = new Uint8Array(8);
+  var into = e.encodeInto('hi', dest);
+  document.body.innerText = bytes.length + ':' + Array.prototype.join.call(bytes, ',') + ':' + e.encoding + ':' + into.written + ':' + dest[0] + ',' + dest[1];
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "3:104,195,169:utf-8:2:104,105");
+    });
+}
+
+#[test]
+fn test_abort_controller_signal() {
+    timed("test_abort_controller_signal", || {
+        let html = r#"<html><body><script>
+  var parts = [];
+  var c = new AbortController();
+  var seen = [];
+  c.signal.addEventListener('abort', function () { seen.push(c.signal.reason.name); });
+  parts.push(String(c.signal.aborted));
+  c.abort();
+  parts.push(String(c.signal.aborted), String(seen.length), seen[0]);
+  var s = AbortSignal.abort('x');
+  parts.push(String(s.aborted), String(s.reason));
+  try { s.throwIfAborted(); } catch (e) { parts.push(String(e)); }
+  var any = AbortSignal.any([c.signal, s]);
+  parts.push(String(any.aborted));
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "false|true|1|AbortError|true|x|x|true");
+    });
+}
+
+#[test]
+fn test_structured_clone_basics() {
+    timed("test_structured_clone_basics", || {
+        let html = r#"<html><body><script>
+  var a = {x: 1, arr: [1, {y: 2}], d: new Date(0), m: new Map([['k', {z: 3}]]), s: new Set([1, 2]), u: new Uint8Array([1, 2])};
+  a.self = a;
+  var b = structuredClone(a);
+  b.arr[1].y = 99;
+  b.m.get('k').z = 42;
+  document.body.innerText = [b.x, b.arr[1].y, a.arr[1].y, b.d.getTime(), b.m.get('k').z, a.m.get('k').z, b.s.size, b.u[1], String(b.self === b), String(a.self === a)].join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "1|99|2|0|42|3|2|2|true|true");
+    });
+}
+
+#[test]
+fn test_webcrypto_ecdsa_sign_verify_digest() {
+    timed("test_webcrypto_ecdsa_sign_verify_digest", || {
+        let html = r#"<html><body><script>
+  var parts = [];
+  crypto.subtle.generateKey({name: 'ECDSA', namedCurve: 'P-256'}, false, ['sign', 'verify'])
+    .then(function (pair) {
+      parts.push('keys=' + pair.privateKey.type + ',' + pair.publicKey.type + ',' + String(pair.privateKey.extractable));
+      var data = new TextEncoder().encode('hello');
+      return crypto.subtle.sign({name: 'ECDSA', hash: {name: 'SHA-256'}}, pair.privateKey, data)
+        .then(function (sig) {
+          return crypto.subtle.verify({name: 'ECDSA', hash: {name: 'SHA-256'}}, pair.publicKey, sig, data)
+            .then(function (ok) {
+              parts.push('verify=' + ok);
+              var altered = new TextEncoder().encode('hellp');
+              return crypto.subtle.verify({name: 'ECDSA', hash: {name: 'SHA-256'}}, pair.publicKey, sig, altered)
+                .then(function (bad) {
+                  parts.push('altered=' + bad);
+                  return crypto.subtle.exportKey('raw', pair.privateKey).then(function () {
+                    parts.push('export=unexpected');
+                  }, function (e) {
+                    parts.push('export=' + e.name);
+                  });
+                });
+            });
+        });
+    })
+    .then(function () {
+      return crypto.subtle.digest('SHA-256', new TextEncoder().encode('hello'));
+    })
+    .then(function (digest) {
+      var bytes = new Uint8Array(digest);
+      parts.push('digest=' + bytes.length + ':' + bytes[0] + ',' + bytes[1]);
+      document.body.innerText = parts.join('|');
+    })
+    .catch(function (e) {
+      document.body.innerText = 'ERR:' + e.name + ':' + e.message;
+    });
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "keys=private,public,false|verify=true|altered=false|export=InvalidAccessError|digest=32:44,242"
+        );
+    });
+}
+
+#[test]
+fn test_event_bubbling_click() {
+    timed("test_event_bubbling_click", || {
+        let html = r#"<!DOCTYPE html><html><body>
+<div id="outer"><div id="inner">x</div></div>
+<script>
+  var order = [];
+  var outer = document.getElementById('outer');
+  var inner = document.getElementById('inner');
+  document.body.addEventListener('click', function (e) { order.push('body'); });
+  outer.addEventListener('click', function (e) { order.push('outer:' + e.currentTarget.id); });
+  inner.addEventListener('click', function (e) { order.push('inner:' + e.target.id); });
+  var ev = new Event('click', {bubbles: true});
+  var result = inner.dispatchEvent(ev);
+  document.body.innerText = order.join('|') + '|' + String(ev.target === inner) + '|' + String(result);
+</script>
+</body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "inner:inner|outer:outer|body|true|true");
+    });
+}
+
+#[test]
+fn test_dom_content_loaded_once_after_parsing() {
+    timed("test_dom_content_loaded_once_after_parsing", || {
+        let html = r#"<!DOCTYPE html><html><body>
+<script>
+  window.__events__ = [];
+  document.addEventListener('DOMContentLoaded', function () { window.__events__.push('dcl:' + document.readyState); });
+  window.__events__.push('script1:' + document.readyState);
+</script>
+<div id="late">content</div>
+<script>
+  window.__events__.push('script2:' + document.readyState);
+  document.addEventListener('DOMContentLoaded', function () { window.__events__.push('dcl2'); });
+  window.addEventListener('load', function () {
+    window.__events__.push('load:' + document.readyState);
+    document.body.innerText = window.__events__.join('|');
+  });
+</script>
+</body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "script1:loading|script2:loading|dcl:interactive|dcl2|load:complete"
+        );
+    });
+}
+
+#[test]
+fn test_history_push_replace_updates_location_without_navigation() {
+    timed(
+        "test_history_push_replace_updates_location_without_navigation",
+        || {
+            let html = r#"<html><body><script>
+  var parts = [];
+  parts.push(String(history.length), location.pathname);
+  history.pushState({a: 1}, '', '/page2?x=1');
+  parts.push(location.pathname, location.search, String(history.state.a), String(history.length));
+  history.replaceState({b: 2}, '', '/page3');
+  parts.push(location.pathname, String(history.state.b), String(history.length));
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+            let output = run_pipeline(html).expect("pipeline failed");
+            assert_eq!(output, "1|/|/page2|?x=1|1|2|/page3|2|2");
+        },
+    );
+}
+
+#[test]
+fn test_custom_event_target_subclass() {
+    timed("test_custom_event_target_subclass", || {
+        let html = r#"<html><body><script>
+  class Emitter extends EventTarget {}
+  var e = new Emitter();
+  var seen = [];
+  e.addEventListener('ping', function (ev) { seen.push(ev.type + ':' + String(ev.target === e)); });
+  var result = e.dispatchEvent(new Event('ping'));
+  document.body.innerText = String(e instanceof EventTarget) + '|' + seen.join(',') + '|' + String(result);
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "true|ping:true|true");
+    });
+}
+
+fn spawn_navigation_server() -> String {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind navigation server");
+    let addr = listener.local_addr().expect("local_addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body = match path {
+                "/start" => "<html><body><script>location.href = '/next';</script>start</body></html>",
+                "/next" => "<html><body><script>document.body.innerText = 'next-page';</script></body></html>",
+                _ => "<html><body>missing</body></html>",
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://127.0.0.1:{}/start", addr.port())
+}
+
+#[test]
+fn test_location_assignment_refetches_next_page() {
+    timed("test_location_assignment_refetches_next_page", || {
+        let url = spawn_navigation_server();
+        let output = noc_spike::run_pipeline_from_url(&url).expect("pipeline failed");
+        assert_eq!(output, "next-page");
+    });
+}
+
+#[test]
+fn test_intl_supported_locales_of_direct() {
+    timed("test_intl_supported_locales_of_direct", || {
+        let html = r#"<html><body><script>
+  Intl.Collator.supportedLocalesOf = __supported_locales_of__;
+  Intl.NumberFormat.supportedLocalesOf = __supported_locales_of__;
+  Intl.DateTimeFormat.supportedLocalesOf = __supported_locales_of__;
+  Intl.PluralRules.supportedLocalesOf = __supported_locales_of__;
+  var parts = [];
+  parts.push(Intl.NumberFormat.supportedLocalesOf('en-US').join(','));
+  parts.push(Intl.DateTimeFormat.supportedLocalesOf(['en-US', 'fr']).join(','));
+  parts.push(String(Intl.Collator.supportedLocalesOf(undefined).length));
+  parts.push(Intl.PluralRules.supportedLocalesOf({length: 1, 0: 'de'}).join(','));
+  var n = 'en-US';
+  parts.push(String(Intl.NumberFormat.supportedLocalesOf(n).length));
+  parts.push(String(Intl.DateTimeFormat.supportedLocalesOf(n).length));
+  var nf = new Intl.NumberFormat(n);
+  var df = new Intl.DateTimeFormat(n, {year: 'numeric', month: 'numeric', day: 'numeric'});
+  parts.push(nf.format(1234.5));
+  parts.push(df.format(new Date(2020, 0, 2)));
+  document.body.innerText = parts.join('|');
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "en-US|en-US,fr|0|de|1|1|1,234.5|1 2 2020");
+    });
+}
+
+#[test]
+fn test_intl_supported_locales_of_recursion_guard() {
+    timed("test_intl_supported_locales_of_recursion_guard", || {
+        // A locale whose toString re-enters supportedLocalesOf is the only
+        // self-referential shape in the mock. The depth guard must turn the
+        // would-be stack overflow into a catchable JS error.
+        let html = r#"<html><body><script>
+  Intl.NumberFormat.supportedLocalesOf = __supported_locales_of__;
+  var evil = {length: 1};
+  evil[0] = { toString: function () { return Intl.NumberFormat.supportedLocalesOf(evil).join(','); } };
+  var out = '';
+  try {
+    Intl.NumberFormat.supportedLocalesOf(evil);
+    out = 'no error';
+  } catch (e) {
+    out = e.message;
+  }
+  document.body.innerText = out;
+</script></body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(output, "Intl.*.supportedLocalesOf recursion depth exceeded");
+    });
+}
+
+#[test]
+fn test_render_visible_text_skips_hidden_and_scripts() {
+    timed("test_render_visible_text_skips_hidden_and_scripts", || {
+        let html = r#"<!DOCTYPE html><html><head><style>.x{color:red}</style><title>T</title></head><body>
+<div id="root">
+  <h1>Title</h1>
+  <p>Hello <span>world</span></p>
+  <script>var ignored = 'script text';</script>
+  <div style="display:none">hidden inline</div>
+  <div hidden>hidden attr</div>
+  <ul><li>one</li><li>two</li></ul>
+</div>
+<script>
+  var p = document.createElement('p');
+  p.textContent = 'dynamic';
+  document.getElementById('root').appendChild(p);
+</script>
+</body></html>"#;
+        let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "# Title\n\nHello world\n\n- one\n\n- two\n\ndynamic"
+        );
+    });
+}
+
+#[test]
+fn test_html_element_interface_identity() {
+    timed("test_html_element_interface_identity", || {
+        let html = r#"<!DOCTYPE html><html><body>
+<div id="d"><span id="s">x</span><input id="i"><iframe id="f"></iframe></div>
+<script>
+  var d = document.getElementById('d');
+  var parts = [
+    String(d instanceof HTMLDivElement),
+    String(d instanceof HTMLElement),
+    String(d instanceof Element),
+    String(d instanceof Node),
+    String(d instanceof EventTarget),
+    String(document.getElementById('s') instanceof HTMLSpanElement),
+    String(document.getElementById('i') instanceof HTMLInputElement),
+    String(document.getElementById('f') instanceof HTMLIFrameElement),
+    String(document.body instanceof HTMLBodyElement),
+    String(document instanceof Document),
+    String(document instanceof HTMLDocument),
+    String(window instanceof Window),
+    String(window instanceof EventTarget),
+    String(document.getElementById('i') instanceof HTMLDivElement),
+    String(document.createElement('iframe') instanceof HTMLIFrameElement),
+    String(document.createElement('span') instanceof HTMLSpanElement)
+  ];
+  document.body.innerText = parts.join('|');
+</script>
+</body></html>"#;
+        let output = run_pipeline(html).expect("pipeline failed");
+        assert_eq!(
+            output,
+            "true|true|true|true|true|true|true|true|true|true|true|true|true|false|true|true"
+        );
+    });
+}
+
+#[test]
+fn test_render_respects_stylesheet_display_and_visibility() {
+    timed(
+        "test_render_respects_stylesheet_display_and_visibility",
+        || {
+            let html = r#"<!DOCTYPE html><html><head><style>
+  .hidden-class { display: none; }
+  #hidden-id { display: none; }
+  div.hidden-combo { display: none; }
+  p { visibility: hidden; }
+  .shown { visibility: visible; }
+</style></head><body>
+  <div class="hidden-class">class hidden</div>
+  <div id="hidden-id">id hidden</div>
+  <div class="hidden-combo">combo hidden</div>
+  <p>paragraph hidden<span class="shown">child shown</span></p>
+  <div id="visible" style="display: block">visible inline</div>
+  <div class="shown">shown class</div>
+</body></html>"#;
+            let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
+            assert_eq!(output, "child shown\n\nvisible inline\n\nshown class");
+        },
+    );
+}
+
+fn spawn_module_server() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind module server");
+    let addr = listener.local_addr().expect("local_addr");
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let counts_for_thread = std::sync::Arc::clone(&counts);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            *counts_for_thread
+                .lock()
+                .unwrap()
+                .entry(path.clone())
+                .or_insert(0) += 1;
+
+            let (status, content_type, body) = match path.as_str() {
+                "/b.js" => ("200 OK", "text/javascript; charset=utf-8", "import { d } from './d.js'; export const b = 'b' + d;"),
+                "/c.js" => ("200 OK", "text/javascript; charset=utf-8", "import { d } from './d.js'; export const c = 'c' + d;"),
+                "/d.js" => ("200 OK", "text/javascript; charset=utf-8", "export const d = 'd';"),
+                "/meta.js" => ("200 OK", "text/javascript; charset=utf-8", "export const url = import.meta.url;"),
+                "/cycle-a.js" => ("200 OK", "text/javascript; charset=utf-8", "import { b } from './cycle-b.js'; export const a = 'a'; export const both = a + b;"),
+                "/cycle-b.js" => ("200 OK", "text/javascript; charset=utf-8", "import { a } from './cycle-a.js'; export const b = 'b';"),
+                "/dyn.js" => ("200 OK", "text/javascript; charset=utf-8", "export default 'ok';"),
+                "/bad.js" => ("200 OK", "text/javascript; charset=utf-8", "throw new Error('boom');"),
+                "/missing.js" => ("404 Not Found", "text/plain", "not found"),
+                "/page.html" => (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "<!DOCTYPE html><html><body><script type=\"module\">import './bad.js';</script><script>document.body.innerText = 'errors:' + __noc_errors__.length + ':' + (__noc_errors__[0] ? __noc_errors__[0].message : '');</script></body></html>",
+                ),
+                _ => ("200 OK", "text/javascript; charset=utf-8", "export const unknown = true;"),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    (format!("http://127.0.0.1:{}/", addr.port()), counts)
+}
+
+fn run_root_module_with_source(
+    base: &str,
+    source: &'static str,
+    budget: noc_spike::ModuleBudget,
+) -> (
+    Result<String, String>,
+    std::rc::Rc<std::cell::RefCell<noc_spike::ModuleLoaderState>>,
+) {
+    let rt = Runtime::new().expect("qjs rt");
+    let state = noc_spike::install_module_loader(
+        &rt,
+        base,
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client"),
+        budget,
+    );
+    let ctx = Context::full(&rt).expect("qjs ctx");
+    let mut result = Ok(String::new());
+    ctx.with(|ctx| {
+        let name = format!("{}root.js", base);
+        match Module::declare(ctx.clone(), name, source).catch(&ctx) {
+            Ok(module) => match module.eval().catch(&ctx) {
+                Ok((module, promise)) => {
+                    // Dynamic imports resolve through the job queue; drain a few
+                    // times so their loader fetch and `.then` continuations run.
+                    for _ in 0..32 {
+                        let _ = ctx.drain_jobs();
+                    }
+                    match promise.finish::<rquickjs::Value>().catch(&ctx) {
+                        Ok(_) => match module.get::<_, String>("out") {
+                            Ok(value) => result = Ok(value),
+                            Err(e) => result = Err(format!("out export: {e}")),
+                        },
+                        Err(e) => result = Err(format!("module evaluate: {e}")),
+                    }
+                }
+                Err(e) => result = Err(format!("module eval: {e}")),
+            },
+            Err(e) => result = Err(format!("module compile: {e}")),
+        }
+    });
+    (result, state)
+}
+
+fn run_root_module(
+    base: &str,
+    budget: noc_spike::ModuleBudget,
+) -> (
+    Result<String, String>,
+    std::rc::Rc<std::cell::RefCell<noc_spike::ModuleLoaderState>>,
+) {
+    run_root_module_with_source(
+        base,
+        "import { b } from './b.js'; import { c } from './c.js'; export const out = b + c;",
+        budget,
+    )
+}
+
+#[test]
+fn test_recursive_module_loader_cache_and_depth() {
+    timed("test_recursive_module_loader_cache_and_depth", || {
+        let (base, counts) = spawn_module_server();
+        let (result, state) = run_root_module(&base, noc_spike::ModuleBudget::default());
+        assert_eq!(result, Ok("bdcd".to_string()));
+
+        {
+            let state = state.borrow();
+            assert_eq!(state.loaded.len(), 3, "expected b, c, d fetched once each");
+            assert_eq!(state.max_depth, 2, "expected d at import depth 2");
+            assert!(state.stopped_reason.is_none());
+        }
+
+        let counts = counts.lock().unwrap();
+        assert_eq!(counts.get("/b.js").copied().unwrap_or(0), 1);
+        assert_eq!(counts.get("/c.js").copied().unwrap_or(0), 1);
+        assert_eq!(
+            counts.get("/d.js").copied().unwrap_or(0),
+            1,
+            "d.js is imported by both b.js and c.js and must be fetched once"
+        );
+    });
+}
+
+#[test]
+fn test_module_loader_budget_stops_recursion() {
+    timed("test_module_loader_budget_stops_recursion", || {
+        let (base, _counts) = spawn_module_server();
+        let budget = noc_spike::ModuleBudget {
+            max_modules: 1,
+            max_total_bytes: 20 * 1024 * 1024,
+            max_depth: 32,
+        };
+        let (result, state) = run_root_module(&base, budget);
+        assert!(
+            result.is_err(),
+            "expected module evaluation to stop at the budget"
+        );
+
+        let state = state.borrow();
+        let reason = state.stopped_reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("module budget exceeded"),
+            "expected an explicit module budget stop, got: {:?}",
+            reason
+        );
+        assert_eq!(state.loaded.len(), 1, "only b.js should be fetched");
+    });
+}
+
+#[test]
+fn test_set_module_meta_url_for_declared_module() {
+    timed("test_set_module_meta_url_for_declared_module", || {
+        let rt = Runtime::new().expect("qjs rt");
+        let ctx = Context::full(&rt).expect("qjs ctx");
+        ctx.with(|ctx| {
+            let name = "https://example.com/a.js";
+            let module = Module::declare(
+                ctx.clone(),
+                name,
+                "globalThis.__meta_url__ = import.meta.url;",
+            )
+            .catch(&ctx)
+            .expect("declare");
+            noc_spike::set_module_meta_url(&module, name).expect("set meta");
+            let (_module, promise) = module.eval().catch(&ctx).expect("eval");
+            let _ = ctx.drain_jobs();
+            promise
+                .finish::<rquickjs::Value>()
+                .catch(&ctx)
+                .expect("finish");
+            let url: String = ctx.globals().get("__meta_url__").expect("meta url global");
+            assert_eq!(url, name);
+        });
+    });
+}
+
+#[test]
+fn test_module_loader_sets_import_meta_url() {
+    timed("test_module_loader_sets_import_meta_url", || {
+        let (base, _counts) = spawn_module_server();
+        let rt = Runtime::new().expect("qjs rt");
+        let _state = noc_spike::install_module_loader(
+            &rt,
+            &base,
+            reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client"),
+            noc_spike::ModuleBudget::default(),
+        );
+        let ctx = Context::full(&rt).expect("qjs ctx");
+        ctx.with(|ctx| {
+            let name = format!("{}root.js", base);
+            let source = "import { url } from './meta.js'; export const out = url;";
+            let module = Module::declare(ctx.clone(), name.clone(), source)
+                .catch(&ctx)
+                .expect("declare");
+            noc_spike::set_module_meta_url(&module, &name).expect("set root meta");
+            let (module, promise) = module.eval().catch(&ctx).expect("eval");
+            let _ = ctx.drain_jobs();
+            promise
+                .finish::<rquickjs::Value>()
+                .catch(&ctx)
+                .expect("finish");
+            let out: String = module.get("out").expect("out export");
+            assert_eq!(out, format!("{}meta.js", base));
+        });
+    });
+}
+
+#[test]
+fn test_interactive_preview_fires_before_settle() {
+    use noc_spike::{run_interactive_page, InteractiveDriver};
+    use rquickjs::Ctx;
+
+    struct PreviewDriver {
+        previewed: bool,
+        ready_after_preview: bool,
+        preview_text: String,
+    }
+
+    impl InteractiveDriver for PreviewDriver {
+        fn on_preview(&mut self, ctx: &Ctx<'_>) -> anyhow::Result<()> {
+            self.previewed = true;
+            self.preview_text = ctx.eval("__inner_text__").unwrap_or_default();
+            Ok(())
+        }
+
+        fn on_ready(
+            &mut self,
+            _ctx: &Ctx<'_>,
+            _navigation: &std::rc::Rc<std::cell::RefCell<Option<String>>>,
+            _pump: &mut dyn FnMut() -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            self.ready_after_preview = self.previewed;
+            Ok(())
+        }
+    }
+
+    let html = r#"<!DOCTYPE html><html><body>
+<p>static shell text</p>
+<script>setTimeout(function(){ document.body.innerText = 'late'; }, 250);</script>
+</body></html>"#;
+    // QuickJS needs the large pipeline stack; run on the same kind of thread the
+    // TUI uses instead of the test harness's default stack.
+    let (previewed, ready_after_preview, preview_text) = std::thread::Builder::new()
+        .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || {
+            let mut driver = PreviewDriver {
+                previewed: false,
+                ready_after_preview: false,
+                preview_text: String::new(),
+            };
+            let nav = run_interactive_page(html, "https://example.test/", &mut driver, "")
+                .expect("interactive page");
+            assert!(nav.is_none());
+            (
+                driver.previewed,
+                driver.ready_after_preview,
+                driver.preview_text,
+            )
+        })
+        .expect("spawn pipeline thread")
+        .join()
+        .expect("pipeline thread");
+    assert!(previewed, "on_preview must fire");
+    assert!(
+        preview_text.contains("static shell text"),
+        "preview should contain static content, got {preview_text:?}"
+    );
+    assert!(ready_after_preview, "on_ready must only run after the preview");
+}
+
+fn spawn_static_html_server(
+    html: &'static str,
+    css: Option<&'static str>,
+) -> String {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind html server");
+    let addr = listener.local_addr().expect("local_addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let req = String::from_utf8_lossy(&buf);
+            let wants_css = req.starts_with("GET /style.css");
+            let (content_type, body) = if wants_css {
+                ("text/css; charset=utf-8", css.unwrap_or(""))
+            } else {
+                ("text/html; charset=utf-8", html)
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://127.0.0.1:{}/", addr.port())
+}
+
+#[test]
+fn test_interactive_background_mutation_pushes_update_without_input() {
+    let html = r#"<!DOCTYPE html><html><body>
+<div id="out">before</div>
+<script>
+  setTimeout(function () {
+    document.getElementById('out').textContent = 'after';
+  }, 400);
+</script>
+</body></html>"#;
+    let url = spawn_static_html_server(html, None);
+
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || noc_spike::interactive::run_session(url, cmd_rx, evt_tx))
+        .expect("spawn session thread");
+
+    use noc_spike::interactive::{Command, UiEvent};
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let mut saw_before = false;
+    let mut saw_after = false;
+    while Instant::now() < deadline && !(saw_before && saw_after) {
+        match evt_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(UiEvent::Loaded { snapshot, .. }) if snapshot.text.contains("before") => {
+                saw_before = true;
+            }
+            Ok(UiEvent::Updated { snapshot, .. }) if snapshot.text.contains("after") => {
+                saw_after = true;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    let _ = cmd_tx.send(Command::Quit);
+    let _ = handle.join();
+
+    assert!(saw_before, "initial Loaded must show the pre-timer text");
+    assert!(
+        saw_after,
+        "a timer mutation must push an Updated snapshot without any keypress"
+    );
+}
+
+#[test]
+fn test_render_semantic_structure() {
+    let html = r#"<!DOCTYPE html><html><body>
+<h1>Top</h1><h2>Sub</h2>
+<ul><li>alpha</li><li>beta<ul><li>nested</li></ul></li></ul>
+<ol><li>first</li><li>second</li></ol>
+<table><tr><th>Name</th><th>Age</th></tr><tr><td>Alice</td><td>42</td></tr></table>
+</body></html>"#;
+    let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
     assert_eq!(
         output,
-        "count=3|body=alpha-beta-gamma",
-        "expected 3 separate streamed chunks concatenating to 'alpha-beta-gamma'"
+        "# Top\n\n## Sub\n\n- alpha\n\n- beta\n\n  - nested\n\n1. first\n\n2. second\n\nName | Age\n\nAlice | 42"
+    );
+}
+
+#[test]
+fn test_external_stylesheet_display_rules_apply() {
+    let html = r#"<!DOCTYPE html><html><head>
+<link rel="stylesheet" href="/style.css">
+</head><body>
+<div class="secret">secret</div>
+<div class="shown">visible</div>
+</body></html>"#;
+    let css = ".secret { display: none; }\n.shown { display: block; }\n";
+    let url = spawn_static_html_server(html, Some(css));
+    let output = noc_spike::run_pipeline_render_from_url(&url).expect("pipeline failed");
+    assert_eq!(output, "visible");
+}
+
+#[test]
+fn test_interactive_render_semantic_structure() {
+    let html = r#"<!DOCTYPE html><html><body>
+<h1>Top</h1>
+<ul><li>alpha</li></ul>
+<ol><li>first</li></ol>
+<table><tr><th>Name</th><th>Age</th></tr><tr><td>Alice</td><td>42</td></tr></table>
+</body></html>"#;
+    let url = spawn_static_html_server(html, None);
+
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || noc_spike::interactive::run_session(url, cmd_rx, evt_tx))
+        .expect("spawn session thread");
+
+    use noc_spike::interactive::{Command, UiEvent};
+    let snapshot = match evt_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(UiEvent::Loaded { snapshot, .. }) => Some(snapshot.text),
+        Ok(UiEvent::Preview { snapshot, .. }) => Some(snapshot.text),
+        _ => None,
+    };
+    let _ = cmd_tx.send(Command::Quit);
+    let _ = handle.join();
+
+    let snapshot = snapshot.expect("session must deliver a snapshot");
+    assert!(snapshot.contains("# Top"), "heading marker: {snapshot}");
+    assert!(snapshot.contains("- alpha"), "list marker: {snapshot}");
+    assert!(snapshot.contains("1. first"), "numbered list: {snapshot}");
+    assert!(snapshot.contains("Name | Age"), "table header row: {snapshot}");
+    assert!(snapshot.contains("Alice | 42"), "table body row: {snapshot}");
+}
+
+#[test]
+fn test_css_combinators_pseudos_and_query_selector() {
+    let html = r#"<!DOCTYPE html><html><body>
+<div id="root">
+  <div class="parent"><span class="child">c</span><div><span class="child">nested</span></div></div>
+  <span class="first">a</span><span class="second">b</span>
+  <ul><li>1</li><li>2</li><li>3</li></ul>
+</div>
+<script>
+  var out = [
+    document.querySelectorAll('.parent > .child').length,
+    document.querySelectorAll('.parent .child').length,
+    document.querySelectorAll('.first + .second').length,
+    document.querySelectorAll('li:nth-child(2)').length,
+    document.querySelectorAll('li:first-child').length,
+    document.querySelectorAll('li:last-child').length
+  ].join(',');
+  document.body.innerText = out;
+</script>
+</body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "1,2,1,1,1,1");
+}
+
+#[test]
+fn test_css_specificity_combinators_nth_and_custom_properties() {
+    let html = r#"<!DOCTYPE html><html><head><style>
+:root { --gone: none; --shown: block; }
+.outer .inner { display: none; }
+.parent > .child { display: none; }
+.first + .second { display: none; }
+.specific { display: block; }
+div.specific { display: none; }
+#byid { display: block; }
+.wouldhide { display: none; }
+.hide-var { display: var(--gone); }
+.show-var { display: var(--shown, none); }
+.tail:last-child { display: none; }
+.nth:first-child { display: none; }
+ul li:nth-child(2) { display: none; }
+</style></head><body>
+<div class="outer"><span class="inner">DESC</span></div>
+<div class="parent"><span class="child">CHILD</span><div><span class="child">NESTEDVISIBLE</span></div></div>
+<span class="first">A1</span><span class="second">ADJ</span>
+<div class="specific">SPECIFIC</div>
+<div id="byid" class="wouldhide">IDWINS</div>
+<div class="hide-var">VARHIDDEN</div>
+<div class="show-var">VARSHOWN</div>
+<div><span class="nth">FIRST</span><span>SECOND</span></div>
+<div><span>KEEP</span><span class="tail">LAST</span></div>
+<ul><li>ONE</li><li>NTH</li><li>THREE</li></ul>
+</body></html>"#;
+    let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
+    for hidden in ["DESC", "CHILD", "ADJ", "SPECIFIC", "VARHIDDEN", "FIRST", "NTH", "LAST"] {
+        assert!(!output.contains(hidden), "expected {hidden} hidden, got:\n{output}");
+    }
+    for visible in [
+        "NESTEDVISIBLE",
+        "A1",
+        "IDWINS",
+        "VARSHOWN",
+        "SECOND",
+        "ONE",
+        "THREE",
+        "KEEP",
+    ] {
+        assert!(output.contains(visible), "expected {visible} visible, got:\n{output}");
+    }
+}
+
+#[test]
+fn test_mutation_records_convenience_methods_siblings_style_and_text() {
+    let html = r#"<!DOCTYPE html><html><body>
+<div id="box"><span id="x">x</span></div>
+<script>
+  var box = document.getElementById('box');
+  var records = [];
+  var obs = new MutationObserver(function (rs) { records = records.concat(rs); });
+  obs.observe(box, {
+    childList: true, attributes: true, characterData: true, subtree: true,
+    attributeOldValue: true, characterDataOldValue: true
+  });
+
+  var b = document.createElement('b');
+  b.textContent = 'new';
+  box.replaceChild(b, document.getElementById('x'));
+  box.append('a', 'p');
+  box.prepend('z');
+  b.before('before');
+  b.after('after');
+  var order = box.textContent;
+
+  box.style.display = 'none';
+  var styleValue = box.getAttribute('style');
+  box.textContent = 'T';
+
+  var rs = obs.takeRecords();
+  function has(pred) {
+    for (var i = 0; i < rs.length; i++) if (pred(rs[i])) return true;
+    return false;
+  }
+  var out = [
+    has(function (r) { return r.type === 'attributes' && r.attributeName === 'style'; }),
+    has(function (r) { return r.type === 'childList' && r.addedNodes.length > 0 && r.removedNodes.length > 0; }),
+    has(function (r) { return r.type === 'childList' && (r.previousSibling || r.nextSibling); }),
+    order.indexOf('before') !== -1 && order.indexOf('after') !== -1 && order.charAt(0) === 'z',
+    styleValue.indexOf('display') !== -1,
+    box.textContent === 'T',
+    has(function (r) {
+      return r.type === 'childList' && r.addedNodes.length === 1
+        && r.addedNodes[0].nodeType === 3 && r.removedNodes.length > 0;
+    })
+  ].join(',');
+  document.body.innerText = out;
+</script>
+</body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "true,true,true,true,true,true,true");
+}
+
+#[test]
+fn test_treewalker_reject_and_indirect_siblings() {
+    let html = r#"<!DOCTYPE html><html><body>
+<div id="root">
+  <div id="skip"><span id="a">A</span></div>
+  <div id="reject"><span id="b">B</span></div>
+  <span id="c">C</span>
+</div>
+<script>
+  var root = document.getElementById('root');
+  var filter = { acceptNode: function (n) {
+    if (n.id === 'skip') return NodeFilter.FILTER_SKIP;
+    if (n.id === 'reject') return NodeFilter.FILTER_REJECT;
+    return NodeFilter.FILTER_ACCEPT;
+  } };
+  var w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, filter);
+  var seq = [];
+  var n;
+  while ((n = w.nextNode())) seq.push(n.id || n.tagName);
+
+  var w2 = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, filter);
+  var fc = w2.firstChild();
+  var ns = w2.nextSibling();
+  var ps = w2.previousSibling();
+  var lc = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, filter).lastChild();
+  document.body.innerText = [seq.join('>'), fc.id, ns.id, ps.id, lc.id].join('|');
+</script>
+</body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "a>c|a|c|a|c");
+}
+
+#[test]
+fn test_document_fragment_and_template_content() {
+    let html = r#"<!DOCTYPE html><html><body>
+<template id="tpl"><b>inside</b><span>two</span></template>
+<div id="host"></div>
+<script>
+  var tpl = document.getElementById('tpl');
+  var frag = document.createDocumentFragment();
+  var a = document.createElement('i');
+  a.textContent = 'A';
+  frag.appendChild(a);
+  document.getElementById('host').appendChild(frag);
+  var out = [
+    tpl.content.childNodes.length,
+    tpl.content.querySelector('b').textContent,
+    frag.childNodes.length,
+    document.getElementById('host').textContent,
+    document.getElementById('host').children.length,
+    tpl.textContent
+  ].join('|');
+  document.body.innerText = out;
+</script>
+</body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "2|inside|0|A|1|");
+}
+
+#[test]
+fn test_range_and_selection_programmatic() {
+    let html = r#"<!DOCTYPE html><html><body>
+<p id="p">Hello <b>world</b>!</p>
+<script>
+  var p = document.getElementById('p');
+  var sel = document.getSelection();
+  sel.removeAllRanges();
+  var r = document.createRange();
+  r.selectNodeContents(p);
+  sel.addRange(r);
+  var selected = sel.toString();
+  var r2 = document.createRange();
+  r2.setStart(p.firstChild, 0);
+  r2.setEnd(p.firstChild, 5);
+  var part = r2.toString();
+  var out = [
+    selected,
+    part,
+    sel.rangeCount,
+    sel.isCollapsed,
+    sel.anchorNode === p,
+    sel.focusNode === p
+  ].join('|');
+  document.body.innerText = out;
+</script>
+</body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "Hello world!|Hello|1|false|true|true");
+}
+
+#[test]
+fn test_render_image_alt_text_and_placeholder() {
+    let html = r#"<!DOCTYPE html><html><body>
+<p>Before <img alt="a red fox"> after</p>
+<p><img></p>
+<p><img alt=""></p>
+</body></html>"#;
+    let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
+    assert!(output.contains("[image: a red fox]"), "alt text missing:\n{output}");
+    assert_eq!(output.matches("[image]").count(), 2, "placeholders missing:\n{output}");
+}
+
+#[test]
+fn test_interactive_render_image_alt_text() {
+    let html = r#"<!DOCTYPE html><html><body><p>Before <img alt="diagram"> after</p><a href="/x"><img alt="linked"></a></body></html>"#;
+    let url = spawn_static_html_server(html, None);
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || noc_spike::interactive::run_session(url, cmd_rx, evt_tx))
+        .expect("spawn session thread");
+    use noc_spike::interactive::{Command, UiEvent};
+    let text = match evt_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(UiEvent::Loaded { snapshot, .. }) | Ok(UiEvent::Preview { snapshot, .. }) => snapshot.text,
+        other => panic!("expected a snapshot, got {other:?}"),
+    };
+    let _ = cmd_tx.send(Command::Quit);
+    let _ = handle.join();
+    assert!(text.contains("[image: diagram]"), "got:\n{text}");
+    assert!(text.contains("[image: linked]"), "link-only image lost its alt:\n{text}");
+}
+
+#[test]
+fn test_live_class_and_style_changes_rerender() {
+    let html = r#"<!DOCTYPE html><html><head><style>
+.hidden { display: none; }
+</style></head><body>
+<div id="classy">CLASSY_TEXT</div>
+<div id="styled">STYLED_TEXT</div>
+<div id="keep">KEEP_TEXT</div>
+<script>
+setTimeout(function () {
+  document.getElementById('classy').className = 'hidden';
+  document.getElementById('styled').style.display = 'none';
+}, 300);
+</script>
+</body></html>"#;
+    let url = spawn_static_html_server(html, None);
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || noc_spike::interactive::run_session(url, cmd_rx, evt_tx))
+        .expect("spawn session thread");
+
+    use noc_spike::interactive::{Command, UiEvent};
+    let mut before = String::new();
+    let mut after: Option<String> = None;
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while Instant::now() < deadline && after.is_none() {
+        match evt_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(UiEvent::Loaded { snapshot, .. }) => before = snapshot.text,
+            Ok(UiEvent::Preview { snapshot, .. }) if before.is_empty() => before = snapshot.text,
+            Ok(UiEvent::Updated { snapshot, .. }) => {
+                if !snapshot.text.contains("CLASSY_TEXT") && !snapshot.text.contains("STYLED_TEXT") {
+                    after = Some(snapshot.text);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    let _ = cmd_tx.send(Command::Quit);
+    let _ = handle.join();
+
+    assert!(before.contains("CLASSY_TEXT"), "initial snapshot: {before}");
+    assert!(before.contains("STYLED_TEXT"), "initial snapshot: {before}");
+    let after = after.expect("class/style change must trigger a re-render");
+    assert!(!after.contains("CLASSY_TEXT"), "class change not re-evaluated: {after}");
+    assert!(!after.contains("STYLED_TEXT"), "style change not re-evaluated: {after}");
+    assert!(after.contains("KEEP_TEXT"), "unrelated text disappeared: {after}");
+}
+
+#[test]
+fn test_module_circular_imports_do_not_deadlock() {
+    let (base, counts) = spawn_module_server();
+    let (result, state) = run_root_module_with_source(
+        &base,
+        "import { both } from './cycle-a.js'; export const out = both;",
+        noc_spike::ModuleBudget::default(),
+    );
+    assert_eq!(result, Ok("ab".to_string()));
+    assert!(state.borrow().stopped_reason.is_none());
+    let counts = counts.lock().unwrap();
+    assert_eq!(counts.get("/cycle-a.js").copied().unwrap_or(0), 1);
+    assert_eq!(counts.get("/cycle-b.js").copied().unwrap_or(0), 1);
+}
+
+#[test]
+fn test_dynamic_import_resolves() {
+    let (base, _counts) = spawn_module_server();
+    let (result, _state) = run_root_module_with_source(
+        &base,
+        "export let out = 'pending'; import('./dyn.js').then(function (m) { out = 'dynamic:' + m.default; }, function (e) { out = 'dynamic-error:' + e.message; });",
+        noc_spike::ModuleBudget::default(),
+    );
+    assert_eq!(result, Ok("dynamic:ok".to_string()));
+}
+
+#[test]
+fn test_dynamic_import_failure_is_catchable() {
+    let (base, _counts) = spawn_module_server();
+    let (result, _state) = run_root_module_with_source(
+        &base,
+        "export let out = 'pending'; import('./missing.js').then(function () { out = 'unexpected'; }, function (e) { out = 'caught:' + e.message; });",
+        noc_spike::ModuleBudget::default(),
+    );
+    let out = result.expect("dynamic import failure must be catchable");
+    assert!(out.starts_with("caught:"), "expected catchable error, got {out}");
+}
+
+#[test]
+fn test_static_module_evaluation_error_is_reported() {
+    let (base, _counts) = spawn_module_server();
+    let (result, _state) = run_root_module_with_source(
+        &base,
+        "import './bad.js'; export const out = 'unreached';",
+        noc_spike::ModuleBudget::default(),
+    );
+    let err = result.expect_err("static module failure must surface");
+    assert!(err.contains("boom"), "expected the module error, got {err}");
+}
+
+#[test]
+fn test_page_module_failure_is_observable_in_page_code() {
+    let (base, _counts) = spawn_module_server();
+    let url = format!("{base}page.html");
+    let output = noc_spike::run_pipeline_from_url(&url).expect("pipeline failed");
+    assert!(
+        output.contains("errors:1:"),
+        "expected the module error to be recorded, got: {output}"
+    );
+    assert!(
+        output.contains("boom"),
+        "expected the module error message, got: {output}"
+    );
+}
+
+#[test]
+fn test_unhandled_rejection_is_counted_and_logged() {
+    let rt = Runtime::new().expect("runtime");
+    let count = noc_spike::install_rejection_tracker(&rt);
+    let ctx = Context::full(&rt).expect("context");
+    ctx.with(|ctx| {
+        ctx.eval::<(), _>("Promise.reject(new Error('unhandled-boom'));")
+            .expect("eval");
+        for _ in 0..8 {
+            let _ = ctx.drain_jobs();
+        }
+    });
+    assert!(
+        count.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "unhandled rejection must be observed"
+    );
+}
+
+fn spawn_teardown_server() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind teardown server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let leak_url = format!("{base}/leak");
+    let counts = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let counts_for_thread = std::sync::Arc::clone(&counts);
+    let a_html = format!(
+        "<!DOCTYPE html><html><body><a href=\"/b.html\">Go</a><div>A_PAGE</div><script>setTimeout(function () {{ fetch('{leak_url}').catch(function () {{}}); }}, 500);</script></body></html>"
+    );
+    let b_html = "<!DOCTYPE html><html><body><div>B_PAGE</div></body></html>".to_string();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            *counts_for_thread
+                .lock()
+                .unwrap()
+                .entry(path.clone())
+                .or_insert(0) += 1;
+            let body = match path.as_str() {
+                "/a.html" => a_html.as_str(),
+                "/b.html" => b_html.as_str(),
+                "/leak" => "leak",
+                _ => "unknown",
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (base, counts)
+}
+
+#[test]
+fn test_navigation_tears_down_old_page_timer() {
+    let (base, counts) = spawn_teardown_server();
+    let start = format!("{base}/a.html");
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || noc_spike::interactive::run_session(start, cmd_rx, evt_tx))
+        .expect("spawn session thread");
+
+    use noc_spike::interactive::{Command, UiEvent};
+    let mut saw_a = false;
+    let mut saw_b = false;
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_b {
+        match evt_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(UiEvent::Loaded { snapshot, .. }) if snapshot.text.contains("A_PAGE") => {
+                if !saw_a {
+                    saw_a = true;
+                    let _ = cmd_tx.send(Command::Click(1));
+                }
+            }
+            Ok(UiEvent::Loaded { snapshot, .. }) if snapshot.text.contains("B_PAGE") => {
+                saw_b = true;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let _ = cmd_tx.send(Command::Quit);
+    let _ = handle.join();
+
+    assert!(saw_a, "page A must load");
+    assert!(saw_b, "clicking the link must navigate to page B");
+    let counts = counts.lock().unwrap();
+    assert_eq!(
+        counts.get("/leak").copied().unwrap_or(0),
+        0,
+        "old page timer fired after navigation: {counts:?}"
     );
 }

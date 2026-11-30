@@ -1,0 +1,867 @@
+//! Live interactive page session for the `noc` TUI.
+//!
+//! This runs on the same tokio-backed engine as `run_pipeline_inner`: real
+//! timers, fetch/streaming bridges, module loader, and event loop. The only
+//! interactive-specific part is the JS snapshot/command layer and the driver
+//! loop that keeps the page context alive between keypresses.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context as _, Result};
+use rquickjs::{CaughtError, Ctx};
+use serde::{Deserialize, Serialize};
+
+use crate::InteractiveDriver;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ElementInfo {
+    pub index: usize,
+    pub tag: String,
+    #[serde(rename = "type")]
+    pub input_type: String,
+    pub name: String,
+    pub id: String,
+    pub label: String,
+    pub value: String,
+    pub checked: bool,
+    #[serde(rename = "selectedIndex")]
+    pub selected_index: i32,
+    pub options: Vec<OptionInfo>,
+    pub disabled: bool,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OptionInfo {
+    pub value: String,
+    pub label: String,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Snapshot {
+    pub text: String,
+    pub elements: Vec<ElementInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Command {
+    Focus(usize),
+    Click(usize),
+    Toggle(usize),
+    Select(usize, i32),
+    SetValue(usize, String, bool),
+    Submit(usize),
+    Navigate(String),
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    /// Static content is available before slow timers/modules settle.
+    Preview { url: String, snapshot: Snapshot },
+    Loaded { url: String, snapshot: Snapshot },
+    Updated {
+        url: String,
+        snapshot: Snapshot,
+        summary: Option<String>,
+    },
+    Navigating(String),
+    Error(String),
+}
+
+#[derive(Deserialize)]
+struct CommandResult {
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+fn fetch_text(url: &str) -> Result<String> {
+    if let Some(path) = url.strip_prefix("file://") {
+        return Ok(std::fs::read_to_string(path)?);
+    }
+    let resp = crate::shared_blocking_client().get(url).send()?;
+    let status = resp.status();
+    let body = resp.text()?;
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {} for {}", status.as_u16(), url));
+    }
+    Ok(body)
+}
+
+fn snapshot(ctx: &Ctx<'_>) -> Result<Snapshot> {
+    let guard = crate::ScriptBudgetGuard::arm();
+    let result = ctx.eval::<String, _>("__interactive_render__()");
+    let tripped = crate::budget_tripped();
+    drop(guard);
+    if tripped {
+        return Err(crate::page_unresponsive_error("snapshot"));
+    }
+    let raw = result.map_err(|e| anyhow!("snapshot: {}", CaughtError::from_error(ctx, e)))?;
+    serde_json::from_str(&raw).context("parse interactive snapshot")
+}
+
+fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<Option<String>> {
+    let code = match command {
+        Command::Focus(i) => format!("__interactive_focus__({i})"),
+        Command::Click(i) => format!("__interactive_click__({i})"),
+        Command::Toggle(i) => format!("__interactive_toggle__({i})"),
+        Command::Select(i, delta) => format!("__interactive_select__({i}, {delta})"),
+        Command::SetValue(i, value, submit) => format!(
+            "__interactive_set_value__({i}, {}, {})",
+            crate::js_string_literal(&value),
+            submit
+        ),
+        Command::Submit(i) => format!("__interactive_submit__({i})"),
+        Command::Navigate(_) => return Ok(None),
+        Command::Quit => return Ok(None),
+    };
+    let guard = crate::ScriptBudgetGuard::arm();
+    let result = ctx.eval::<String, _>(code);
+    let tripped = crate::budget_tripped();
+    drop(guard);
+    if tripped {
+        return Err(crate::page_unresponsive_error("command"));
+    }
+    let raw = result.map_err(|e| anyhow!("command: {}", CaughtError::from_error(ctx, e)))?;
+    let drain_guard = crate::ScriptBudgetGuard::arm();
+    let _ = ctx.drain_jobs();
+    let tripped = crate::budget_tripped();
+    drop(drain_guard);
+    if tripped {
+        return Err(crate::page_unresponsive_error("command microtask"));
+    }
+    Ok(serde_json::from_str::<CommandResult>(&raw)
+        .ok()
+        .and_then(|r| r.summary))
+}
+
+struct SessionDriver<'a> {
+    url: String,
+    rx: &'a Receiver<Command>,
+    tx: &'a Sender<UiEvent>,
+    /// Last `__dom_version__` reflected in a snapshot we sent.
+    last_version: u64,
+    /// Throttles background redraws so animation loops cannot saturate the UI.
+    last_push: Instant,
+}
+
+/// Background updates are coalesced to at most one snapshot per this window.
+const BACKGROUND_PUSH_INTERVAL: Duration = Duration::from_millis(80);
+
+fn dom_version(ctx: &Ctx<'_>) -> u64 {
+    ctx.eval::<f64, _>("__dom_version__")
+        .map(|v| v.max(0.0) as u64)
+        .unwrap_or(0)
+}
+
+impl InteractiveDriver for SessionDriver<'_> {
+    fn on_preview(&mut self, ctx: &Ctx<'_>) -> Result<()> {
+        let snap = snapshot(ctx)?;
+        let _ = self.tx.send(UiEvent::Preview {
+            url: self.url.clone(),
+            snapshot: snap,
+        });
+        Ok(())
+    }
+
+    fn on_ready(
+        &mut self,
+        ctx: &Ctx<'_>,
+        navigation: &Rc<RefCell<Option<String>>>,
+        pump: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if let Some(next) = navigation.borrow().clone() {
+            let _ = self.tx.send(UiEvent::Navigating(next));
+            return Ok(());
+        }
+        let snap = snapshot(ctx)?;
+        if self
+            .tx
+            .send(UiEvent::Loaded {
+                url: self.url.clone(),
+                snapshot: snap,
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
+        self.last_version = dom_version(ctx);
+        self.last_push = Instant::now();
+        loop {
+            match self.rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(Command::Quit) => return Ok(()),
+                Ok(Command::Navigate(url)) => {
+                    *navigation.borrow_mut() = Some(url);
+                    return Ok(());
+                }
+                Ok(command) => {
+                    let is_focus = matches!(&command, Command::Focus(_));
+                    let summary = run_command(ctx, command)?;
+                    if is_focus {
+                        continue;
+                    }
+                    pump()?;
+                    if let Some(next) = navigation.borrow().clone() {
+                        let _ = self.tx.send(UiEvent::Navigating(next));
+                        return Ok(());
+                    }
+                    let snap = snapshot(ctx)?;
+                    if self
+                        .tx
+                        .send(UiEvent::Updated {
+                            url: self.url.clone(),
+                            snapshot: snap,
+                            summary,
+                        })
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    self.last_version = dom_version(ctx);
+                    self.last_push = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    pump()?;
+                    if let Some(next) = navigation.borrow().clone() {
+                        let _ = self.tx.send(UiEvent::Navigating(next));
+                        return Ok(());
+                    }
+                    // Background mutations (timers, fetch callbacks, streamed
+                    // updates) redraw without a keypress.
+                    let version = dom_version(ctx);
+                    if version != self.last_version
+                        && self.last_push.elapsed() >= BACKGROUND_PUSH_INTERVAL
+                    {
+                        self.last_version = version;
+                        self.last_push = Instant::now();
+                        let snap = snapshot(ctx)?;
+                        if self
+                            .tx
+                            .send(UiEvent::Updated {
+                                url: self.url.clone(),
+                                snapshot: snap,
+                                summary: None,
+                            })
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+    }
+}
+
+/// Drive a live page session on the current thread. The caller should run this
+/// on a large-stack thread.
+pub fn run_session(start_url: String, rx: Receiver<Command>, tx: Sender<UiEvent>) {
+    let mut current = start_url;
+    loop {
+        let html = match fetch_text(&current) {
+            Ok(html) => html,
+            Err(e) => {
+                let _ = tx.send(UiEvent::Error(crate::describe_pipeline_error(&e)));
+                return;
+            }
+        };
+        let mut driver = SessionDriver {
+            url: current.clone(),
+            rx: &rx,
+            tx: &tx,
+            last_version: 0,
+            last_push: Instant::now(),
+        };
+        match crate::run_interactive_page(&html, &current, &mut driver, INTERACTIVE_JS) {
+            Ok(Some(next)) => current = next,
+            Ok(None) => return,
+            Err(e) => {
+                let _ = tx.send(UiEvent::Error(crate::describe_pipeline_error(&e)));
+                return;
+            }
+        }
+    }
+}
+
+const INTERACTIVE_JS: &str = r##"
+var __interactive_elements__ = [];
+
+function __ix_label__(el) {
+    var aria = el.getAttribute('aria-label') || el.getAttribute('title');
+    if (aria) return aria;
+    if (el._tag === 'input') {
+        var t = el.type;
+        if (t === 'checkbox' || t === 'radio') {
+            var p = el._parent;
+            while (p && p._tag !== 'label') p = p._parent;
+            if (p) return p.textContent.trim();
+            if (el.id) {
+                var l = document.querySelector('label[for="' + el.id + '"]');
+                if (l) return l.textContent.trim();
+            }
+            if (el._parent && el._parent.querySelector) {
+                var sib = el._parent.querySelector('label');
+                if (sib) return sib.textContent.trim();
+            }
+            if (el._parent) return el._parent.textContent.trim();
+        }
+        return el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.name || t;
+    }
+    var text = el.textContent.trim();
+    if (!text && el.querySelectorAll) {
+        // A link/button whose only content is an image keeps its alt text.
+        var imgs = el.querySelectorAll('img');
+        var parts = [];
+        for (var ii = 0; ii < imgs.length; ii++) {
+            var alt = (imgs[ii].getAttribute('alt') || '').trim();
+            parts.push(alt ? '[image: ' + alt + ']' : '[image]');
+        }
+        text = parts.join(' ');
+    }
+    return text || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '';
+}
+
+function __ix_kind__(el) {
+    var tag = el._tag;
+    if (el.disabled) return null;
+    if (tag === 'a' && el.getAttribute('href')) return 'link';
+    if (tag === 'button') return 'button';
+    if (tag === 'textarea') return 'textarea';
+    if (tag === 'select') return 'select';
+    if (tag === 'input') {
+        var t = el.type;
+        if (t === 'hidden' || t === 'file') return null;
+        return 'input';
+    }
+    return null;
+}
+
+function __ix_add__(el, kind, label) {
+    var idx = __interactive_elements__.length + 1;
+    __interactive_elements__.push(el);
+    return { idx: idx, kind: kind, label: label };
+}
+
+function __interactive_render__() {
+    __interactive_elements__ = [];
+    var out = '';
+    var line = 0;
+    function add(s) {
+        s = String(s);
+        out += s;
+        for (var ai = 0; ai < s.length; ai++) if (s.charCodeAt(ai) === 10) line++;
+    }
+    var elements = [];
+    function line_no() { return line; }
+    function block_break() {
+        if (!out) return;
+        if (out.slice(-2) === '\n\n') return;
+        add(out.charAt(out.length - 1) === '\n' ? '\n' : '\n\n');
+    }
+    function add_control(node, kind, label) {
+        var added = __ix_add__(node, kind, label);
+        var desc = {
+            index: added.idx,
+            tag: node._tag,
+            type: node.type || '',
+            name: node.name || '',
+            id: node.id || '',
+            label: label,
+            value: node._tag === 'input' || node._tag === 'textarea' || node._tag === 'select' ? String(node.value || '') : '',
+            checked: !!node.checked,
+            selectedIndex: node.selectedIndex === undefined ? -1 : node.selectedIndex,
+            options: [],
+            disabled: !!node.disabled,
+            line: line_no()
+        };
+        if (node._tag === 'select') {
+            var opts = node.options;
+            for (var oi = 0; oi < opts.length; oi++) {
+                desc.options.push({ value: String(opts[oi].value), label: String(opts[oi].textContent).trim(), selected: !!opts[oi].selected });
+            }
+        }
+        elements.push(desc);
+        return added.idx;
+    }
+    function control_text(node, kind, label) {
+        var idx = add_control(node, kind, label);
+        var parts = ['[' + idx + '] '];
+        var t = node.type;
+        if (node._tag === 'input') {
+            if (t === 'checkbox' || t === 'radio') parts.push((node.checked ? '[x]' : '[ ]') + ' ');
+            else if (t === 'submit' || t === 'button' || t === 'reset') parts.push('[' + (label || node.value || t) + ']');
+            else parts.push('[' + (String(node.value || '') || node.getAttribute('placeholder') || label || 'text') + ']');
+        } else if (node._tag === 'textarea' || node._tag === 'select') {
+            parts.push('[' + String(node.value || '') + ']');
+        } else {
+            parts.push(label);
+        }
+        return parts.join('');
+    }
+    // Flatten a table cell into one string, still registering controls inside
+    // it so links/buttons in tables remain reachable.
+    function cell_text(node) {
+        var parts = [];
+        function visit(n) {
+            if (!n) return;
+            if (n.nodeType === 3) {
+                parts.push(n._text || '');
+                return;
+            }
+            if (n.nodeType !== 1) return;
+            var st = __computed_style__(n);
+            if (st.display === 'none' || st.visibility === 'hidden') return;
+            var kind = __ix_kind__(n);
+            if (kind) {
+                parts.push(control_text(n, kind, __ix_label__(n)));
+                return;
+            }
+            for (var i = 0; i < n._children.length; i++) visit(n._children[i]);
+            if (n._tag === 'br') parts.push(' ');
+        }
+        visit(node);
+        return parts.join('').replace(/\s+/g, ' ').trim();
+    }
+    function list_depth_of(node) {
+        var depth = 0;
+        var p = node._parent;
+        while (p) {
+            if (p._tag === 'ul' || p._tag === 'ol') depth++;
+            p = p._parent;
+        }
+        return depth;
+    }
+    function list_marker(node) {
+        var indent = new Array(Math.max(0, list_depth_of(node) - 1) + 1).join('  ');
+        var parent = node._parent;
+        if (parent && parent._tag === 'ol') {
+            var n = 0;
+            for (var i = 0; i < parent._children.length; i++) {
+                var c = parent._children[i];
+                if (c === node) break;
+                if (c.nodeType === 1 && c._tag === 'li') n++;
+            }
+            return indent + (n + 1) + '. ';
+        }
+        return indent + '- ';
+    }
+    function walk(node, inheritedVisibility) {
+        if (!node) return;
+        if (node.nodeType === 3) {
+            if (inheritedVisibility !== 'hidden') add(node._text || '');
+            return;
+        }
+        if (node.nodeType !== 1) return;
+        var tag = node._tag;
+        if (tag === 'script' || tag === 'style' || tag === 'noscript' ||
+            tag === 'template' || tag === 'head' || tag === 'title' ||
+            tag === 'meta' || tag === 'link') return;
+        var style = __computed_style__(node);
+        if (style.display === 'none') return;
+        var visibility = style.visibility || inheritedVisibility || 'visible';
+        if (visibility === 'hidden') return;
+        var isBlock = __BLOCK_TAGS__[tag] === 1;
+        if (tag === 'tr') {
+            // One line per row: cells separated by " | ".
+            block_break();
+            var cells = [];
+            for (var ci = 0; ci < node._children.length; ci++) {
+                var cell = node._children[ci];
+                if (cell.nodeType === 1 && (cell._tag === 'td' || cell._tag === 'th')) {
+                    var text = cell_text(cell);
+                    if (text) cells.push(text);
+                }
+            }
+            if (cells.length) add(cells.join(' | '));
+            block_break();
+            return;
+        }
+        if (isBlock) block_break();
+        if (tag === 'li') {
+            add(list_marker(node));
+        } else if (/^h[1-6]$/.test(tag)) {
+            add(new Array(Number(tag.charAt(1)) + 1).join('#') + ' ');
+        }
+        if (tag === 'img') {
+            var alt = (node.getAttribute('alt') || '').trim();
+            add(alt ? '[image: ' + alt + ']' : '[image]');
+            return;
+        }
+        var kind = __ix_kind__(node);
+        var label = kind ? __ix_label__(node) : '';
+        if (kind) {
+            add(control_text(node, kind, label));
+            return;
+        }
+        if (node._children && node._children.length) {
+            for (var i = 0; i < node._children.length; i++) walk(node._children[i], visibility);
+        } else if (node._text) {
+            add(node._text);
+        }
+        if (tag === 'br') add('\n');
+        if (isBlock) block_break();
+    }
+    walk(document.body || document.documentElement, 'visible');
+    return JSON.stringify({ text: out, elements: elements });
+}
+
+function __ix_el__(index) {
+    var el = __interactive_elements__[index - 1];
+    if (!el) return null;
+    return el;
+}
+function __ix_result__(obj) {
+    return JSON.stringify(obj || {});
+}
+function __ix_click__(el) {
+    return el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+}
+function __ix_change__(el) {
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+function __ix_form_controls__(form) {
+    var out = [];
+    function visit(node) {
+        if (!node || node.nodeType !== 1) return;
+        var tag = node._tag;
+        if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {
+            if (node.name && !node.disabled) out.push(node);
+        }
+        for (var i = 0; i < node._children.length; i++) visit(node._children[i]);
+    }
+    visit(form);
+    return out;
+}
+function __ix_form_encode__(v) {
+    return encodeURIComponent(String(v))
+        .replace(/[!'()~]/g, function (c) { return '%' + c.charCodeAt(0).toString(16).toUpperCase(); })
+        .replace(/%20/g, '+');
+}
+function __ix_submit_form__(form, activator) {
+    if (!form) return { summary: 'no form' };
+    var ev = new Event('submit', { bubbles: true, cancelable: true });
+    form.dispatchEvent(ev);
+    if (ev.defaultPrevented) return { summary: 'submit prevented' };
+    var method = String(form.getAttribute('method') || 'GET').toUpperCase();
+    var action = form.getAttribute('action') || location.href;
+    var controls = __ix_form_controls__(form);
+    var pairs = [];
+    for (var i = 0; i < controls.length; i++) {
+        var c = controls[i];
+        var t = c.type || '';
+        if ((t === 'checkbox' || t === 'radio') && !c.checked) continue;
+        if (t === 'submit' && c !== activator) continue;
+        if (!c.name) continue;
+        var v = c.value === undefined || c.value === null ? '' : String(c.value);
+        if ((t === 'checkbox' || t === 'radio') && v === '') v = 'on';
+        pairs.push(__ix_form_encode__(c.name) + '=' + __ix_form_encode__(v));
+    }
+    var body = pairs.join('&');
+    var request = { method: method, action: action, body: body };
+    if (method === 'GET') {
+        var target = action;
+        if (body) target += (target.indexOf('?') >= 0 ? '&' : '?') + body;
+        location.href = target;
+        return { summary: 'GET ' + target, request: request };
+    }
+    return { summary: 'POST ' + action + ' (' + body.length + ' bytes)', request: request };
+}
+function __interactive_focus__(index) {
+    var el = __ix_el__(index);
+    if (!el) return __ix_result__({ summary: 'element not found' });
+    el.focus();
+    return __ix_result__({ summary: 'focus ' + (el.name || el.id || el._tag || '') });
+}
+function __interactive_click__(index) {
+    var el = __ix_el__(index);
+    if (!el) return __ix_result__({ summary: 'element not found' });
+    var ev = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    el.dispatchEvent(ev);
+    var out = {};
+    if (el._tag === 'a' && !ev.defaultPrevented) {
+        var href = el.getAttribute('href');
+        if (href && href.charAt(0) !== '#') {
+            location.href = href;
+            out.summary = 'navigate ' + href;
+        }
+    } else if (el._tag === 'button' && el.type === 'submit' && el.form && !ev.defaultPrevented) {
+        out = __ix_submit_form__(el.form, el);
+    }
+    if (!out.summary) out.summary = 'click ' + (el._tag || '?');
+    return __ix_result__(out);
+}
+function __interactive_toggle__(index) {
+    var el = __ix_el__(index);
+    if (!el) return __ix_result__({ summary: 'element not found' });
+    if (el._tag !== 'input' || (el.type !== 'checkbox' && el.type !== 'radio')) {
+        return __ix_result__({ summary: 'not toggleable' });
+    }
+    var next = !el.checked;
+    if (el.type === 'radio' && next) {
+        var form = el.form;
+        var root = form || document;
+        var all = root.querySelectorAll ? root.querySelectorAll('input[type="radio"]') : [];
+        for (var i = 0; i < all.length; i++) {
+            if (all[i] !== el && all[i].name === el.name) all[i].checked = false;
+        }
+    }
+    el.checked = next;
+    __ix_click__(el);
+    __ix_change__(el);
+    return __ix_result__({ summary: (next ? 'checked ' : 'unchecked ') + (el.name || el.id || el.label || '') });
+}
+function __interactive_select__(index, delta) {
+    var el = __ix_el__(index);
+    if (!el || el._tag !== 'select') return __ix_result__({ summary: 'not a select' });
+    var opts = el.options;
+    if (!opts.length) return __ix_result__({ summary: 'select has no options' });
+    var idx = el.selectedIndex;
+    if (idx < 0) idx = 0;
+    idx = (idx + Number(delta) + opts.length) % opts.length;
+    el.selectedIndex = idx;
+    __ix_change__(el);
+    return __ix_result__({ summary: 'selected ' + opts[idx].label });
+}
+function __interactive_set_value__(index, value, submit) {
+    var el = __ix_el__(index);
+    if (!el) return __ix_result__({ summary: 'element not found' });
+    el.value = String(value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    var out = { summary: 'value ' + el.value.length + ' chars' };
+    if (submit) {
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        var keyInit = { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13 };
+        el.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+        el.dispatchEvent(new KeyboardEvent('keypress', keyInit));
+        el.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+        var form = el.form;
+        if (form) {
+            var submitted = __ix_submit_form__(form, null);
+            out.summary = submitted.summary;
+            out.request = submitted.request;
+        } else {
+            out.summary = 'enter (no form)';
+        }
+    }
+    return __ix_result__(out);
+}
+function __interactive_submit__(index) {
+    var el = __ix_el__(index);
+    if (!el) return __ix_result__({ summary: 'element not found' });
+    var form = el._tag === 'form' ? el : el.form;
+    if (!form) return __ix_result__({ summary: 'no form' });
+    return __ix_result__(__ix_submit_form__(form, el.type === 'submit' ? el : null));
+}
+if (typeof crypto !== 'undefined' && !crypto.randomUUID) {
+    crypto.randomUUID = function () {
+        return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+            var r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);
+            return v.toString(16);
+        });
+    };
+}
+"##;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    struct TestDriver {
+        commands: Vec<Command>,
+        snapshots: Vec<Snapshot>,
+        summaries: Vec<Option<String>>,
+        navigation: Option<String>,
+    }
+
+    impl InteractiveDriver for TestDriver {
+        fn on_ready(
+            &mut self,
+            ctx: &Ctx<'_>,
+            navigation: &Rc<RefCell<Option<String>>>,
+            pump: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            self.snapshots.push(snapshot(ctx)?);
+            for command in self.commands.drain(..) {
+                let summary = run_command(ctx, command)?;
+                pump()?;
+                self.snapshots.push(snapshot(ctx)?);
+                self.summaries.push(summary);
+                if let Some(next) = navigation.borrow().clone() {
+                    self.navigation = Some(next);
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn run_test_page(html: &'static str, commands: Vec<Command>) -> TestDriver {
+        let handle = thread::Builder::new()
+            .name("interactive-test".to_string())
+            .stack_size(crate::PIPELINE_THREAD_STACK_SIZE)
+            .spawn(move || {
+                let mut driver = TestDriver {
+                    commands,
+                    snapshots: Vec::new(),
+                    summaries: Vec::new(),
+                    navigation: None,
+                };
+                crate::run_interactive_page(
+                    html,
+                    "https://example.test/",
+                    &mut driver,
+                    INTERACTIVE_JS,
+                )
+                .expect("run page");
+                driver
+            })
+            .expect("spawn");
+        handle.join().expect("join")
+    }
+
+    fn find(snap: &Snapshot, tag: &str, name: &str) -> ElementInfo {
+        snap.elements
+            .iter()
+            .find(|e| e.tag == tag && (name.is_empty() || e.name == name))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {tag} {name}"))
+    }
+
+    #[test]
+    fn form_get_submit_serializes_and_navigates() {
+        let driver = run_test_page(
+            r#"<html><body>
+<form id="f" action="/search" method="get">
+  <input name="q" value="hello world">
+  <input type="checkbox" name="done" checked>
+  <input type="checkbox" name="skip">
+  <select name="choice"><option value="a">A</option><option value="b" selected>B</option></select>
+  <textarea name="notes">hi</textarea>
+  <button type="submit" name="go" value="1">Go</button>
+</form>
+</body></html>"#,
+            {
+                // Filled in below once the first snapshot exists.
+                Vec::new()
+            },
+        );
+        // The first run only gives us element indices; rerun with the command.
+        let go = find(&driver.snapshots[0], "button", "go");
+        let driver = run_test_page(
+            r#"<html><body>
+<form id="f" action="/search" method="get">
+  <input name="q" value="hello world">
+  <input type="checkbox" name="done" checked>
+  <input type="checkbox" name="skip">
+  <select name="choice"><option value="a">A</option><option value="b" selected>B</option></select>
+  <textarea name="notes">hi</textarea>
+  <button type="submit" name="go" value="1">Go</button>
+</form>
+</body></html>"#,
+            vec![Command::Click(go.index)],
+        );
+        let nav = driver.navigation.expect("navigation");
+        assert!(nav.starts_with("https://example.test/search?"), "{nav}");
+        assert!(nav.contains("q=hello+world"), "{nav}");
+        assert!(nav.contains("done=on"), "{nav}");
+        assert!(!nav.contains("skip="), "{nav}");
+        assert!(nav.contains("choice=b"), "{nav}");
+        assert!(nav.contains("notes=hi"), "{nav}");
+        assert!(nav.contains("go=1"), "{nav}");
+    }
+
+    #[test]
+    fn prevented_submit_does_not_navigate() {
+        let driver = run_test_page(
+            r#"<html><body>
+<form id="f" action="/search" method="get"><input name="q" value="x"><button type="submit">Go</button></form>
+<script>
+  document.querySelector('form').addEventListener('submit', function (e) { e.preventDefault(); });
+</script>
+</body></html>"#,
+            {
+                // First pass to discover the button index, then rerun.
+                Vec::new()
+            },
+        );
+        let go = find(&driver.snapshots[0], "button", "");
+        let driver = run_test_page(
+            r#"<html><body>
+<form id="f" action="/search" method="get"><input name="q" value="x"><button type="submit">Go</button></form>
+<script>
+  document.querySelector('form').addEventListener('submit', function (e) { e.preventDefault(); });
+</script>
+</body></html>"#,
+            vec![Command::Click(go.index)],
+        );
+        assert!(driver.navigation.is_none());
+        assert_eq!(driver.summaries[0].as_deref(), Some("submit prevented"));
+    }
+
+    #[test]
+    fn input_toggle_and_link_commands_update_dom() {
+        let html = r#"<html><body>
+<a href="/next">Next</a>
+<input name="q" value="">
+<input type="checkbox" name="done">
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let q = find(&first.snapshots[0], "input", "q");
+        let done = find(&first.snapshots[0], "input", "done");
+        let link = find(&first.snapshots[0], "a", "");
+        let driver = run_test_page(
+            html,
+            vec![
+                Command::Focus(q.index),
+                Command::SetValue(q.index, "abc".to_string(), false),
+                Command::Toggle(done.index),
+                Command::Click(link.index),
+            ],
+        );
+        assert_eq!(
+            driver.snapshots[2]
+                .elements
+                .iter()
+                .find(|e| e.name == "q")
+                .unwrap()
+                .value,
+            "abc"
+        );
+        assert!(
+            driver.snapshots[3]
+                .elements
+                .iter()
+                .find(|e| e.name == "done")
+                .unwrap()
+                .checked
+        );
+        assert_eq!(
+            driver.navigation.as_deref(),
+            Some("https://example.test/next")
+        );
+    }
+
+    #[test]
+    fn select_command_changes_selection() {
+        let html = r#"<html><body>
+<select name="choice"><option value="a" selected>A</option><option value="b">B</option></select>
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let sel = find(&first.snapshots[0], "select", "choice");
+        let driver = run_test_page(html, vec![Command::Select(sel.index, 1)]);
+        let el = driver.snapshots[1]
+            .elements
+            .iter()
+            .find(|e| e.name == "choice")
+            .unwrap();
+        assert_eq!(el.selected_index, 1);
+        assert_eq!(el.value, "b");
+    }
+}
+

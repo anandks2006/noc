@@ -1,0 +1,1989 @@
+//! Minimal interactive terminal browser: load one URL through the live
+//! `interactive::Page` session, show numbered interactive elements, scroll,
+//! focus, type, click, toggle, and submit forms.
+
+use std::io::{self, Write};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use noc_spike::interactive::{Command, ElementInfo, Snapshot, UiEvent};
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::Paragraph;
+use ratatui::{Frame, Terminal};
+use unicode_width::UnicodeWidthChar;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const LOADING_DOTS: [&str; 4] = ["   ", ".  ", ".. ", "..."];
+const KEY_LEGEND: &str = "Tab/Shift+Tab/n/p focus   0-9 jump (Enter)   Enter/Space activate   s submit   / find   y yank\nj/k/Up/Down scroll   PgUp/PgDn page   Home/End   b back   Esc cancel   q quit";
+const POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Debug, PartialEq, Eq)]
+enum LoadState {
+    Loading,
+    Done,
+    Error(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Nav,
+    Input,
+}
+
+/// One wrapped terminal row derived from a document line.
+#[derive(Clone, Debug)]
+struct VisualRow {
+    doc_line: usize,
+    /// Byte range in the source document line.
+    start: usize,
+    end: usize,
+    text: String,
+    /// (start column, end column, element index) for interactive text on this
+    /// row, including wrapped continuation rows.
+    owners: Vec<(usize, usize, usize)>,
+}
+
+/// Snapshot kept in the back stack so Back paints instantly while the page is
+/// re-fetched/re-executed in the background.
+#[derive(Clone)]
+struct HistoryEntry {
+    url: String,
+    /// Immutable line snapshot, shared with the Back stack in O(1).
+    lines: Arc<[String]>,
+    elements: Vec<ElementInfo>,
+    focus: usize,
+    scroll: usize,
+}
+
+/// Keep Back cheap and memory-bounded. Pages larger than this are not cached
+/// (Back still works; it just shows the loading screen again).
+const HISTORY_MAX_ENTRIES: usize = 6;
+const HISTORY_MAX_BYTES_PER_ENTRY: usize = 4 * 1024 * 1024;
+const HISTORY_MAX_BYTES_TOTAL: usize = 12 * 1024 * 1024;
+
+struct App {
+    url: String,
+    state: LoadState,
+    /// Immutable line snapshot, shared with the Back stack in O(1).
+    lines: Arc<[String]>,
+    elements: Vec<ElementInfo>,
+    focus: usize,
+    mode: Mode,
+    input_buffer: String,
+    jump: String,
+    jump_started: Option<Instant>,
+    back_stack: Vec<HistoryEntry>,
+    pending_focus: Option<usize>,
+    search_mode: bool,
+    search_query: String,
+    /// (line index, byte start, byte end)
+    search_matches: Vec<(usize, usize, usize)>,
+    search_index: usize,
+    load_started: Option<Instant>,
+    summary: Option<String>,
+    /// Scroll is in wrapped visual rows, not document lines.
+    scroll: usize,
+    viewport_height: usize,
+    viewport_width: usize,
+    visual: Vec<VisualRow>,
+    layout_width: usize,
+    layout_dirty: bool,
+    quit: bool,
+    cmd_tx: Option<Sender<Command>>,
+    evt_rx: Option<Receiver<UiEvent>>,
+    needs_clear: bool,
+    needs_draw: bool,
+    demo_phase: u8,
+    demo_quit_at: Option<Instant>,
+    smoke_started: bool,
+    smoke_quit_at: Option<Instant>,
+    tick: usize,
+}
+
+impl App {
+    fn new(url: String) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let thread_url = url.clone();
+        let spawned = thread::Builder::new()
+            .name("noc-session".to_string())
+            .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+            .spawn(move || noc_spike::interactive::run_session(thread_url, cmd_rx, evt_tx));
+
+        let (state, cmd_tx, evt_rx) = match spawned {
+            Ok(_) => (LoadState::Loading, Some(cmd_tx), Some(evt_rx)),
+            Err(e) => (
+                LoadState::Error(format!("could not start session: {e}")),
+                None,
+                None,
+            ),
+        };
+
+        Self {
+            url,
+            state,
+            lines: Vec::new().into(),
+            elements: Vec::new(),
+            focus: 0,
+            mode: Mode::Nav,
+            input_buffer: String::new(),
+            jump: String::new(),
+            jump_started: None,
+            back_stack: Vec::new(),
+            pending_focus: None,
+            search_mode: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_index: 0,
+            load_started: Some(Instant::now()),
+            summary: None,
+            scroll: 0,
+            viewport_height: 20,
+            viewport_width: 80,
+            visual: Vec::new(),
+            layout_width: 0,
+            layout_dirty: true,
+            quit: false,
+            cmd_tx,
+            evt_rx,
+            needs_clear: false,
+            needs_draw: false,
+            demo_phase: 0,
+            demo_quit_at: None,
+            smoke_started: false,
+            smoke_quit_at: None,
+            tick: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn for_test(url: &str, lines: Vec<String>) -> Self {
+        Self {
+            url: url.to_string(),
+            state: LoadState::Done,
+            lines: lines.into(),
+            elements: Vec::new(),
+            focus: 0,
+            mode: Mode::Nav,
+            input_buffer: String::new(),
+            jump: String::new(),
+            jump_started: None,
+            back_stack: Vec::new(),
+            pending_focus: None,
+            search_mode: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_index: 0,
+            load_started: Some(Instant::now()),
+            summary: None,
+            scroll: 0,
+            viewport_height: 20,
+            viewport_width: 80,
+            visual: Vec::new(),
+            layout_width: 0,
+            layout_dirty: true,
+            quit: false,
+            cmd_tx: None,
+            evt_rx: None,
+            needs_clear: false,
+            needs_draw: false,
+            demo_phase: 0,
+            demo_quit_at: None,
+            smoke_started: false,
+            smoke_quit_at: None,
+            tick: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn for_test_with_elements(url: &str, lines: Vec<String>, elements: Vec<ElementInfo>) -> Self {
+        let mut app = Self::for_test(url, lines);
+        app.elements = elements;
+        app
+    }
+
+    #[cfg(test)]
+    fn loading_for_test(url: &str) -> Self {
+        let mut app = Self::for_test(url, Vec::new());
+        app.state = LoadState::Loading;
+        app
+    }
+
+    #[cfg(test)]
+    fn error_for_test(url: &str, message: &str) -> Self {
+        let mut app = Self::for_test(url, Vec::new());
+        app.state = LoadState::Error(message.to_string());
+        app
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(command);
+        }
+    }
+
+    fn set_snapshot(&mut self, snapshot: Snapshot) {
+        self.lines = Self::lines_from_text(&snapshot.text).into();
+        self.elements = snapshot.elements;
+        self.layout_dirty = true;
+        if self.focus >= self.elements.len() {
+            self.focus = self.elements.len().saturating_sub(1);
+        }
+        self.ensure_focus_visible();
+        self.refresh_search();
+    }
+
+    fn set_preview(&mut self, snapshot: Snapshot) {
+        if snapshot.text.is_empty() {
+            return;
+        }
+        self.lines = Self::lines_from_text(&snapshot.text).into();
+        self.layout_dirty = true;
+        self.refresh_search();
+    }
+
+    fn lines_from_text(text: &str) -> Vec<String> {
+        let mut lines: Vec<String> = if text.is_empty() {
+            vec!["(no visible text)".to_string()]
+        } else {
+            text.lines().map(|line| line.to_string()).collect()
+        };
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
+    }
+
+    fn refresh_search(&mut self) {
+        self.search_matches.clear();
+        self.search_index = 0;
+        if self.search_query.is_empty() {
+            return;
+        }
+        let needle = ascii_lower(&self.search_query);
+        for (line_idx, line) in self.lines.iter().enumerate() {
+            let hay = ascii_lower(line);
+            let mut from = 0;
+            while from < hay.len() {
+                let Some(pos) = hay[from..].find(&needle) else {
+                    break;
+                };
+                let start = from + pos;
+                let end = start + needle.len();
+                self.search_matches.push((line_idx, start, end));
+                from = end.max(start + 1);
+            }
+        }
+        self.needs_draw = true;
+    }
+
+    fn search_jump(&mut self) {
+        if self.search_matches.is_empty() {
+            self.summary = Some("no matches".to_string());
+            self.needs_draw = true;
+            return;
+        }
+        self.ensure_layout();
+        let i = self.search_index % self.search_matches.len();
+        let (line, match_start, _) = self.search_matches[i];
+        let row = self
+            .visual
+            .iter()
+            .position(|r| {
+                r.doc_line == line
+                    && r.start <= match_start
+                    && (match_start < r.end || r.start == r.end)
+            })
+            .or_else(|| self.visual.iter().position(|r| r.doc_line == line))
+            .unwrap_or(0);
+        let half = self.viewport_height / 2;
+        self.scroll = row
+            .saturating_sub(half)
+            .min(self.max_scroll());
+        self.search_index = (i + 1) % self.search_matches.len();
+        self.summary = Some(format!("match {}/{}", i + 1, self.search_matches.len()));
+        self.needs_draw = true;
+    }
+
+    fn visible_text(&mut self) -> String {
+        self.ensure_layout();
+        let start = self.scroll.min(self.visual.len());
+        let end = (start + self.viewport_height.max(1)).min(self.visual.len());
+        self.visual[start..end]
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn yank_visible(&mut self) {
+        let text = self.visible_text();
+        if text.trim().is_empty() {
+            self.summary = Some("nothing to copy".to_string());
+            return;
+        }
+        if text.len() > 64 * 1024 {
+            self.summary = Some("visible text too large for OSC 52".to_string());
+            return;
+        }
+        match copy_osc52(&text) {
+            Ok(()) => {
+                self.summary = Some(format!("copied {} chars", text.chars().count()));
+            }
+            Err(e) => self.summary = Some(format!("copy failed: {e}")),
+        }
+        self.needs_draw = true;
+    }
+
+    /// Display column of a byte offset, accounting for wide/zero-width chars.
+    #[cfg(test)]
+    fn display_col(line: &str, byte_idx: usize) -> usize {
+        line.get(..byte_idx)
+            .map(unicode_width::UnicodeWidthStr::width)
+            .unwrap_or(0)
+    }
+
+    /// Map a terminal cell to the interactive element rendered there, if any.
+    /// Wrapped continuation rows keep the owner ranges of the element whose
+    /// label they continue.
+    fn element_at(&mut self, row: u16, col: u16) -> Option<usize> {
+        if row as usize >= self.viewport_height {
+            return None;
+        }
+        self.ensure_layout();
+        let idx = self.scroll + row as usize;
+        let visual_row = self.visual.get(idx)?;
+        let click = col as usize;
+        visual_row
+            .owners
+            .iter()
+            .find(|(start, end, _)| click >= *start && click < *end)
+            .map(|(_, _, owner)| *owner)
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.state == LoadState::Done {
+                    if let Some(index) = self.element_at(mouse.row, mouse.column) {
+                        // Same path as keyboard activation: focus, then activate.
+                        self.focus_index(index);
+                        self.activate();
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::ScrollDown => self.scroll_by(3),
+            _ => {}
+        }
+        self.needs_draw = true;
+    }
+
+    fn on_resize(&mut self, width: u16, height: u16) {
+        self.viewport_width = (width as usize).max(1);
+        self.viewport_height = (height as usize).saturating_sub(3).max(1);
+        self.layout_dirty = true;
+        self.ensure_layout();
+        self.scroll = self.scroll.min(self.max_scroll());
+        if self.focused().is_some() {
+            self.ensure_focus_visible();
+        }
+        self.needs_clear = true;
+        self.needs_draw = true;
+    }
+
+    fn poll_events(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.evt_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !events.is_empty() {
+            self.needs_draw = true;
+        }
+        for event in events {
+            match event {
+                UiEvent::Preview { url, snapshot } => {
+                    // Paint the static shell while slow modules settle. Keep
+                    // `state = Loading` so commands cannot hit stale elements.
+                    if self.state != LoadState::Done {
+                        self.url = url;
+                        self.set_preview(snapshot);
+                    }
+                }
+                UiEvent::Loaded { url, snapshot } => {
+                    self.url = url;
+                    self.set_snapshot(snapshot);
+                    self.state = LoadState::Done;
+                    self.mode = Mode::Nav;
+                    self.focus = self
+                        .pending_focus
+                        .take()
+                        .unwrap_or(0)
+                        .min(self.elements.len().saturating_sub(1));
+                    self.summary = None;
+                    self.load_started = None;
+                    self.needs_clear = true;
+                    if !self.elements.is_empty() {
+                        self.send(Command::Focus(self.focus + 1));
+                    }
+                }
+                UiEvent::Updated {
+                    snapshot, summary, ..
+                } => {
+                    self.set_snapshot(snapshot);
+                    self.summary = summary;
+                    self.state = LoadState::Done;
+                }
+                UiEvent::Navigating(url) => {
+                    if url != self.url {
+                        self.push_history();
+                    }
+                    self.url = url;
+                    self.state = LoadState::Loading;
+                    self.load_started = Some(Instant::now());
+                    self.pending_focus = None;
+                    self.lines = Vec::new().into();
+                    self.layout_dirty = true;
+                    self.elements.clear();
+                    self.focus = 0;
+                    self.mode = Mode::Nav;
+                    self.needs_clear = true;
+                }
+                UiEvent::Error(message) => {
+                    self.state = LoadState::Error(message);
+                    self.pending_focus = None;
+                    self.needs_clear = true;
+                }
+            }
+        }
+        // Only invent a generic error when nothing explicit arrived; an
+        // Err event followed by disconnect must keep its real message.
+        if disconnected && matches!(self.state, LoadState::Loading) {
+            self.state = LoadState::Error("session stopped unexpectedly".to_string());
+            self.needs_draw = true;
+        }
+    }
+
+    fn focused(&self) -> Option<&ElementInfo> {
+        self.elements.get(self.focus)
+    }
+
+    fn current_line(&self) -> usize {
+        self.focused().map(|e| e.line).unwrap_or(0)
+    }
+
+    fn ensure_focus_visible(&mut self) {
+        self.ensure_layout();
+        let Some((line, index)) = self.focused().map(|el| (el.line, el.index)) else {
+            return;
+        };
+        let marker = format!("[{index}]");
+        let marker_pos = self.lines.get(line).and_then(|text| text.find(&marker));
+        let Some(row) = self
+            .visual
+            .iter()
+            .position(|r| {
+                r.doc_line == line
+                    && marker_pos.is_none_or(|pos| r.start <= pos && pos < r.end)
+            })
+            .or_else(|| self.visual.iter().position(|r| r.doc_line == line))
+        else {
+            return;
+        };
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll + self.viewport_height.max(1) {
+            self.scroll = row + 1 - self.viewport_height.max(1);
+        }
+        self.scroll = self
+            .scroll
+            .min(self.visual.len().saturating_sub(self.viewport_height.max(1)));
+    }
+
+    fn focus_index(&mut self, index: usize) {
+        if self.elements.is_empty() {
+            return;
+        }
+        self.focus = index.min(self.elements.len() - 1);
+        self.mode = Mode::Nav;
+        self.send(Command::Focus(self.focus + 1));
+        self.ensure_focus_visible();
+    }
+
+    fn focus_next(&mut self) {
+        if self.elements.is_empty() {
+            return;
+        }
+        self.focus_index((self.focus + 1) % self.elements.len());
+    }
+
+    fn focus_prev(&mut self) {
+        if self.elements.is_empty() {
+            return;
+        }
+        self.focus_index((self.focus + self.elements.len() - 1) % self.elements.len());
+    }
+
+    fn commit_jump(&mut self) {
+        if self.jump.is_empty() {
+            return;
+        }
+        let n = self.jump.parse::<usize>().unwrap_or(0);
+        self.jump.clear();
+        self.jump_started = None;
+        if n >= 1 {
+            self.focus_index(n - 1);
+        }
+    }
+
+    fn history_entry_bytes(entry: &HistoryEntry) -> usize {
+        entry
+            .lines
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum::<usize>()
+    }
+
+    /// Cache the current page for instant Back rendering. Oversized pages are
+    /// skipped rather than risking unbounded memory growth.
+    fn push_history(&mut self) {
+        if self.lines.is_empty() {
+            return;
+        }
+        let entry = HistoryEntry {
+            url: self.url.clone(),
+            lines: Arc::clone(&self.lines),
+            elements: self.elements.clone(),
+            focus: self.focus,
+            scroll: self.scroll,
+        };
+        let bytes = Self::history_entry_bytes(&entry);
+        if bytes > HISTORY_MAX_BYTES_PER_ENTRY {
+            return;
+        }
+        self.back_stack.push(entry);
+        while self.back_stack.len() > HISTORY_MAX_ENTRIES
+            || (self.back_stack.len() > 1
+                && self
+                    .back_stack
+                    .iter()
+                    .map(Self::history_entry_bytes)
+                    .sum::<usize>()
+                    > HISTORY_MAX_BYTES_TOTAL)
+        {
+            self.back_stack.remove(0);
+        }
+    }
+
+    fn go_back(&mut self) {
+        let Some(prev) = self.back_stack.pop() else {
+            self.summary = Some("no back history".to_string());
+            self.needs_draw = true;
+            return;
+        };
+        // Paint the cached page immediately, then refresh it in the background.
+        self.url = prev.url.clone();
+        self.lines = prev.lines;
+        self.elements = prev.elements;
+        self.layout_dirty = true;
+        self.focus = prev.focus;
+        self.scroll = prev.scroll;
+        self.pending_focus = Some(prev.focus);
+        self.state = LoadState::Loading;
+        self.load_started = Some(Instant::now());
+        self.mode = Mode::Nav;
+        self.summary = None;
+        self.needs_clear = true;
+        self.needs_draw = true;
+        self.send(Command::Navigate(prev.url));
+    }
+
+    fn tick_jump(&mut self) {
+        if let Some(start) = self.jump_started {
+            if start.elapsed() >= Duration::from_millis(700) {
+                self.commit_jump();
+                self.needs_draw = true;
+            }
+        }
+    }
+
+    fn ensure_layout(&mut self) {
+        if !self.layout_dirty && self.layout_width == self.viewport_width {
+            return;
+        }
+        self.visual = Self::build_visual(&self.lines, &self.elements, self.viewport_width);
+        self.layout_width = self.viewport_width;
+        self.layout_dirty = false;
+    }
+
+    fn build_visual(lines: &[String], elements: &[ElementInfo], width: usize) -> Vec<VisualRow> {
+        let width = width.max(1);
+        let mut rows = Vec::new();
+        for (line_idx, line) in lines.iter().enumerate() {
+            let mut markers: Vec<(usize, usize, usize)> = elements
+                .iter()
+                .filter_map(|el| {
+                    if el.line != line_idx {
+                        return None;
+                    }
+                    let marker = format!("[{}]", el.index);
+                    let pos = line.find(&marker)?;
+                    Some((pos, pos + marker.len(), el.index.saturating_sub(1)))
+                })
+                .collect();
+            markers.sort_by_key(|m| (m.0, m.2));
+
+            let mut tokens: Vec<(usize, usize, Option<usize>)> = Vec::new();
+            let mut pos = 0usize;
+            let mut owner: Option<usize> = None;
+            for (m_start, m_end, m_owner) in markers {
+                if m_start < pos {
+                    continue;
+                }
+                if m_start > pos {
+                    tokens.push((pos, m_start, owner));
+                }
+                let mut end = m_end;
+                if line[end..].starts_with(' ') {
+                    end += 1;
+                }
+                tokens.push((m_start, end, Some(m_owner)));
+                pos = end;
+                owner = Some(m_owner);
+            }
+            if pos < line.len() {
+                tokens.push((pos, line.len(), owner));
+            }
+            if tokens.is_empty() {
+                tokens.push((0, 0, None));
+            }
+
+            let mut row_text = String::new();
+            let mut row_start = 0usize;
+            let mut row_end = 0usize;
+            let mut owners: Vec<(usize, usize, usize)> = Vec::new();
+            let mut col = 0usize;
+            let mut pushed_for_line = false;
+
+            for (token_start, token_end, token_owner) in tokens {
+                for (off, ch) in line[token_start..token_end].char_indices() {
+                    let byte = token_start + off;
+                    let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if col > 0 && col + char_width > width {
+                        Self::push_visual_row(
+                            &mut rows,
+                            line_idx,
+                            std::mem::take(&mut row_text),
+                            row_start,
+                            byte,
+                            std::mem::take(&mut owners),
+                        );
+                        pushed_for_line = true;
+                        col = 0;
+                    }
+                    if row_text.is_empty() {
+                        row_start = byte;
+                    }
+                    let start_col = col;
+                    row_text.push(ch);
+                    col += char_width;
+                    row_end = byte + ch.len_utf8();
+                    if let Some(element) = token_owner {
+                        if let Some(last) = owners.last_mut() {
+                            if last.2 == element && last.1 == start_col {
+                                last.1 = col;
+                            } else {
+                                owners.push((start_col, col, element));
+                            }
+                        } else {
+                            owners.push((start_col, col, element));
+                        }
+                    }
+                }
+            }
+            if !row_text.is_empty() || !pushed_for_line {
+                Self::push_visual_row(
+                    &mut rows,
+                    line_idx,
+                    row_text,
+                    row_start,
+                    row_end,
+                    owners,
+                );
+            }
+        }
+        rows
+    }
+
+    fn push_visual_row(
+        rows: &mut Vec<VisualRow>,
+        doc_line: usize,
+        text: String,
+        start: usize,
+        end: usize,
+        owners: Vec<(usize, usize, usize)>,
+    ) {
+        rows.push(VisualRow {
+            doc_line,
+            start,
+            end,
+            text,
+            owners,
+        });
+    }
+
+    fn max_scroll(&mut self) -> usize {
+        self.ensure_layout();
+        self.visual
+            .len()
+            .saturating_sub(self.viewport_height.max(1))
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        let max = self.max_scroll() as isize;
+        self.scroll = (self.scroll as isize + delta).clamp(0, max) as usize;
+    }
+
+    fn page_size(&self) -> usize {
+        self.viewport_height.saturating_sub(1).max(1)
+    }
+
+    fn is_text_control(el: &ElementInfo) -> bool {
+        el.tag == "textarea"
+            || (el.tag == "input"
+                && matches!(
+                    el.input_type.as_str(),
+                    "" | "text" | "search" | "email" | "password" | "url" | "tel" | "number"
+                ))
+    }
+
+    fn enter_input_mode(&mut self) {
+        if let Some(el) = self.focused() {
+            if Self::is_text_control(el) {
+                self.input_buffer = el.value.clone();
+                self.mode = Mode::Input;
+            }
+        }
+    }
+
+    fn activate(&mut self) {
+        let Some(el) = self.focused().cloned() else {
+            return;
+        };
+        if el.disabled {
+            self.summary = Some("disabled".to_string());
+            return;
+        }
+        match (el.tag.as_str(), el.input_type.as_str()) {
+            ("input", "checkbox") | ("input", "radio") => self.send(Command::Toggle(el.index)),
+            ("input", _) if Self::is_text_control(&el) => self.enter_input_mode(),
+            ("textarea", _) => self.enter_input_mode(),
+            ("select", _) => self.send(Command::Select(el.index, 1)),
+            _ => self.send(Command::Click(el.index)),
+        }
+    }
+
+    /// Scroll keys are safe even while a page is still loading (they act on the
+    /// preview text). Returns true when the key was consumed.
+    fn scroll_key(&mut self, code: &KeyCode) -> bool {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                self.scroll_by(-1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                self.scroll_by(1);
+                true
+            }
+            KeyCode::PageUp => {
+                let page = self.page_size() as isize;
+                self.scroll_by(-page);
+                true
+            }
+            KeyCode::PageDown => {
+                let page = self.page_size() as isize;
+                self.scroll_by(page);
+                true
+            }
+            KeyCode::Home => {
+                self.scroll = 0;
+                true
+            }
+            KeyCode::End => {
+                self.scroll = self.max_scroll();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return;
+        }
+        self.needs_draw = true;
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.send(Command::Quit);
+            self.quit = true;
+            return;
+        }
+
+        if self.search_mode {
+            match key.code {
+                KeyCode::Esc => {
+                    self.search_mode = false;
+                    self.search_query.clear();
+                    self.refresh_search();
+                }
+                KeyCode::Enter => self.search_jump(),
+                KeyCode::Backspace => {
+                    self.search_query.pop();
+                    self.refresh_search();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.search_query.push(c);
+                    self.refresh_search();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.mode == Mode::Input {
+            match key.code {
+                KeyCode::Esc => {
+                    self.mode = Mode::Nav;
+                }
+                KeyCode::Enter => {
+                    let index = self.focus + 1;
+                    self.send(Command::SetValue(
+                        index,
+                        self.input_buffer.clone(),
+                        true,
+                    ));
+                    self.mode = Mode::Nav;
+                }
+                KeyCode::Tab => {
+                    self.mode = Mode::Nav;
+                    self.focus_next();
+                }
+                KeyCode::Backspace => {
+                    self.input_buffer.pop();
+                    let index = self.focus + 1;
+                    self.send(Command::SetValue(
+                        index,
+                        self.input_buffer.clone(),
+                        false,
+                    ));
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.input_buffer.push(c);
+                    let index = self.focus + 1;
+                    self.send(Command::SetValue(
+                        index,
+                        self.input_buffer.clone(),
+                        false,
+                    ));
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Elements are not usable until the page settles: a preview or a cached
+        // Back snapshot must not send commands against stale indices.
+        if self.state != LoadState::Done {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.send(Command::Quit);
+                    self.quit = true;
+                }
+                _ => {
+                    self.scroll_key(&key.code);
+                }
+            }
+            return;
+        }
+
+        if self.scroll_key(&key.code) {
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                self.send(Command::Quit);
+                self.quit = true;
+            }
+            KeyCode::Esc => {
+                self.jump.clear();
+                self.jump_started = None;
+            }
+            KeyCode::Tab => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.focus_prev();
+                } else {
+                    self.focus_next();
+                }
+            }
+            KeyCode::BackTab => self.focus_prev(),
+            KeyCode::Char('b') | KeyCode::Char('B') => self.go_back(),
+            KeyCode::Char('n') | KeyCode::Char('N') => self.focus_next(),
+            KeyCode::Char('p') | KeyCode::Char('P') => self.focus_prev(),
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                self.jump.push(c);
+                self.jump_started = Some(Instant::now());
+            }
+            KeyCode::Backspace => {
+                self.jump.pop();
+                self.jump_started = if self.jump.is_empty() {
+                    None
+                } else {
+                    Some(Instant::now())
+                };
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if !self.jump.is_empty() {
+                    self.commit_jump();
+                } else {
+                    self.activate();
+                }
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                if let Some(el) = self.focused() {
+                    self.send(Command::Submit(el.index));
+                }
+            }
+            KeyCode::Char('/') => {
+                self.search_mode = true;
+                self.search_query.clear();
+                self.refresh_search();
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.yank_visible(),
+            _ => {}
+        }
+    }
+
+    fn status_text(&self) -> String {
+        if self.search_mode {
+            return format!(
+                " /{}_  |  {} match{}  |  Enter next  |  Esc cancel",
+                self.search_query,
+                self.search_matches.len(),
+                if self.search_matches.len() == 1 { "" } else { "es" }
+            );
+        }
+        match &self.state {
+            LoadState::Loading => {
+                let secs = self
+                    .load_started
+                    .map(|start| start.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                format!(
+                    " Loading {}{}  {:.1}s  |  q quit",
+                    self.url,
+                    LOADING_DOTS[(self.tick / 10) % LOADING_DOTS.len()],
+                    secs
+                )
+            }
+            LoadState::Error(message) => {
+                format!(" Error  {}  |  {}  |  q quit", self.url, message)
+            }
+            LoadState::Done => {
+                if self.mode == Mode::Nav && !self.jump.is_empty() {
+                    return format!(
+                        " JUMP to #{}  |  Enter go  |  Esc cancel  |  q quit",
+                        self.jump
+                    );
+                }
+                let mode = match self.mode {
+                    Mode::Nav => "NAV",
+                    Mode::Input => "INPUT",
+                };
+                let focus = match self.focused() {
+                    Some(el) => format!(
+                        "#{}/{} {} {}",
+                        self.focus + 1,
+                        self.elements.len(),
+                        el.tag,
+                        el.label
+                    ),
+                    None => "no interactive elements".to_string(),
+                };
+                let summary = self
+                    .summary
+                    .as_ref()
+                    .map(|s| format!("  [{}]", s))
+                    .unwrap_or_default();
+                if self.mode == Mode::Input {
+                    format!(
+                        " INPUT {} = {}_  |  Enter submit  |  Esc nav{}",
+                        self.focused().map(|e| e.label.as_str()).unwrap_or(""),
+                        self.input_buffer,
+                        summary
+                    )
+                } else {
+                    format!(
+                        " Done  {}  |  {} lines  |  focus {}  |  {}{}  |  q quit",
+                        self.url,
+                        self.lines.len(),
+                        focus,
+                        mode,
+                        summary
+                    )
+                }
+            }
+        }
+    }
+
+    fn smoke_step(&mut self) {
+        if self.state != LoadState::Done {
+            return;
+        }
+        if let Some(at) = self.smoke_quit_at {
+            if Instant::now() >= at {
+                self.send(Command::Quit);
+                self.quit = true;
+            }
+            return;
+        }
+        if self.smoke_started {
+            return;
+        }
+        self.smoke_started = true;
+        eprintln!(
+            "[smoke] url={} lines={} elements={}",
+            self.url,
+            self.lines.len(),
+            self.elements.len()
+        );
+        for el in self.elements.iter().take(30) {
+            eprintln!(
+                "[smoke] [{}] <{} type={} name={} id={} label={:?} value={:?} checked={} line={}>",
+                el.index,
+                el.tag,
+                el.input_type,
+                el.name,
+                el.id,
+                el.label,
+                el.value,
+                el.checked,
+                el.line
+            );
+        }
+        if let Some(el) = self
+            .elements
+            .iter()
+            .find(|e| Self::is_text_control(e))
+            .cloned()
+        {
+            self.focus_index(el.index.saturating_sub(1));
+            self.handle_key(KeyEvent::from(KeyCode::Enter));
+            for c in "hello".chars() {
+                self.handle_key(KeyEvent::from(KeyCode::Char(c)));
+            }
+            eprintln!("[smoke] typed into #{} {}", el.index, el.label);
+        } else {
+            eprintln!("[smoke] no text input found");
+        }
+        self.smoke_quit_at = Some(Instant::now() + Duration::from_millis(800));
+    }
+
+    fn styled_row<'a>(
+        row: &'a VisualRow,
+        matches: &[(usize, usize, usize)],
+        focused: bool,
+    ) -> Line<'a> {
+        let mut ranges: Vec<(usize, usize)> = matches
+            .iter()
+            .filter(|(line, _, _)| *line == row.doc_line)
+            .filter_map(|(_, start, end)| {
+                let start = (*start).max(row.start);
+                let end = (*end).min(row.end);
+                if start < end {
+                    Some((start - row.start, end - row.start))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ranges.sort();
+        let mut spans: Vec<Span<'a>> = Vec::new();
+        let mut pos = 0;
+        for (start, end) in ranges {
+            if start < pos || end > row.text.len() || start >= end {
+                continue;
+            }
+            if start > pos {
+                spans.push(Span::raw(&row.text[pos..start]));
+            }
+            spans.push(Span::styled(
+                &row.text[start..end],
+                Style::default().bg(Color::Yellow).fg(Color::Black),
+            ));
+            pos = end;
+        }
+        if pos < row.text.len() {
+            spans.push(Span::raw(&row.text[pos..]));
+        }
+        if spans.is_empty() {
+            spans.push(Span::raw(""));
+        }
+        let styled = Line::from(spans);
+        if focused {
+            styled.style(Style::default().bg(Color::DarkGray))
+        } else {
+            styled
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(3)])
+            .split(frame.area());
+
+        if chunks[0].width as usize != self.viewport_width {
+            self.viewport_width = (chunks[0].width as usize).max(1);
+            self.layout_dirty = true;
+        }
+        self.viewport_height = chunks[0].height as usize;
+        self.ensure_layout();
+        self.scroll = self.scroll.min(self.max_scroll());
+
+        if self.lines.is_empty() {
+            let message = match &self.state {
+                LoadState::Loading => format!("Loading {} ...", self.url),
+                LoadState::Done => "(no visible text)".to_string(),
+                LoadState::Error(message) => format!("Error: {message}"),
+            };
+            frame.render_widget(
+                Paragraph::new(message).alignment(Alignment::Center),
+                chunks[0],
+            );
+        } else {
+            // Only materialise the visible window. Building a `Line` for every
+            // line in the document made redraws O(document) and visibly slow on
+            // large pages.
+            let focus_line = self.current_line();
+            let start = self.scroll.min(self.visual.len());
+            let end = (start + self.viewport_height.max(1)).min(self.visual.len());
+            let lines = self.visual[start..end]
+                .iter()
+                .map(|row| {
+                    Self::styled_row(row, &self.search_matches, row.doc_line == focus_line)
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(Text::from(lines)), chunks[0]);
+        }
+
+        let mut bottom = vec![Line::from(self.status_text()).style(
+            Style::default().add_modifier(Modifier::REVERSED),
+        )];
+        for line in KEY_LEGEND.lines() {
+            bottom.push(Line::from(line).style(Style::default().fg(Color::DarkGray)));
+        }
+        frame.render_widget(Paragraph::new(Text::from(bottom)), chunks[1]);
+
+        self.needs_draw = false;
+        self.tick = self.tick.wrapping_add(1);
+    }
+
+    fn demo_step(&mut self) {
+        if self.state != LoadState::Done {
+            return;
+        }
+        match self.demo_phase {
+            0 => {
+                if let Some(el) = self
+                    .elements
+                    .iter()
+                    .find(|e| Self::is_text_control(e))
+                    .cloned()
+                {
+                    self.focus_index(el.index.saturating_sub(1));
+                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                    for c in "Test todo".chars() {
+                        self.handle_key(KeyEvent::from(KeyCode::Char(c)));
+                    }
+                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                    self.demo_phase = 1;
+                }
+            }
+            1 => {
+                if let Some(el) = self
+                    .elements
+                    .iter()
+                    .find(|e| {
+                        e.input_type == "checkbox" && e.label.to_lowercase().contains("test todo")
+                    })
+                    .cloned()
+                {
+                    self.focus_index(el.index.saturating_sub(1));
+                    self.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+                    self.demo_phase = 2;
+                }
+            }
+            2 => {
+                // Correct descendant-rule CSS hides TodoMVC's hover-only
+                // per-item delete button. Use the visible "Clear completed"
+                // action for the same delete step, with the old label as a
+                // fallback for pages that keep it visible.
+                if let Some(el) = self
+                    .elements
+                    .iter()
+                    .find(|e| {
+                        e.tag == "button"
+                            && (e.label.to_lowercase().contains("clear completed")
+                                || e.label.to_lowercase().contains("delete"))
+                    })
+                    .cloned()
+                {
+                    self.focus_index(el.index.saturating_sub(1));
+                    self.handle_key(KeyEvent::from(KeyCode::Enter));
+                    self.demo_phase = 3;
+                    self.demo_quit_at = Some(Instant::now() + Duration::from_millis(700));
+                }
+            }
+            3 if self.demo_quit_at.is_some_and(|at| Instant::now() >= at) => {
+                self.send(Command::Quit);
+                self.quit = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide) {
+            restore_terminal();
+            return Err(e.into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen, Show);
+}
+
+fn ascii_lower(text: &str) -> String {
+    text.chars().map(|c| c.to_ascii_lowercase()).collect()
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn osc52_sequence(text: &str) -> Vec<u8> {
+    let encoded = base64_encode(text.as_bytes());
+    let mut seq = Vec::with_capacity(encoded.len() + 8);
+    seq.extend_from_slice(b"\x1b]52;c;");
+    seq.extend_from_slice(encoded.as_bytes());
+    seq.push(0x07);
+    seq
+}
+
+/// Copy via the terminal-native OSC 52 clipboard sequence (no crate).
+fn copy_osc52(text: &str) -> io::Result<()> {
+    let mut stdout = io::stdout();
+    stdout.write_all(&osc52_sequence(text))?;
+    stdout.flush()
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous(info);
+    }));
+}
+
+fn event_loop<B: Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    demo: bool,
+    smoke: bool,
+) -> Result<()> {
+    loop {
+        app.poll_events();
+        if demo {
+            app.demo_step();
+        }
+        if smoke {
+            app.smoke_step();
+        }
+        app.tick_jump();
+        if matches!(app.state, LoadState::Loading) {
+            app.needs_draw = true;
+        }
+        if app.needs_clear {
+            terminal
+                .clear()
+                .map_err(|e| anyhow::anyhow!("terminal clear failed: {e}"))?;
+            app.needs_clear = false;
+            app.needs_draw = true;
+        }
+        if app.needs_draw {
+            terminal
+                .draw(|frame| app.draw(frame))
+                .map_err(|e| anyhow::anyhow!("terminal draw failed: {e}"))?;
+            app.needs_draw = false;
+        }
+        if app.quit {
+            return Ok(());
+        }
+        if event::poll(POLL_INTERVAL)? {
+            loop {
+                match event::read()? {
+                    Event::Key(key) => app.handle_key(key),
+                    Event::Mouse(mouse) => app.handle_mouse(mouse),
+                    Event::Resize(width, height) => app.on_resize(width, height),
+                    _ => {}
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn run_tui(url: String, demo: bool, smoke: bool) -> Result<()> {
+    install_panic_hook();
+    let _guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+    let mut app = App::new(url);
+    let result = event_loop(&mut terminal, &mut app, demo, smoke);
+    drop(terminal);
+    restore_terminal();
+    result
+}
+
+#[cfg(debug_assertions)]
+fn maybe_panic_test() {
+    if std::env::args().any(|arg| arg == "--panic-test") {
+        install_panic_hook();
+        let _guard = TerminalGuard::enter().expect("enter terminal");
+        panic!("intentional panic for terminal restoration smoke test");
+    }
+}
+
+fn main() -> Result<()> {
+    #[cfg(debug_assertions)]
+    maybe_panic_test();
+    let mut args = std::env::args().skip(1);
+    let first = args.next();
+    let demo = first.as_deref() == Some("--demo");
+    let smoke = first.as_deref() == Some("--smoke");
+    let url = if demo || smoke { args.next() } else { first };
+    let Some(url) = url else {
+        eprintln!("usage: noc [--demo|--smoke] <url>");
+        std::process::exit(2);
+    };
+    if url == "-h" || url == "--help" {
+        println!(
+            "usage: noc [--demo|--smoke] <url>\n\nLoad one URL, interact with numbered controls, scroll with j/k or arrows, q to quit.\n--demo drives TodoMVC add/complete/delete. --smoke loads a URL, prints its elements, attempts one text input, and quits."
+        );
+        return Ok(());
+    }
+    if let Some(extra) = args.next() {
+        eprintln!("noc: unexpected argument: {extra}");
+        std::process::exit(2);
+    }
+    if let Err(e) = run_tui(url, demo, smoke) {
+        eprintln!("noc: {e:#}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
+
+    fn draw_to_string(app: &mut App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| app.draw(frame))
+            .expect("draw test frame");
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(
+                    buffer
+                        .cell(Position::new(x, y))
+                        .map(|cell| cell.symbol())
+                        .unwrap_or(" "),
+                );
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn element(index: usize, tag: &str, kind: &str, label: &str, line: usize) -> ElementInfo {
+        ElementInfo {
+            index,
+            tag: tag.to_string(),
+            input_type: kind.to_string(),
+            name: String::new(),
+            id: String::new(),
+            label: label.to_string(),
+            value: String::new(),
+            checked: false,
+            selected_index: -1,
+            options: Vec::new(),
+            disabled: false,
+            line,
+        }
+    }
+
+    #[test]
+    fn renders_content_and_status_in_full_screen() {
+        let mut app = App::for_test(
+            "u",
+            vec![
+                "todos".to_string(),
+                String::new(),
+                "Double-click to edit a todo".to_string(),
+                "Created by the TodoMVC Team".to_string(),
+                "Part of TodoMVC".to_string(),
+            ],
+        );
+        let frame = draw_to_string(&mut app, 100, 10);
+        assert!(frame.contains("todos"));
+        assert!(frame.contains("Double-click to edit a todo"));
+        assert!(frame.contains("Done"));
+        assert!(frame.contains("u"));
+        assert!(frame.contains("5 lines"));
+        assert!(frame.contains("Tab/Shift+Tab/n/p focus"));
+        assert!(frame.contains("q quit"));
+        assert_eq!(app.viewport_height, 7);
+    }
+
+    #[test]
+    fn line_and_page_keys_scroll_and_clamp() {
+        let lines = (0..30).map(|n| format!("line {n:02}")).collect();
+        let mut app = App::for_test("u", lines);
+        let _ = draw_to_string(&mut app, 100, 10);
+        assert_eq!(app.viewport_height, 7);
+        assert_eq!(app.max_scroll(), 23);
+
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(app.scroll, 1);
+        let frame = draw_to_string(&mut app, 100, 10);
+        assert!(frame.contains("line 01"));
+        assert!(!frame.contains("line 00"));
+
+        app.handle_key(KeyEvent::from(KeyCode::PageDown));
+        assert_eq!(app.scroll, 7);
+        app.handle_key(KeyEvent::from(KeyCode::PageUp));
+        assert_eq!(app.scroll, 1);
+        app.handle_key(KeyEvent::from(KeyCode::End));
+        assert_eq!(app.scroll, 23);
+        app.handle_key(KeyEvent::from(KeyCode::PageDown));
+        assert_eq!(app.scroll, 23);
+    }
+
+    #[test]
+    fn focus_and_input_keys_use_the_real_command_path() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "u",
+            vec!["[1] name".to_string(), "[2] done".to_string()],
+            vec![
+                element(1, "input", "text", "Name", 0),
+                element(2, "input", "checkbox", "Done", 1),
+            ],
+        );
+        app.cmd_tx = Some(tx);
+        app.focus_next();
+        assert_eq!(app.focus, 1);
+        assert!(matches!(rx.try_recv(), Ok(Command::Focus(2))));
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert!(matches!(rx.try_recv(), Ok(Command::Toggle(2))));
+        app.focus_prev();
+        assert_eq!(app.focus, 0);
+        let _ = rx.try_recv();
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Input);
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SetValue(1, value, false)) if value == "a"
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Nav);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SetValue(1, value, true)) if value == "a"
+        ));
+    }
+
+    #[test]
+    fn demo_and_quit_keys_are_handled() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "u",
+            vec!["[1] link".to_string()],
+            vec![element(1, "a", "", "link", 0)],
+        );
+        app.cmd_tx = Some(tx);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(rx.try_recv(), Ok(Command::Click(1))));
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(app.quit);
+        assert!(matches!(rx.try_recv(), Ok(Command::Quit)));
+    }
+
+    #[test]
+    fn number_jump_and_esc_do_not_quit() {
+        let elements = (1..=12)
+            .map(|i| element(i, "a", "", &format!("link {i}"), 0))
+            .collect();
+        let mut app = App::for_test_with_elements("u", vec!["[1] link".to_string()], elements);
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        assert_eq!(app.jump, "12");
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.focus, 11);
+        assert!(app.jump.is_empty());
+
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.quit, "Esc must not quit in navigation mode");
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+        assert_eq!(app.jump, "3");
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.jump.is_empty());
+
+        app.jump = "5".to_string();
+        app.jump_started = Some(Instant::now() - Duration::from_secs(1));
+        app.tick_jump();
+        assert_eq!(app.focus, 4);
+        assert!(app.jump.is_empty());
+    }
+
+    #[test]
+    fn back_navigation_restores_cached_page_instantly() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "old",
+            vec!["old page".to_string(), "[1] link".to_string()],
+            vec![element(1, "a", "", "link", 0)],
+        );
+        app.focus = 0;
+        app.scroll = 1;
+        app.push_history();
+
+        app.url = "new".to_string();
+        app.lines = vec!["new page".to_string()].into();
+        app.elements.clear();
+        app.cmd_tx = Some(tx);
+
+        app.go_back();
+        assert_eq!(app.url, "old");
+        assert_eq!(app.lines.as_ref(), ["old page", "[1] link"]);
+        assert_eq!(app.elements.len(), 1);
+        assert_eq!(app.focus, 0);
+        assert_eq!(app.scroll, 1);
+        assert_eq!(app.pending_focus, Some(0));
+        assert!(matches!(app.state, LoadState::Loading));
+        assert!(matches!(rx.try_recv(), Ok(Command::Navigate(url)) if url == "old"));
+        assert!(app.back_stack.is_empty());
+    }
+
+    #[test]
+    fn back_history_shares_line_buffer_without_copying() {
+        let mut app = App::for_test("old", vec!["line".to_string()]);
+        app.push_history();
+        assert!(
+            Arc::ptr_eq(&app.back_stack[0].lines, &app.lines),
+            "history must share the line buffer, not clone it"
+        );
+    }
+
+    #[test]
+    fn back_history_skips_oversized_pages() {
+        let mut app = App::for_test("big", vec!["x".repeat(HISTORY_MAX_BYTES_PER_ENTRY + 1)]);
+        app.push_history();
+        assert!(app.back_stack.is_empty());
+    }
+
+    #[test]
+    fn preview_paints_while_loading_but_blocks_activation() {
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let mut app = App::loading_for_test("https://example.test/");
+        app.evt_rx = Some(evt_rx);
+        app.cmd_tx = Some(cmd_tx);
+        app.elements = vec![element(9, "a", "", "cached", 0)];
+        evt_tx
+            .send(UiEvent::Preview {
+                url: "https://example.test/".to_string(),
+                snapshot: Snapshot {
+                    text: "early shell".to_string(),
+                    elements: vec![element(1, "button", "", "Go", 0)],
+                },
+            })
+            .unwrap();
+        app.poll_events();
+        assert_eq!(app.lines.as_ref(), ["early shell"]);
+        assert!(matches!(app.state, LoadState::Loading));
+        // Preview elements must not replace/activate anything before settle.
+        assert_eq!(app.elements.len(), 1);
+        assert_eq!(app.elements[0].index, 9);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        assert!(app.jump.is_empty());
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn loading_and_error_states_render_feedback() {
+        let mut loading = App::loading_for_test("https://example.test/");
+        let frame = draw_to_string(&mut loading, 60, 8);
+        assert!(frame.contains("Loading https://example.test/"));
+        assert!(frame.contains("q quit"));
+
+        let mut error = App::error_for_test("u", "connection refused");
+        let frame = draw_to_string(&mut error, 60, 8);
+        assert!(frame.contains("Error"));
+        assert!(frame.contains("connection refused"));
+    }
+
+    #[test]
+    fn page_size_has_a_minimum_of_one() {
+        let mut app = App::for_test("u", vec!["x".to_string()]);
+        app.viewport_height = 1;
+        assert_eq!(app.page_size(), 1);
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn mouse_click_uses_keyboard_activation_path() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "u",
+            vec!["[1] [click me]".to_string()],
+            vec![element(1, "a", "", "click me", 0)],
+        );
+        app.cmd_tx = Some(tx);
+        let _ = draw_to_string(&mut app, 40, 10);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 0));
+        assert_eq!(app.focus, 0);
+        assert!(
+            rx.try_iter().any(|c| matches!(c, Command::Click(1))),
+            "mouse must dispatch the keyboard activation path"
+        );
+    }
+
+    #[test]
+    fn wrapped_second_row_click_activates_the_same_element() {
+        let label = "a long link label that wraps across rows";
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "u",
+            vec![format!("[1] {label}")],
+            vec![element(1, "a", "", label, 0)],
+        );
+        app.cmd_tx = Some(tx);
+        let _ = draw_to_string(&mut app, 20, 10);
+        assert!(
+            app.visual.len() >= 2,
+            "expected wrapped rows, got {:?}",
+            app.visual
+        );
+        let second = &app.visual[1];
+        assert!(
+            !second.owners.is_empty(),
+            "wrapped continuation must keep the element owner"
+        );
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, 1));
+        assert!(
+            rx.try_iter().any(|c| matches!(c, Command::Click(1))),
+            "clicking the wrapped row must activate the element"
+        );
+    }
+
+    #[test]
+    fn focus_jumps_to_marker_on_later_wrapped_row() {
+        let prefix = "prefix ".repeat(20);
+        let line = format!("{prefix}[1] target");
+        let marker_pos = line.find("[1]").expect("marker");
+        let mut app = App::for_test_with_elements(
+            "u",
+            vec![line],
+            vec![element(1, "a", "", "target", 0)],
+        );
+        let _ = draw_to_string(&mut app, 20, 10);
+        let marker_row = app
+            .visual
+            .iter()
+            .position(|row| row.doc_line == 0 && row.start <= marker_pos && marker_pos < row.end)
+            .expect("marker row");
+        assert!(marker_row > 0, "test needs the marker on a later row");
+        app.focus_index(0);
+        let end = (app.scroll + 7).min(app.visual.len());
+        assert!(
+            app.scroll <= marker_row && marker_row < end,
+            "marker row {marker_row} not visible in scroll {}..{end}",
+            app.scroll
+        );
+    }
+
+    #[test]
+    fn wrapped_plain_paragraph_click_does_nothing() {
+        let mut app = App::for_test(
+            "u",
+            vec!["a very long paragraph that wraps across several rows with no marker".to_string()],
+        );
+        let _ = draw_to_string(&mut app, 20, 10);
+        assert!(app.visual.len() >= 2);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 1));
+        assert!(app.summary.is_none());
+    }
+
+    #[test]
+    fn focus_scrolls_to_wrapped_row() {
+        let mut lines: Vec<String> = (0..10)
+            .map(|i| format!("line {i} is long enough to wrap at this width"))
+            .collect();
+        lines.push("[1] target line is long enough to wrap".to_string());
+        let mut app = App::for_test_with_elements(
+            "u",
+            lines,
+            vec![element(1, "a", "", "target line is long enough to wrap", 10)],
+        );
+        let _ = draw_to_string(&mut app, 20, 10);
+        app.focus_index(0);
+        let end = (app.scroll + 7).min(app.visual.len());
+        assert!(
+            app.visual[app.scroll..end]
+                .iter()
+                .any(|row| row.doc_line == 10),
+            "focused document line must be visible after wrapping"
+        );
+    }
+
+    #[test]
+    fn resize_changes_wrapping_and_search_still_works() {
+        let mut app = App::for_test(
+            "u",
+            vec!["prefix content with a needle near the end of a wrapped line".to_string()],
+        );
+        let _ = draw_to_string(&mut app, 60, 10);
+        let wide_rows = app.visual.len();
+        app.on_resize(20, 10);
+        let _ = draw_to_string(&mut app, 20, 10);
+        assert!(
+            app.visual.len() > wide_rows,
+            "narrower width must wrap into more visual rows"
+        );
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for c in "needle".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert_eq!(app.search_matches.len(), 1);
+        let before = app.scroll;
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.scroll <= before + app.visual.len());
+        assert_eq!(app.summary.as_deref(), Some("match 1/1"));
+        let _ = draw_to_string(&mut app, 20, 10);
+    }
+
+    #[test]
+    fn mouse_click_on_plain_text_does_nothing() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "u",
+            vec!["prefix [1] link".to_string()],
+            vec![element(1, "a", "", "link", 0)],
+        );
+        app.cmd_tx = Some(tx);
+        let _ = draw_to_string(&mut app, 40, 10);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
+        assert!(rx.try_recv().is_err());
+
+        let mut plain = App::for_test_with_elements(
+            "u",
+            vec!["just text".to_string()],
+            vec![element(1, "a", "", "link", 5)],
+        );
+        let _ = draw_to_string(&mut plain, 40, 10);
+        plain.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
+        assert!(plain.summary.is_none());
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls() {
+        let lines = (0..30).map(|n| format!("line {n:02}")).collect();
+        let mut app = App::for_test("u", lines);
+        let _ = draw_to_string(&mut app, 40, 10);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
+        assert_eq!(app.scroll, 3);
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 0, 0));
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn wide_character_marker_columns_use_display_width() {
+        assert_eq!(App::display_col("你好 [1] go", 7), 5);
+        assert_eq!(App::display_col("🙂 [1]", 5), 3);
+
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "u",
+            vec!["你好 [1] go".to_string()],
+            vec![element(1, "a", "", "go", 0)],
+        );
+        app.cmd_tx = Some(tx);
+        let _ = draw_to_string(&mut app, 40, 10);
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 0));
+        assert!(rx.try_recv().is_err(), "CJK text before the marker is not a hit");
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 0));
+        assert!(
+            rx.try_iter().any(|c| matches!(c, Command::Click(1))),
+            "wide-char prefix must not shift the hit target"
+        );
+    }
+
+    #[test]
+    fn search_finds_and_jumps_between_matches() {
+        let mut app = App::for_test(
+            "u",
+            vec![
+                "alpha needle".to_string(),
+                "beta".to_string(),
+                "needle two".to_string(),
+            ],
+        );
+        let _ = draw_to_string(&mut app, 40, 10);
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for c in "needle".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert!(app.search_mode);
+        assert_eq!(app.search_matches.len(), 2);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.summary.as_deref(), Some("match 1/2"));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.summary.as_deref(), Some("match 2/2"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.search_mode);
+        assert!(app.search_matches.is_empty());
+    }
+
+    #[test]
+    fn yank_uses_only_visible_lines() {
+        let mut app = App::for_test(
+            "u",
+            vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()],
+        );
+        app.viewport_height = 2;
+        app.scroll = 1;
+        assert_eq!(app.visible_text(), "b\nc");
+    }
+
+    #[test]
+    fn base64_encoder_matches_standard_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode("你好".as_bytes()), "5L2g5aW9");
+        assert_eq!(osc52_sequence("hi"), b"\x1b]52;c;aGk=\x07");
+    }
+
+    #[test]
+    fn resize_recomputes_viewport_and_clamps_scroll() {
+        let lines = (0..30).map(|n| format!("line {n:02}")).collect();
+        let mut app = App::for_test("u", lines);
+        let _ = draw_to_string(&mut app, 80, 12);
+        assert_eq!(app.viewport_height, 9);
+        app.scroll = 29;
+        app.on_resize(80, 6);
+        assert_eq!(app.viewport_height, 3);
+        assert_eq!(app.scroll, 27);
+        assert!(app.needs_clear);
+        let frame = draw_to_string(&mut app, 40, 6);
+        assert!(frame.contains("line 27"));
+    }
+}
