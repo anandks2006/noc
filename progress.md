@@ -1,6 +1,43 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 34 — engine compatibility push (ChatGPT blocker chain) (2026-11-30)
+## Status: 🚧 Session 35 — session state, environment, async modules, teardown (2026-11-30)
+
+---
+
+## Session 35 — 2026-11-30
+
+Continued the PRD-facing engine work after the ChatGPT API chain:
+
+- **Shared cookie jar.** Page fetches, external scripts/module fetches, and the
+  async `fetch()` bridge now share a process-wide `reqwest::cookie::Jar`.
+  `Set-Cookie` persists across requests and navigations; `document.cookie`
+  writes are also added to the jar. Added `reqwest`'s `cookies` feature.
+- **Persistent localStorage.** A process-wide, origin-scoped store backs
+  `localStorage` across page loads. Inline `run_pipeline(html)` (no origin)
+  keeps the old per-context store, so tests stay isolated.
+- **Window environment surface.** Added viewport dimensions,
+  `devicePixelRatio`, `screen`, `visualViewport`, `matchMedia` width/orientation
+  evaluation, `getComputedStyle` (display/visibility/custom properties),
+  `queueMicrotask`, `requestIdleCallback`, richer `navigator`, document
+  visibility/focus, and `document.fonts`.
+- **Top-level await modules no longer deadlock.** If a module promise is still
+  pending after `drain_jobs`, the engine attaches a JS watcher and returns to
+  the event loop instead of calling `promise.finish()` (which deadlocked on
+  async modules). Rejections are recorded/logged asynchronously.
+- **Teardown GC fix.** Pending module promises are deleted and `Runtime::run_gc`
+  runs on both success and error paths before the context drops, fixing the
+  `gc_obj_list` assertion seen at script #5.
+
+ChatGPT status after these changes: with a 10 s script budget it reaches
+`page unresponsive` while executing the app's inline module; with the budget
+disabled it remains in Loading beyond 25 s with no fetch traffic. The wall is
+now heavy execution/app state and performance, not missing browser primitives.
+It is still not functional.
+
+```text
+cargo test --offline     11 lib + 24 noc bin + 97 integration passed
+cargo clippy --offline --all-targets -- -D warnings  clean
+```
 
 ---
 

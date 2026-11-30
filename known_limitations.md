@@ -79,7 +79,7 @@ round.
 
 | ID | Gap | Observed at |
 |---|---|---|
-| JS-1 | Original `not a function` was `URLSearchParams.delete` (fixed). ChatGPT now reaches app-level failures: `appInfo.getLocaleInfo` host bridge, `status` of undefined in app state, and occasional stack exhaustion. These are app integration/state issues, not leaf API stubs | chatgpt.com |
+| JS-1 | Original `not a function` was `URLSearchParams.delete` (fixed). After the session-storage/cookie/TLA fixes, ChatGPT reaches `page unresponsive` inside the inline app module at a 10 s script budget; with the budget disabled it remains Loading beyond 25 s with no fetch traffic. The remaining wall is app execution/state/performance, not leaf API stubs | chatgpt.com |
 | API-1 | `r.append` was most likely `URLSearchParams.append`; the full collection is now implemented. Not re-probed on hoppscotch after the fix | hoppscotch.io |
 | CSS-1 | `CSS` / `CSSStyleSheet` / `adoptedStyleSheets` are not implemented | vaadin.com: `ReferenceError: CSS is not defined` in `vaadin-button.js` |
 | DOM-1 | `document.createHTMLDocument` is not implemented | youtube.com `webcomponents-sd.js`: `cannot read property 'createHTMLDocument' of undefined` |

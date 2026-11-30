@@ -2604,3 +2604,201 @@ fn test_fetch_post_headers_body_and_response_headers() {
         .expect("pipeline failed");
     assert_eq!(output, "true|true|true|201|yes");
 }
+
+#[test]
+fn test_fetch_cookie_jar_persists_set_cookie() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cookie server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let html = r#"<!DOCTYPE html><html><body><script>
+  fetch('/set')
+    .then(function () { return fetch('/check'); })
+    .then(function (r) { return r.text(); })
+    .then(function (text) { document.body.innerText = text; });
+</script></body></html>"#
+        .to_string();
+    let html_for_thread = html.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            if path == "/page.html" {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html_for_thread.len(),
+                    html_for_thread
+                );
+                let _ = stream.write_all(response.as_bytes());
+            } else if path == "/set" {
+                let response = "HTTP/1.1 200 OK\r\nSet-Cookie: noc_test_cookie=abc123; Path=/\r\nContent-Length: 3\r\nConnection: close\r\n\r\nset";
+                let _ = stream.write_all(response.as_bytes());
+            } else {
+                let has_cookie = request
+                    .to_lowercase()
+                    .contains("cookie: noc_test_cookie=abc123");
+                let body = if has_cookie { "cookie=yes" } else { "cookie=no" };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        }
+    });
+
+    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
+        .expect("pipeline failed");
+    assert_eq!(output, "cookie=yes");
+}
+
+#[test]
+fn test_window_environment_compatibility_surface() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  document.body.innerText = [
+    innerWidth, innerHeight, devicePixelRatio, screen.width,
+    matchMedia('(min-width: 1000px)').matches,
+    matchMedia('(min-width: 2000px)').matches,
+    matchMedia('(prefers-color-scheme: dark)').matches,
+    typeof queueMicrotask, typeof requestIdleCallback,
+    getComputedStyle(document.body).display,
+    getComputedStyle(document.body).getPropertyValue('display'),
+    getComputedStyle(document.body).getPropertyValue('--nope'),
+    navigator.languages.length, navigator.hardwareConcurrency,
+    document.visibilityState, document.hidden, document.hasFocus(),
+    document.fonts.status, typeof structuredClone
+  ].join('|');
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(
+        output,
+        "1200|800|1|1200|true|false|false|function|function|block|block||2|4|visible|false|true|loaded|function"
+    );
+}
+
+#[test]
+fn test_local_storage_persists_across_page_loads() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind storage server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let a_html = r#"<!DOCTYPE html><html><body><script>
+  localStorage.setItem('noc_persist_key', 'value123');
+  document.body.innerText = 'set';
+</script></body></html>"#.to_string();
+    let b_html = r#"<!DOCTYPE html><html><body><script>
+  document.body.innerText = 'stored=' + localStorage.getItem('noc_persist_key');
+</script></body></html>"#.to_string();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body = if path == "/a.html" { a_html.as_str() } else { b_html.as_str() };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let first = noc_spike::run_pipeline_from_url(&format!("{base}/a.html"))
+        .expect("page A");
+    assert_eq!(first, "set");
+    let second = noc_spike::run_pipeline_from_url(&format!("{base}/b.html"))
+        .expect("page B");
+    assert_eq!(second, "stored=value123");
+}
+
+#[test]
+fn test_document_cookie_write_reaches_fetch_cookie_jar() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind js cookie server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://localhost:{}", addr.port());
+    let html = r#"<!DOCTYPE html><html><body><script>
+  document.cookie = 'js_cookie=yes; path=/';
+  fetch('/check').then(function (r) { return r.text(); })
+    .then(function (text) { document.body.innerText = text; });
+</script></body></html>"#.to_string();
+    let html_for_thread = html.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path == "/page.html" {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html_for_thread.len(),
+                    html_for_thread
+                );
+                let _ = stream.write_all(response.as_bytes());
+            } else {
+                let body = if request.to_lowercase().contains("cookie: js_cookie=yes") {
+                    "js-cookie=yes"
+                } else {
+                    "js-cookie=no"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        }
+    });
+
+    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
+        .expect("pipeline");
+    assert_eq!(output, "js-cookie=yes");
+}
+
+#[test]
+fn test_module_top_level_await_does_not_deadlock() {
+    let html = r#"<!DOCTYPE html><html><body><script type="module">
+  await new Promise(function (resolve) { setTimeout(resolve, 20); });
+  document.body.innerText = 'tla-done';
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "tla-done");
+}
+
+#[test]
+fn test_never_resolving_top_level_await_teardown() {
+    let html = r#"<!DOCTYPE html><html><body><script type="module">
+  await new Promise(function () {});
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "");
+}

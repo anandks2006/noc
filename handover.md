@@ -23,7 +23,7 @@ noc/
 │   ├── probe_sites.rs        # Real-site probe → missing_apis.md
 │   └── qjs_parse.rs          # Minimal QuickJS parse-check repro harness
 ├── tests/
-│   └── integration_test.rs   # 91 cargo-test integration tests (bare TcpListener mock servers)
+│   └── integration_test.rs   # 97 cargo-test integration tests (bare TcpListener mock servers)
 ├── docs/adr/
 │   └── 0001-page-isolation.md # Security architecture ADR (process-per-page recommended)
 ├── missing_apis.md           # Latest 8-site probe output
@@ -273,8 +273,8 @@ Single-threaded, non-blocking Tokio `current_thread` event loop in Rust (`src/li
 | `TextDecoder` | ✅ UTF-8 | `new TextDecoder(encoding).decode(buffer)`; accepts ArrayBuffer/typed arrays/DataView/array-likes/strings; other encodings throw `RangeError` |
 | `TextEncoder` | ✅ UTF-8 | `.encode(str)` → `Uint8Array`; `.encodeInto(str, dest)` |
 | `Intl` | ✅ minimal | `Collator`, `NumberFormat`, `DateTimeFormat`, `PluralRules`; English-centric, **not ICU-correct** |
-| `localStorage` / `sessionStorage` | ✅ in-memory | `getItem/setItem/removeItem/clear/key/.length`; per context/page |
-| `document.cookie` | ✅ in-memory | getter/setter; `expires` and `max-age` honored; path/domain ignored |
+| `localStorage` / `sessionStorage` | ? origin-scoped / per page | `localStorage` persists across page loads in one process (origin-scoped native store); `sessionStorage` remains per page |
+| `document.cookie` | ? JS view + HTTP jar | getter/setter with `expires`/`max-age`; writes also populate the shared HTTP cookie jar. The JS getter only shows JS-set cookies, not server HttpOnly cookies |
 | `AbortController` / `AbortSignal` | ✅ minimal | abort/reason/listeners/`throwIfAborted`/`timeout`/`any` |
 | `structuredClone` | ✅ basic | objects/arrays/Date/RegExp/Map/Set/typed arrays/cycles |
 | `crypto.subtle` | ✅ ECDSA P-256 + SHA-256 | `generateKey`/`sign`/`verify`/`digest` backed by Rust `p256`/`sha2`; `CryptoKey` is an opaque Rust-registry handle; `exportKey` refuses non-extractable keys |
@@ -286,7 +286,7 @@ Single-threaded, non-blocking Tokio `current_thread` event loop in Rust (`src/li
 | HTML element constructors | ✅ prototype identity | Real `EventTarget→Node→Element→HTMLElement→HTMLDivElement/…` chain; parsed and created elements are `instanceof` their matching interfaces; document/window are `HTMLDocument`/`Window` |
 | `fetch(input, init)` | ? concurrent + streaming | `Request`/`Headers`/method/body; returns a `Response` with status, headers, streaming body; rejects on network error |
 | `response.body.getReader().read()` | ✅ real streaming | Same reader as constructed streams; native fetch source pulls `reqwest::Response::bytes_stream()` |
-| `window` / `self` | ✅ | Alias for `globalThis`; `window.location/history/localStorage` stubs present |
+| `window` / `self` | ? environment | Viewport dimensions, `devicePixelRatio`, `screen`, `visualViewport`, `matchMedia`, `getComputedStyle`, `queueMicrotask`, idle callbacks, richer `navigator`, document visibility/focus/fonts |
 | `console`, `location`, `navigator`, `history`, storage | ✅ stub | Minimal surface; `console.info/debug` added |
 
 ### Script execution model
@@ -355,13 +355,13 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 ## Still simplified / NOT implemented
 
 - `reader.read().value` for fetch streams is delivered as a UTF-8 `String` (`String::from_utf8_lossy`) rather than a `Uint8Array` (binary and split multi-byte UTF-8 across chunk boundaries are simplified). Constructed `ReadableStream`/`TextEncoderStream` values are real `Uint8Array`s.
-- Cookie persistence/`Set-Cookie`, CORS, redirect policy controls, request-body streaming, and `reader.cancel()` for native streams.
+- CORS enforcement, redirect policy controls, request-body streaming, and `reader.cancel()` for native streams.
 - `XMLHttpRequest`, Workers, WebSocket, canvas 2D/WebGL.
 - Full CSS selector engine, `innerHTML` parsing, real event bubbling/dispatch, layout/style computation.
 - ES module resolution is implemented in the probe via `install_module_loader`, not inside `run_pipeline`. QuickJS may still reject valid modern syntax: `quickjs_bug_report.md` documents a regex-literal-vs-division lookahead bug (`({m(){if(1)/[0-9a]/}})`); `quickjs_bug_report_v_mode_hyphen.md` documents `/-/v`; `quickjs_bug_report_capture_limit.md` documents 255+ capture groups. Node accepts all three.
 - Upstream status (2026-11-30): no matching quickjs-ng issue or `test262_errors.txt` entry for the three bugs. `test262.fyi` qjs_ng overall is 44,924/53,822 = 83.47% (language 98.16%, built-ins 79.32%, dominated by Intl402), with `language/literals/regexp` 240/240, `built-ins/RegExp` 1,879/1,879, and `built-ins/RegExp/unicodeSets` 114/114. #1886/#1887 are the closest for the first bug but cover a template-literal token, not `)`.
 - The library pipeline runs on a 64 MiB OS thread and creates QuickJS through `new_js_runtime()` with a 4 MiB stack; no env var is required. The probe has the same sizing and additionally accepts `NOC_PROBE_QJS_STACK_BYTES`.
-- Circular imports (A↔B) and dynamic `import()` are supported; dynamic failures reject catchably. Static module failures are logged and recorded in `__noc_errors__` for page code. Module loading remains synchronous and bounded by `ModuleBudget`. At the default 100 modules / 20 MiB / depth 32, chatgpt.com stops at 23 modules / 20,156,521 bytes / depth 2. With 200 modules / 80 MiB / depth 32 it completes at 33 modules / 21,882,697 bytes / depth 3 and inline #5 reaches a TypeError. claude.ai reaches 23 modules / 5,977,628 bytes / depth 5 before the QuickJS parser bug.
+- Circular imports (A↔B) and dynamic `import()` are supported; dynamic failures reject catchably. Static module failures are logged and recorded in `__noc_errors__` for page code. A module promise still pending after `drain_jobs` (top-level await / async module) is watched asynchronously instead of being finished synchronously, avoiding the rquickjs deadlock. Module loading remains synchronous and bounded by `ModuleBudget`. At the default 100 modules / 20 MiB / depth 32, chatgpt.com stops at 23 modules / 20,156,521 bytes / depth 2. With 200 modules / 80 MiB / depth 32 it completes at 33 modules / 21,882,697 bytes / depth 3 and inline #5 reaches a TypeError. claude.ai reaches 23 modules / 5,977,628 bytes / depth 5 before the QuickJS parser bug.
 - `import.meta.url` is set explicitly by `set_module_meta_url()`; rquickjs's `Module::declare` does not populate it by itself. With `supportedLocalesOf` enabled, chatgpt.com advances past `URL.searchParams`/`performance.mark` and stops at a `not a function` (`617936.*.js:184:3925`, JS-1).
 - The probe runs its body on a 64 MiB OS thread stack and defaults to a 4 MiB QuickJS stack (`NOC_PROBE_QJS_STACK_BYTES` overrides it). This lets chatgpt's deep rspack module-initialization chain complete; the QuickJS default of 256 KiB overflowed the process stack on Windows before QuickJS could throw.
 - `URL.searchParams` is implemented as `new URLSearchParams(this._search)` (not a live object).
@@ -370,7 +370,7 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 - `Blob` and `File` are implemented as leaf stubs (`Blob`: `size`/`type`/`text()`/`arrayBuffer()`; `File`: `name`/`lastModified` on top of Blob). `NodeFilter`, `createTreeWalker`, and `createNodeIterator` are implemented; filtered traversal caveats are tracked in `known_limitations.md`.
 - `document.currentScript` returns the executing `<script>` during synchronous execution and `null` afterward. `classList.replace` and `performance.mark` returning an entry with `startTime` are implemented; `performance.timing` is a static zero object (PERF-3).
 - `TextDecoderStream` / BYOB readers and binary-fidelity fetch bodies are not implemented. `TextDecoder` is UTF-8 only and non-streaming; other encodings throw.
-- `Intl` is intentionally minimal and English-centric, not full ICU. `localStorage`/`sessionStorage`/`document.cookie` are in-memory and per page; cookie `path`/`domain`/`secure`/`samesite` are ignored.
+- `Intl` is intentionally minimal and English-centric, not full ICU. `sessionStorage` is per page; `localStorage` persists by origin. The JS `document.cookie` getter does not expose server HttpOnly cookies.
 - WebCrypto scope is ECDSA P-256 + SHA-256 only; `exportKey` is a non-extractable refusal + `NotSupportedError` stub. `crypto.subtle` does not implement RSA/AES/ECDH/HMAC, key import, or raw/JWK export.
 - Event dispatch is bubble-phase only (no capture). Navigation re-fetch is same-process and capped at 5 hops; there is no back/forward history, popstate, or bfcache.
 - `Intl.*.supportedLocalesOf` is installed globally and backed by a depth-8 guarded helper; a self-referential input throws a catchable `Intl.*.supportedLocalesOf recursion depth exceeded` Error. The original real-bundle recursion was not reproduced in isolation, but the guard is permanent and the react-intl blocker is cleared.
@@ -411,7 +411,7 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 
 ```powershell
 cd c:\Users\Anand\Desktop\noc
-cargo test                              # 11 lib + 24 noc bin + 91 integration tests
+cargo test                              # 11 lib + 24 noc bin + 97 integration tests
 cargo run --bin noc -- https://todomvc.com/examples/react/dist/   # interactive TUI
 cargo run --bin noc -- --demo https://todomvc.com/examples/react/dist/  # scripted smoke test
 cargo run --example probe_sites         # regenerate missing_apis.md (default budget)

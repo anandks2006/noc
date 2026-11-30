@@ -342,14 +342,36 @@ fn fetch_css_text(url: &str) -> anyhow::Result<String> {
     Ok(resp.text()?)
 }
 
+fn cookie_jar() -> &'static std::sync::Arc<reqwest::cookie::Jar> {
+    static JAR: std::sync::OnceLock<std::sync::Arc<reqwest::cookie::Jar>> =
+        std::sync::OnceLock::new();
+    JAR.get_or_init(|| std::sync::Arc::new(reqwest::cookie::Jar::default()))
+}
+
+fn local_storage() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn storage_origin(base_url: Option<&str>) -> String {
+    base_url
+        .and_then(|base| url::Url::parse(base).ok())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "https://example.invalid".to_string())
+}
+
 /// One process-wide blocking client so page/script/module fetches reuse the
-/// connection pool and TLS sessions across navigations and Back.
+/// connection pool and TLS sessions across navigations and Back. The cookie
+/// jar is shared with the async fetch client so session cookies persist across
+/// pages and between document and `fetch()` requests.
 pub(crate) fn shared_blocking_client() -> &'static reqwest::blocking::Client {
     static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .use_rustls_tls()
             .user_agent(BROWSER_USER_AGENT)
+            .cookie_provider(std::sync::Arc::clone(cookie_jar()))
             .build()
             .expect("build shared blocking HTTP client")
     })
@@ -2572,6 +2594,9 @@ function __cookie_get__() {
     return parts.join('; ');
 }
 function __cookie_set__(str) {
+    if (typeof __native_cookie_set__ === 'function') {
+        __native_cookie_set__(String(str));
+    }
     var parts = String(str).split(';');
     var first = parts.shift() || '';
     var eq = first.indexOf('=');
@@ -3450,6 +3475,19 @@ var document = {
     get documentElement() { return __document_element__; },
     get defaultView() { return window; },
     get readyState() { return __ready_state__; },
+    get visibilityState() { return 'visible'; },
+    get hidden() { return false; },
+    hasFocus: function () { return true; },
+    get scrollingElement() { return __document_element__ || __body__; },
+    get fonts() {
+        return {
+            ready: Promise.resolve([]),
+            status: 'loaded',
+            addEventListener: function () {},
+            removeEventListener: function () {},
+            check: function () { return true; }
+        };
+    },
     get currentScript() { return __current_script_element__; },
     get activeElement() { return __active_element__ || __body__; },
     get title() {
@@ -3512,6 +3550,35 @@ Object.setPrototypeOf(document, HTMLDocument.prototype);
 var self = globalThis;
 var window = globalThis;
 Object.setPrototypeOf(globalThis, Window.prototype);
+var innerWidth = 1200;
+var innerHeight = 800;
+var outerWidth = 1200;
+var outerHeight = 800;
+var devicePixelRatio = 1;
+var scrollX = 0;
+var scrollY = 0;
+var pageXOffset = 0;
+var pageYOffset = 0;
+var screen = {
+    width: 1200,
+    height: 800,
+    availWidth: 1200,
+    availHeight: 800,
+    colorDepth: 24,
+    pixelDepth: 24,
+    orientation: { type: 'landscape-primary', angle: 0 }
+};
+var visualViewport = {
+    width: 1200,
+    height: 800,
+    offsetLeft: 0,
+    offsetTop: 0,
+    pageLeft: 0,
+    pageTop: 0,
+    scale: 1,
+    addEventListener: function () {},
+    removeEventListener: function () {}
+};
 var __location_state__ = {
     href: 'https://example.invalid/',
     protocol: 'https:',
@@ -3557,7 +3624,23 @@ var location = {
     reload: function () { __navigate__(__location_state__.href); },
     toString: function () { return __location_state__.href; }
 };
-var navigator = { userAgent: 'NOC/0.1', language: 'en-US' };
+var navigator = {
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 NOC/0.1',
+    language: 'en-US',
+    languages: ['en-US', 'en'],
+    platform: 'Win32',
+    vendor: '',
+    onLine: true,
+    cookieEnabled: true,
+    hardwareConcurrency: 4,
+    maxTouchPoints: 0,
+    webdriver: false,
+    clipboard: {
+        writeText: function () { return Promise.resolve(); },
+        readText: function () { return Promise.resolve(''); }
+    },
+    sendBeacon: function () { return true; }
+};
 // ── Minimal Range / Selection ───────────────────────────────────────────────
 // Enough for programmatic selection and getSelection().toString(). No UI.
 function Range() {
@@ -3726,16 +3809,45 @@ var history = {
 };
 var localStorage = {
     _data: {},
-    getItem: function (k) { return Object.prototype.hasOwnProperty.call(this._data, String(k)) ? this._data[String(k)] : null; },
-    setItem: function (k, v) { this._data[String(k)] = String(v); },
-    removeItem: function (k) { delete this._data[String(k)]; },
-    clear: function () { this._data = {}; },
+    getItem: function (k) {
+        k = String(k);
+        if (typeof __storage_get__ === 'function') {
+            var value = __storage_get__(k);
+            return value === undefined || value === null ? null : String(value);
+        }
+        return Object.prototype.hasOwnProperty.call(this._data, k) ? this._data[k] : null;
+    },
+    setItem: function (k, v) {
+        k = String(k);
+        v = String(v);
+        if (typeof __storage_set__ === 'function') __storage_set__(k, v);
+        else this._data[k] = v;
+    },
+    removeItem: function (k) {
+        k = String(k);
+        if (typeof __storage_remove__ === 'function') __storage_remove__(k);
+        else delete this._data[k];
+    },
+    clear: function () {
+        if (typeof __storage_clear__ === 'function') __storage_clear__();
+        else this._data = {};
+    },
     key: function (i) {
-        var keys = Object.keys(this._data);
+        var keys;
+        if (typeof __storage_keys__ === 'function') {
+            try { keys = JSON.parse(__storage_keys__()); } catch (e) { keys = []; }
+        } else {
+            keys = Object.keys(this._data);
+        }
         i = Number(i);
         return (i >= 0 && i < keys.length && i === Math.floor(i)) ? keys[i] : null;
     },
-    get length() { return Object.keys(this._data).length; }
+    get length() {
+        if (typeof __storage_keys__ === 'function') {
+            try { return JSON.parse(__storage_keys__()).length; } catch (e) { return 0; }
+        }
+        return Object.keys(this._data).length;
+    }
 };
 var sessionStorage = {
     _data: {},
@@ -3762,16 +3874,76 @@ function removeEventListener(type, fn) {
 function dispatchEvent(event) {
     return __dispatch_event__(window, event);
 }
+function __media_query_matches__(query) {
+    var q = String(query || '').toLowerCase();
+    var width = typeof innerWidth === 'number' ? innerWidth : 1200;
+    var min = q.match(/min-width\s*:\s*(\d+(?:\.\d+)?)px/);
+    if (min) return width >= parseFloat(min[1]);
+    var max = q.match(/max-width\s*:\s*(\d+(?:\.\d+)?)px/);
+    if (max) return width <= parseFloat(max[1]);
+    if (q.indexOf('prefers-color-scheme: light') >= 0) return true;
+    if (q.indexOf('prefers-color-scheme: dark') >= 0) return false;
+    if (q.indexOf('prefers-reduced-motion') >= 0) return false;
+    if (q.indexOf('(orientation: landscape)') >= 0) return width >= innerHeight;
+    if (q.indexOf('(orientation: portrait)') >= 0) return width < innerHeight;
+    return false;
+}
 function matchMedia(query) {
     return {
-        matches: false,
+        matches: __media_query_matches__(query),
         media: String(query),
+        onchange: null,
         addListener: function () {},
         removeListener: function () {},
         addEventListener: function () {},
-        removeEventListener: function () {}
+        removeEventListener: function () {},
+        dispatchEvent: function () { return true; }
     };
 }
+function queueMicrotask(callback) {
+    Promise.resolve().then(function () { callback(); });
+}
+function requestIdleCallback(callback) {
+    return setTimeout(function () {
+        callback({ didTimeout: false, timeRemaining: function () { return 50; } });
+    }, 1);
+}
+function cancelIdleCallback(id) { clearTimeout(id); }
+function getComputedStyle(element, _pseudoElement) {
+    var el = element || document.documentElement;
+    var computed = typeof __computed_style__ === 'function'
+        ? __computed_style__(el)
+        : { display: '', visibility: '' };
+    var display = computed.display;
+    if (!display) {
+        display = __BLOCK_TAGS__[el._tag] === 1 ? 'block' : 'inline';
+        if (el._tag === 'head' || el._tag === 'script' || el._tag === 'style' || el._tag === 'title') {
+            display = 'none';
+        }
+    }
+    var visibility = computed.visibility || 'visible';
+    var custom = typeof __css_custom_props__ === 'function' ? __css_custom_props__(el) : {};
+    return {
+        display: display,
+        visibility: visibility,
+        getPropertyValue: function (name) {
+            name = String(name);
+            if (name.indexOf('--') === 0) {
+                return custom[name] === undefined ? '' : String(custom[name]);
+            }
+            if (name === 'display') return display;
+            if (name === 'visibility') return visibility;
+            return '';
+        },
+        getPropertyPriority: function () { return ''; },
+        item: function (index) {
+            var keys = Object.keys(this);
+            return keys[index] || '';
+        },
+        get length() { return 2; }
+    };
+}
+window.getComputedStyle = getComputedStyle;
 function __crypto_error__(name, message) {
     var e = new Error(message);
     e.name = name;
@@ -5387,7 +5559,28 @@ fn execute_script_tags(
                     match module.eval() {
                         Ok((_module, promise)) => {
                             let _ = ctx.drain_jobs();
-                            if let Err(e) = promise.finish::<rquickjs::Value>() {
+                            if matches!(
+                                promise.state(),
+                                rquickjs::promise::PromiseState::Pending
+                            ) {
+                                // Top-level await / async module: do not block here.
+                                // The event loop will resolve it, and the JS watcher
+                                // records/logs a later rejection.
+                                if let Err(e) = ctx.globals().set("__noc_module_promise__", promise) {
+                                    eprintln!("[noc-spike] module promise bind error: {e}");
+                                } else {
+                                    let code = format!(
+                                        "__watch_module_promise__({}, __noc_module_promise__)",
+                                        js_string_literal(&name)
+                                    );
+                                    if let Err(e) = ctx.eval::<(), _>(code) {
+                                        eprintln!(
+                                            "[noc-spike] module promise watch error: {}",
+                                            qjs_error_string(ctx, e)
+                                        );
+                                    }
+                                }
+                            } else if let Err(e) = promise.finish::<rquickjs::Value>() {
                                 let text = qjs_error_string(ctx, e);
                                 report.oom |= is_heap_oom(&text);
                                 record_module_error(ctx, &name, &text);
@@ -5756,6 +5949,7 @@ fn run_pipeline_inner_ext(
     let http_client = reqwest::Client::builder()
         .use_rustls_tls()
         .user_agent(BROWSER_USER_AGENT)
+        .cookie_provider(std::sync::Arc::clone(cookie_jar()))
         .build()?;
     let script_client = shared_blocking_client().clone();
     let (loop_tx, mut loop_rx) = tokio::sync::mpsc::unbounded_channel::<LoopMsg>();
@@ -5777,7 +5971,7 @@ fn run_pipeline_inner_ext(
     let interactive = driver.is_some();
 
     let heap_limit = js_heap_limit_bytes();
-    let (final_text, final_rendered): (String, String) = match ctx.with(
+    let pipeline_result: anyhow::Result<(String, String)> = ctx.with(
         |ctx| -> anyhow::Result<(String, String)> {
             let globals = ctx.globals();
 
@@ -5800,6 +5994,81 @@ fn run_pipeline_inner_ext(
                     eprintln!("[js console] {}", msg);
                 })?,
             )?;
+
+            // Persistent localStorage, scoped to the page origin. The store is
+            // process-wide so it survives navigation within one NOC session.
+            // Inline `run_pipeline(html)` has no origin and keeps the mock's
+            // per-context in-memory store instead.
+            if let Some(base) = base_url {
+                let origin = storage_origin(Some(base));
+                let get_origin = origin.clone();
+                globals.set(
+                    "__storage_get__",
+                    Function::new(ctx.clone(), move |key: String| -> Option<String> {
+                        local_storage()
+                            .lock()
+                            .ok()
+                            .and_then(|store| store.get(&format!("{get_origin}\u{1}{key}")).cloned())
+                    })?,
+                )?;
+                let set_origin = origin.clone();
+                globals.set(
+                    "__storage_set__",
+                    Function::new(ctx.clone(), move |key: String, value: String| {
+                        if let Ok(mut store) = local_storage().lock() {
+                            store.insert(format!("{set_origin}\u{1}{key}"), value);
+                        }
+                    })?,
+                )?;
+                let remove_origin = origin.clone();
+                globals.set(
+                    "__storage_remove__",
+                    Function::new(ctx.clone(), move |key: String| {
+                        if let Ok(mut store) = local_storage().lock() {
+                            store.remove(&format!("{remove_origin}\u{1}{key}"));
+                        }
+                    })?,
+                )?;
+                let clear_origin = origin.clone();
+                globals.set(
+                    "__storage_clear__",
+                    Function::new(ctx.clone(), move || {
+                        if let Ok(mut store) = local_storage().lock() {
+                            let prefix = format!("{clear_origin}\u{1}");
+                            store.retain(|key, _| !key.starts_with(&prefix));
+                        }
+                    })?,
+                )?;
+                let keys_origin = origin.clone();
+                globals.set(
+                    "__storage_keys__",
+                    Function::new(ctx.clone(), move || -> String {
+                        let prefix = format!("{keys_origin}\u{1}");
+                        let keys: Vec<String> = local_storage()
+                            .lock()
+                            .map(|store| {
+                                store
+                                    .keys()
+                                    .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        serde_json::to_string(&keys).unwrap_or_else(|_| "[]".to_string())
+                    })?,
+                )?;
+            }
+
+            // Bridge: document.cookie writes also populate the shared HTTP jar.
+            if let Some(base) = base_url {
+                if let Ok(page_url) = url::Url::parse(base) {
+                    globals.set(
+                        "__native_cookie_set__",
+                        Function::new(ctx.clone(), move |value: String| {
+                            cookie_jar().add_cookie_str(&value, &page_url);
+                        })?,
+                    )?;
+                }
+            }
 
             // Bridge: __url_parse__(input, base) -> JSON from Rust's `url` crate.
             globals.set(
@@ -6258,6 +6527,18 @@ Response.prototype.blob = function () {
     return this.text().then(function (text) { return new Blob([text]); });
 };
 
+function __watch_module_promise__(url, promise) {
+    Promise.resolve(promise).then(function () {}, function (e) {
+        var text = e && e.message
+            ? ((e.name ? e.name + ': ' : '') + e.message)
+            : String(e);
+        __noc_record_error__(url, text);
+        if (typeof __console_log__ === 'function') {
+            __console_log__('[module async error] ' + url + ': ' + text);
+        }
+    });
+}
+
 function __response_from_native__(status, headersJson, streamId) {
     var response = new Response(null, {
         status: status,
@@ -6412,12 +6693,16 @@ function fetch(input, init) {
                 .unwrap_or_else(|_| result.clone());
             Ok((result, rendered))
         },
-    ) {
-        Ok(value) => value,
-        Err(e) => {
-            return Err(heap_error_if_exhausted(e, heap_used(&rt), heap_limit));
-        }
-    };
+    );
+
+    // A pending async module promise must not keep the QuickJS runtime alive
+    // past teardown, on success or error. Release it while the context exists.
+    let _ = ctx.with(|ctx| -> anyhow::Result<()> {
+        let _ = ctx.eval::<(), _>(
+            "try { delete globalThis.__noc_module_promise__; } catch (e) {}",
+        );
+        Ok(())
+    });
 
     // JS globals hold `Rc` clones of the event loop, so pending timers/fetches
     // would keep their `Persistent` callbacks alive past context teardown
@@ -6431,6 +6716,14 @@ function fetch(input, init) {
         state.streams.clear();
         state.cancelled.clear();
     }
+    rt.run_gc();
+
+    let (final_text, final_rendered): (String, String) = match pipeline_result {
+        Ok(value) => value,
+        Err(e) => {
+            return Err(heap_error_if_exhausted(e, heap_used(&rt), heap_limit));
+        }
+    };
 
     let navigation_target = navigation.borrow().clone();
     Ok((final_text, final_rendered, navigation_target))

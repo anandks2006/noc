@@ -39,6 +39,9 @@ a single Rust binary with a text UI and hard, visible resource limits?
 - `Request`/`Response`/`Headers`, `URLSearchParams`, `ReadableStream`/
   `WritableStream`/`TransformStream`, and basic Shadow DOM
   (`attachShadow`/`ShadowRoot`/slots).
+- A shared HTTP cookie jar (`Set-Cookie` across pages and `fetch`),
+  origin-scoped persistent `localStorage`, viewport/screen/matchMedia
+  environment, and top-level-await async module handling.
 - A practical slice of Web APIs: URL, events, crypto (ECDSA P-256/SHA-256),
   storage, location/history, MutationObserver, TreeWalker/NodeIterator,
   Range/Selection, and more.
@@ -53,10 +56,10 @@ a single Rust binary with a text UI and hard, visible resource limits?
   timers and fetches with its context.
 - `NOC_TRACE_FETCH=1` logs outgoing `fetch` method/URL/status for debugging.
 
-ChatGPT's bundles now execute every module and reach **application-level**
-state/host-bridge failures (`appInfo.getLocaleInfo`, undefined app state)
-rather than missing browser primitives. That is progress, not parity: the
-target SPAs are still not functional end to end.
+ChatGPT's bundles now reach **application execution** rather than missing
+browser primitives: with a raised script budget the inline app module hits the
+time budget, and with the budget disabled it stays Loading beyond 25 s. That is
+progress, not parity: the target SPAs are still not functional end to end.
 
 The full feature matrix and known gaps live in
 [`known_limitations.md`](known_limitations.md). The forward-looking
