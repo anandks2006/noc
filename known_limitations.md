@@ -4,7 +4,7 @@ This file records behaviour that is deliberately incomplete or skipped. It is
 not a bug list for upstream sites; it is the list of things this browser spike
 knows it does not do yet, so they are not quietly lost.
 
-Last updated: 2026-11-30 (session 33).
+Last updated: 2026-11-30 (session 36).
 
 ## MutationObserver
 
@@ -33,7 +33,7 @@ Tracked gaps:
 | ID | Gap |
 |---|---|
 | IX-3 | `contenteditable` and double-click-to-edit are not implemented |
-| IX-4 | Form POST is constructed and reported but not sent; only GET navigates |
+| IX-4 | ~~Form POST is constructed and reported but not sent~~ **Fixed:** POST is sent natively with `application/x-www-form-urlencoded`, `multipart/form-data`, or `text/plain`; redirects and HTTP error bodies are rendered. Remaining: file/image-submit/multi-part file fields |
 | IX-5 | Hash links (`#/active`, `#/completed`) are ignored, so TodoMVC filter links do not change the route |
 | IX-6 | Select controls cycle options with Enter/Space; there is no native dropdown |
 | IX-7 | Link navigation reloads the page in a fresh session; there is no bfcache/client-side route preservation |
@@ -71,6 +71,71 @@ Tracked gaps:
 | Rejections | Unhandled rejections are logged to stderr (`[js unhandled rejection] ...`). There is no `unhandledrejection` DOM event and no TUI warning surface |
 | Teardown | Navigation drops the old context and clears its timers/fetches; a test proves old-page timers do not fire. In-flight host fetch tasks may finish and send to a dropped channel (their results are discarded) |
 | Time budget | `NOC_SCRIPT_BUDGET_MS` (default 3000, `0` disables) uses the QuickJS interrupt handler. It is wall-clock and blocking module downloads are added back; other blocking Rust bridges inside eval are not individually discounted. Timer/fetch/promise callbacks are armed separately. A page that legitimately needs more than the budget reports "page unresponsive" until the limit is raised |
+
+## Page isolation, session state, and module readiness (session 36)
+
+Implemented:
+
+- **Process-per-page.** The TUI is a supervisor. Every page runs in a child
+  `noc --page-worker <url>` process; the parent and child exchange
+  line-delimited JSON `Command`/`UiEvent` messages over stdin/stdout. A worker
+  crash is a recoverable UI error (`r` reloads); it cannot take down the
+  terminal. Windows assigns the child to a Job Object with a memory cap
+  (`NOC_WORKER_MEMORY_MB`, default 3072, `0` disables) and kill-on-close.
+  Unix applies `RLIMIT_AS` and optionally `RLIMIT_CPU`
+  (`NOC_WORKER_CPU_SECONDS`, default off). The engine runs on a large-stack
+  worker thread, not the process main thread.
+- **Module lifecycle.** A module is complete when its evaluation promise
+  settles. `load` is delayed until async modules settle, bounded by
+  `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips waiting). Rejections are
+  recorded but do not block; a module still pending at the deadline is
+  recorded as a `module-settle-deadline` error and load proceeds.
+- **Cookie model.** A custom RFC 6265 store backs document requests, modules,
+  and `fetch()`. `document.cookie` now exposes eligible server cookies while
+  hiding `HttpOnly` ones; `Path`, `Domain`, `Secure`, `SameSite`, expiry,
+  deletion, and redirect `Set-Cookie` follow the store's rules. Loopback is a
+  secure context, matching browser localhost behavior.
+- **Persistent storage limits.** `localStorage` is process-wide and
+  origin-scoped with per-item (1 MiB), per-origin (5 MiB), and total (50 MiB)
+  quotas (`NOC_STORAGE_ITEM_QUOTA_KB`, `NOC_STORAGE_ORIGIN_QUOTA_MB`,
+  `NOC_STORAGE_TOTAL_QUOTA_MB`). Over-quota `setItem` throws a
+  `QuotaExceededError` and leaves the store unchanged. Storage is **not**
+  written to disk; profile persistence is a later milestone.
+- **Native POST forms.** `method=post` forms are submitted with the form's
+  enctype, follow redirects, and render 4xx/5xx bodies. Submit events can still
+  `preventDefault()`.
+
+Still missing:
+
+| ID | Gap |
+|---|---|
+| ISO-1 | One worker per page, no tab model yet; idle worker memory is not evicted |
+| ISO-2 | No OS sandbox beyond a Job Object/rlimits (no AppContainer, seccomp, or filesystem namespace) |
+| ISO-3 | IPC is JSON snapshots, not a binary protocol; large pages still copy full snapshots |
+| CO-1 | `SameSite` context is not modelled for cross-site subresource requests; CORS is not enforced |
+| CO-2 | `HttpOnly` is hidden from `document.cookie`, but server cookies are not isolated per profile or persisted across process restarts |
+| ST-1 | Storage and cookies are lost when NOC exits; there is no profile/disk lifecycle |
+
+## Performance profile: ChatGPT (session 36)
+
+With `NOC_TRACE_TIMING=1`, module budgets 200 modules / 80 MiB / depth 32, a
+1024 MiB JS heap, and a 30 s script budget, a cold ChatGPT load produced:
+
+| Phase | Time |
+|---|---|
+| HTML parse | 13 ms |
+| Bootstrap JS (DOM mock + fetch shim) | 783 ms |
+| 37 module fetches (serial, on the JS thread) | 9,182 ms total |
+| Inline app module (#5) eval incl. recursive fetches | 19,978 ms |
+| All synchronous scripts | 20,820 ms |
+| Initial settle + module wait + load | 22,925 ms |
+| Peak QuickJS heap | ~203 MiB |
+
+Conclusion: the dominant cost is **serial module fetching plus parse/eval**,
+not HTML parsing or DOM construction. Raising the budget makes the page reach
+`Load`, but ChatGPT still logs `cannot read property 'status' of undefined` and
+renders no app text. Parallel module prefetch/bytecode reuse and the remaining
+app-state bridge are the next targets.
 
 ## Other currently known gaps
 

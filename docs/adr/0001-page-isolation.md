@@ -1,9 +1,8 @@
 # ADR 0001: Isolation model for untrusted pages
 
-- Status: **Proposed**
+- Status: **Accepted** (implemented in session 36)
 - Date: 2026-11-30
 - Decision owner: NOC browser spike
-- Scope: architecture only; no implementation in this session
 
 ## Context
 
@@ -202,6 +201,26 @@ Rationale:
   policy before multiple pages.
 - Testing must cover worker death, IPC framing, timeout kills, and terminal
   restoration independently of page behavior.
+
+## Implementation status (session 36)
+
+Implemented:
+
+- `noc --page-worker <url>` runs the engine in a child process; the TUI parent
+  only speaks line-delimited JSON (`Command` in, `UiEvent` out).
+- `WorkerSession` owns the child, bridges stdin/stdout on threads, sends `Quit`
+  on drop, kills after a 500 ms grace period, and reports an unexpected exit as
+  a recoverable error. `r` respawns a worker for the current URL.
+- Windows: Job Object with `KILL_ON_JOB_CLOSE` and `PROCESS_MEMORY`
+  (`NOC_WORKER_MEMORY_MB`). Unix: `RLIMIT_AS`; `RLIMIT_CPU` when
+  `NOC_WORKER_CPU_SECONDS` is set.
+- The worker engine runs on a large-stack thread, preserving the pre-split
+  stack budget.
+- Tests: `tests/worker_test.rs` loads a page through the real child protocol
+  and verifies the orphan guard (stdin EOF exits the worker).
+
+Not implemented yet: OS sandboxing (AppContainer/seccomp/namespaces), binary
+IPC framing, snapshot compression, multi-page/tab workers, and idle eviction.
 
 ## Open questions
 

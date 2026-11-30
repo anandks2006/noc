@@ -1,6 +1,60 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 35 — session state, environment, async modules, teardown (2026-11-30)
+## Status: 🚧 Session 36 — process isolation, module readiness, cookies, POST forms (2026-11-30)
+
+---
+
+## Session 36 — 2026-11-30
+
+Executed the P0 list from the review:
+
+- **Real page isolation.** `noc` now spawns `noc --page-worker <url>`; the TUI
+  and engine only exchange line-delimited JSON commands/events. Worker stdout
+  is protocol-only, stderr is diagnostics. Drop sends `Quit`, waits 500 ms,
+  then kills. A crash becomes a recoverable UI error; `r` reloads. Windows uses
+  a Job Object with a memory cap and kill-on-close; Unix applies `RLIMIT_AS`
+  (and opt-in `RLIMIT_CPU`). The engine runs on a large-stack worker thread.
+  New tests: `tests/worker_test.rs` (real child process, orphan guard).
+- **Module lifecycle.** Module completion is the evaluation promise settling.
+  `load` now waits for pending async modules bounded by
+  `NOC_MODULE_SETTLE_MS` (default 1000 ms). Rejections are recorded but do not
+  block; deadline expiry records `module-settle-deadline` and proceeds. Tests
+  cover readiness ordering, rejection, never-resolving deadline, and the
+  interactive driver path.
+- **Cookie model.** Replaced `reqwest::cookie::Jar` with a custom RFC 6265
+  store so `document.cookie` reflects server cookies while hiding `HttpOnly`
+  ones. Tests cover Path/Domain/Secure/SameSite/expiry/deletion, redirects,
+  and cross-origin isolation; loopback is treated as a secure context.
+- **Native POST forms.** POST is actually sent (`urlencoded`, `multipart`,
+  `text/plain`), follows redirects, and renders 4xx/5xx bodies. End-to-end test
+  asserts the method, content type, body, redirect target, and error page;
+  `preventDefault()` still cancels.
+- **Bounded storage.** `localStorage` now enforces per-item (1 MiB),
+  per-origin (5 MiB), and total (50 MiB) quotas and throws
+  `QuotaExceededError`. Disk persistence is explicitly deferred.
+- **Profiling.** Added `NOC_TRACE_TIMING=1` phase timings and per-script/module
+  fetch timings.
+
+ChatGPT profile (30 s budget, 37 modules, 1024 MiB heap):
+
+| Phase | Time |
+|---|---|
+| HTML parse | 13 ms |
+| Bootstrap JS | 783 ms |
+| Module fetches (serial) | 9,182 ms total |
+| Inline app module #5 | 19,978 ms |
+| Initial settle + load | 22,925 ms |
+| Peak heap | ~203 MiB |
+
+The bottleneck is serial module fetch + parse/eval, not DOM construction.
+ChatGPT reaches `Done` with this budget but still logs
+`cannot read property 'status' of undefined` and renders no app text.
+It remains non-functional.
+
+```text
+cargo test --offline     17 lib + 24 noc bin + 105 integration + 2 worker passed
+cargo clippy --offline --all-targets -- -D warnings  clean
+```
 
 ---
 

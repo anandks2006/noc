@@ -34,6 +34,10 @@ url = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 
+# RFC 6265 cookie storage with per-cookie metadata (HttpOnly/Secure/SameSite),
+# so document.cookie can expose server cookies while hiding HttpOnly ones.
+cookie_store = "0.22"
+
 # Async runtime (current_thread event loop + mock server in tests)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
 
@@ -52,3 +56,11 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
 unicode-width = "0.2"
+
+# Page-worker confinement (parent applies a Windows job object; the worker
+# applies rlimits on Unix before the engine starts).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1120,9 +1120,11 @@ name = "noc-spike"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cookie_store",
  "crossterm",
  "futures-util",
  "html5ever",
+ "libc",
  "markup5ever_rcdom",
  "mimalloc",
  "p256",
@@ -1136,6 +1138,7 @@ dependencies = [
  "tokio",
  "unicode-width",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

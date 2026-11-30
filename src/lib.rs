@@ -342,16 +342,202 @@ fn fetch_css_text(url: &str) -> anyhow::Result<String> {
     Ok(resp.text()?)
 }
 
-fn cookie_jar() -> &'static std::sync::Arc<reqwest::cookie::Jar> {
-    static JAR: std::sync::OnceLock<std::sync::Arc<reqwest::cookie::Jar>> =
-        std::sync::OnceLock::new();
-    JAR.get_or_init(|| std::sync::Arc::new(reqwest::cookie::Jar::default()))
+/// Process-wide RFC 6265 cookie storage shared by document requests, external
+/// scripts/modules, and `fetch()`.
+///
+/// Unlike `reqwest::cookie::Jar`, this keeps each cookie's attributes, so the
+/// JavaScript `document.cookie` view can return server cookies that are visible
+/// to scripts while hiding `HttpOnly` ones.
+#[derive(Debug, Default)]
+struct NocCookieStore {
+    inner: std::sync::Mutex<cookie_store::CookieStore>,
 }
 
-fn local_storage() -> &'static std::sync::Mutex<HashMap<String, String>> {
-    static STORE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+impl NocCookieStore {
+    fn add_cookie_str(&self, value: &str, url: &url::Url) {
+        let Ok(cookie) = cookie_store::RawCookie::parse(value.to_string()) else {
+            eprintln!("[noc-spike] ignored unparsable cookie: {value}");
+            return;
+        };
+        if let Ok(mut store) = self.inner.lock() {
+            store.store_response_cookies(std::iter::once(cookie.into_owned()), url);
+        }
+    }
+
+    /// The `document.cookie` value for `url`: matching, unexpired cookies minus
+    /// `HttpOnly` ones. Path/Domain/Secure/expiry rules come from the store.
+    fn document_cookie(&self, url: &url::Url) -> String {
+        let Ok(store) = self.inner.lock() else {
+            return String::new();
+        };
+        store
+            .matches(url)
+            .iter()
+            .filter(|cookie| !cookie.http_only().unwrap_or(false))
+            .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Test/diagnostics helper: the raw `Cookie` header a request would send.
+    fn request_cookie_header(&self, url: &url::Url) -> Option<String> {
+        let store = self.inner.lock().ok()?;
+        let value = store
+            .get_request_values(url)
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+impl reqwest::cookie::CookieStore for NocCookieStore {
+    fn set_cookies(
+        &self,
+        cookie_headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
+        url: &url::Url,
+    ) {
+        let parsed = cookie_headers
+            .filter_map(|value| {
+                std::str::from_utf8(value.as_bytes())
+                    .ok()
+                    .and_then(|text| cookie_store::RawCookie::parse(text.to_string()).ok())
+                    .map(|cookie| cookie.into_owned())
+            })
+            .collect::<Vec<_>>();
+        if std::env::var_os("NOC_TRACE_COOKIES").is_some() {
+            eprintln!("[noc-cookie] set_cookies for {url}: {parsed:?}");
+        }
+        if let Ok(mut store) = self.inner.lock() {
+            store.store_response_cookies(parsed.into_iter(), url);
+        }
+    }
+
+    fn cookies(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
+        let value = self.request_cookie_header(url)?;
+        if std::env::var_os("NOC_TRACE_COOKIES").is_some() {
+            eprintln!("[noc-cookie] sending for {url}: {value}");
+        }
+        reqwest::header::HeaderValue::from_str(&value).ok()
+    }
+}
+
+fn cookie_jar() -> &'static std::sync::Arc<NocCookieStore> {
+    static JAR: std::sync::OnceLock<std::sync::Arc<NocCookieStore>> =
         std::sync::OnceLock::new();
-    STORE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    JAR.get_or_init(|| std::sync::Arc::new(NocCookieStore::default()))
+}
+
+/// Bounded, origin-scoped `localStorage` backing store.
+///
+/// Entries live for the duration of the NOC process. Disk persistence is a
+/// separate profile-lifecycle decision (see known_limitations.md); this type
+/// only guarantees correct behavior and explicit quotas in memory.
+#[derive(Default)]
+struct StorageStore {
+    entries: HashMap<(String, String), String>,
+    origin_bytes: HashMap<String, usize>,
+    total_bytes: usize,
+}
+
+impl StorageStore {
+    fn get(&self, origin: &str, key: &str) -> Option<&String> {
+        self.entries.get(&(origin.to_string(), key.to_string()))
+    }
+
+    /// Stores `key=value` if within per-item, per-origin, and total quotas.
+    /// Returns `false` without changing the store when a quota is exceeded.
+    fn set(&mut self, origin: &str, key: &str, value: String) -> bool {
+        let (origin_quota, total_quota, item_quota) = storage_limits();
+        let key_bytes = origin.len() + key.len();
+        let new_bytes = key_bytes.saturating_add(value.len());
+        if new_bytes > item_quota {
+            return false;
+        }
+        let old_bytes = self
+            .entries
+            .get(&(origin.to_string(), key.to_string()))
+            .map(|old| key_bytes + old.len())
+            .unwrap_or(0);
+        let origin_used = self.origin_bytes.get(origin).copied().unwrap_or(0);
+        if origin_used - old_bytes + new_bytes > origin_quota {
+            return false;
+        }
+        if self.total_bytes - old_bytes + new_bytes > total_quota {
+            return false;
+        }
+
+        self.entries
+            .insert((origin.to_string(), key.to_string()), value);
+        let new_origin = origin_used - old_bytes + new_bytes;
+        if new_origin == 0 {
+            self.origin_bytes.remove(origin);
+        } else {
+            self.origin_bytes.insert(origin.to_string(), new_origin);
+        }
+        self.total_bytes = self.total_bytes - old_bytes + new_bytes;
+        true
+    }
+
+    fn remove(&mut self, origin: &str, key: &str) {
+        if let Some(value) = self.entries.remove(&(origin.to_string(), key.to_string())) {
+            let bytes = origin.len() + key.len() + value.len();
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            let remaining = self
+                .origin_bytes
+                .get(origin)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(bytes);
+            if remaining == 0 {
+                self.origin_bytes.remove(origin);
+            } else {
+                self.origin_bytes.insert(origin.to_string(), remaining);
+            }
+        }
+    }
+
+    fn clear(&mut self, origin: &str) {
+        self.entries
+            .retain(|(entry_origin, _), _| entry_origin != origin);
+        self.origin_bytes.remove(origin);
+        self.total_bytes = self.origin_bytes.values().sum();
+    }
+
+    fn keys(&self, origin: &str) -> Vec<String> {
+        self.entries
+            .keys()
+            .filter(|(entry_origin, _)| entry_origin == origin)
+            .map(|(_, key)| key.clone())
+            .collect()
+    }
+}
+
+fn storage_limits() -> (usize, usize, usize) {
+    fn env_mib(name: &str, default_mib: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(default_mib)
+            .saturating_mul(1024 * 1024)
+    }
+    static LIMITS: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let origin = env_mib("NOC_STORAGE_ORIGIN_QUOTA_MB", 5);
+        let total = env_mib("NOC_STORAGE_TOTAL_QUOTA_MB", 50);
+        let item = std::env::var("NOC_STORAGE_ITEM_QUOTA_KB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(1024)
+            .saturating_mul(1024);
+        (origin, total, item)
+    })
+}
+
+fn local_storage() -> &'static std::sync::Mutex<StorageStore> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<StorageStore>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(StorageStore::default()))
 }
 
 fn storage_origin(base_url: Option<&str>) -> String {
@@ -1187,6 +1373,14 @@ impl Loader for HttpModuleLoader {
             let body = response.text().unwrap_or_default();
             // Blocking host I/O inside eval must not consume the JS budget.
             extend_script_budget(fetch_started.elapsed());
+            if std::env::var_os("NOC_TRACE_TIMING").is_some() {
+                eprintln!(
+                    "[noc-timing] module fetch {:>7.1} ms ({} bytes) {}",
+                    fetch_started.elapsed().as_secs_f64() * 1000.0,
+                    body.len(),
+                    name
+                );
+            }
 
             let mut state = self.state.borrow_mut();
             let depth = state.depth.get(name).copied().unwrap_or(0);
@@ -2577,9 +2771,12 @@ function __enter_script__(src, body) {
 }
 function __clear_current_script__() { __current_script_element__ = null; }
 
-// ── Cookies (in-memory, per page; expires/max-age honored) ──────────────────
+// ── Cookies (shared HTTP jar when a real origin exists) ─────────────────────
 var __cookies__ = {};
 function __cookie_get__() {
+    if (typeof __native_cookie_get__ === 'function') {
+        try { return String(__native_cookie_get__()); } catch (e) {}
+    }
     var now = Date.now();
     var parts = [];
     for (var name in __cookies__) {
@@ -3820,8 +4017,15 @@ var localStorage = {
     setItem: function (k, v) {
         k = String(k);
         v = String(v);
-        if (typeof __storage_set__ === 'function') __storage_set__(k, v);
-        else this._data[k] = v;
+        if (typeof __storage_set__ === 'function') {
+            if (__storage_set__(k, v) === false) {
+                var error = new Error('localStorage quota exceeded');
+                error.name = 'QuotaExceededError';
+                throw error;
+            }
+        } else {
+            this._data[k] = v;
+        }
     },
     removeItem: function (k) {
         k = String(k);
@@ -5506,6 +5710,24 @@ struct ScriptReport {
     timed_out: bool,
 }
 
+/// Page-readiness budget for asynchronously evaluating module scripts
+/// (top-level await and async module graphs). `NOC_MODULE_SETTLE_MS=0` skips
+/// the wait; rejected modules never block and a module still pending at the
+/// deadline is recorded and reported rather than hanging the page.
+fn module_settle_budget() -> std::time::Duration {
+    let ms = std::env::var("NOC_MODULE_SETTLE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(1000);
+    std::time::Duration::from_millis(ms)
+}
+
+fn pending_module_count(ctx: &Ctx<'_>) -> usize {
+    ctx.eval::<i32, _>("__noc_pending_module_count__()")
+        .map(|count| count.max(0) as usize)
+        .unwrap_or(0)
+}
+
 fn execute_script_tags(
     ctx: &Ctx<'_>,
     scripts: &[ScriptTag],
@@ -5513,6 +5735,7 @@ fn execute_script_tags(
     client: &reqwest::blocking::Client,
     load_external: bool,
 ) -> ScriptReport {
+    let trace = std::env::var_os("NOC_TRACE_TIMING").is_some();
     let mut report = ScriptReport::default();
     for (i, script) in scripts.iter().enumerate() {
         if is_non_js_script_type(script.script_type.as_deref()) {
@@ -5526,8 +5749,20 @@ fn execute_script_tags(
                 Ok(u) => u.to_string(),
                 Err(_) => src.to_string(),
             };
+            let fetch_start = std::time::Instant::now();
             match client.get(&full).send().and_then(|r| r.text()) {
-                Ok(body) => (full.clone(), body, Some(full)),
+                Ok(body) => {
+                    if trace {
+                        eprintln!(
+                            "[noc-timing] script #{} fetch {:>7.1} ms ({} bytes) {}",
+                            i + 1,
+                            fetch_start.elapsed().as_secs_f64() * 1000.0,
+                            body.len(),
+                            full
+                        );
+                    }
+                    (full.clone(), body, Some(full))
+                }
                 Err(e) => {
                     eprintln!("[noc-spike] script fetch failed: {e}");
                     continue;
@@ -5552,6 +5787,7 @@ fn execute_script_tags(
         };
         let _ = ctx.eval::<rquickjs::Value, _>(enter);
         let as_module = should_eval_as_module(script.script_type.as_deref(), &code);
+        let eval_start = std::time::Instant::now();
         if as_module {
             match Module::declare(ctx.clone(), name.clone(), code.clone()) {
                 Ok(module) => {
@@ -5612,6 +5848,14 @@ fn execute_script_tags(
             }
         }
         let _ = ctx.eval::<(), _>("__clear_current_script__()");
+        if trace {
+            eprintln!(
+                "[noc-timing] script #{} eval  {:>7.1} ms ({})",
+                i + 1,
+                eval_start.elapsed().as_secs_f64() * 1000.0,
+                if as_module { "module" } else { "classic" }
+            );
+        }
         let _ = ctx.drain_jobs();
         if budget_tripped() {
             report.timed_out = true;
@@ -5866,11 +6110,29 @@ fn run_pipeline_inner_ext(
     mut driver: Option<&mut dyn InteractiveDriver>,
     settle_budget: Option<std::time::Duration>,
 ) -> anyhow::Result<(String, String, Option<String>)> {
+    // Opt-in phase profiler: `NOC_TRACE_TIMING=1` separates parsing, script
+    // fetch/eval, settle, module wait, readiness, and rendering. It is
+    // diagnostic only and never changes behavior.
+    let trace_timing = std::env::var_os("NOC_TRACE_TIMING").is_some();
+    let timing_start = std::time::Instant::now();
+    macro_rules! phase {
+        ($label:expr) => {
+            if trace_timing {
+                eprintln!(
+                    "[noc-timing] {:>8.1} ms  {}",
+                    timing_start.elapsed().as_secs_f64() * 1000.0,
+                    $label
+                );
+            }
+        };
+    }
+
     // ── 1. Parse HTML ─────────────────────────────────────────────────────────
     eprintln!("[noc-spike] parsing HTML ({} bytes)", html.len());
     let dom: RcDom = parse_document(RcDom::default(), Default::default())
         .from_utf8()
         .read_from(&mut html.as_bytes())?;
+    phase!("parse HTML");
 
     // ── 2. Collect scripts + static visible text ──────────────────────────────
     let mut scripts: Vec<ScriptTag> = Vec::new();
@@ -5880,6 +6142,7 @@ fn run_pipeline_inner_ext(
     let mut visible_parts: Vec<String> = Vec::new();
     collect_visible_text(&dom.document, &mut visible_parts);
     let static_text = visible_parts.join(" ");
+    phase!("collect static text/scripts");
 
     // Register every server-parsed node (elements, text, comments) with real
     // parent/child links in the same registry createElement/querySelector use.
@@ -6008,16 +6271,17 @@ fn run_pipeline_inner_ext(
                         local_storage()
                             .lock()
                             .ok()
-                            .and_then(|store| store.get(&format!("{get_origin}\u{1}{key}")).cloned())
+                            .and_then(|store| store.get(&get_origin, &key).cloned())
                     })?,
                 )?;
                 let set_origin = origin.clone();
                 globals.set(
                     "__storage_set__",
-                    Function::new(ctx.clone(), move |key: String, value: String| {
-                        if let Ok(mut store) = local_storage().lock() {
-                            store.insert(format!("{set_origin}\u{1}{key}"), value);
-                        }
+                    Function::new(ctx.clone(), move |key: String, value: String| -> bool {
+                        local_storage()
+                            .lock()
+                            .map(|mut store| store.set(&set_origin, &key, value))
+                            .unwrap_or(false)
                     })?,
                 )?;
                 let remove_origin = origin.clone();
@@ -6025,7 +6289,7 @@ fn run_pipeline_inner_ext(
                     "__storage_remove__",
                     Function::new(ctx.clone(), move |key: String| {
                         if let Ok(mut store) = local_storage().lock() {
-                            store.remove(&format!("{remove_origin}\u{1}{key}"));
+                            store.remove(&remove_origin, &key);
                         }
                     })?,
                 )?;
@@ -6034,8 +6298,7 @@ fn run_pipeline_inner_ext(
                     "__storage_clear__",
                     Function::new(ctx.clone(), move || {
                         if let Ok(mut store) = local_storage().lock() {
-                            let prefix = format!("{clear_origin}\u{1}");
-                            store.retain(|key, _| !key.starts_with(&prefix));
+                            store.clear(&clear_origin);
                         }
                     })?,
                 )?;
@@ -6043,28 +6306,30 @@ fn run_pipeline_inner_ext(
                 globals.set(
                     "__storage_keys__",
                     Function::new(ctx.clone(), move || -> String {
-                        let prefix = format!("{keys_origin}\u{1}");
                         let keys: Vec<String> = local_storage()
                             .lock()
-                            .map(|store| {
-                                store
-                                    .keys()
-                                    .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
-                                    .collect()
-                            })
+                            .map(|store| store.keys(&keys_origin))
                             .unwrap_or_default();
                         serde_json::to_string(&keys).unwrap_or_else(|_| "[]".to_string())
                     })?,
                 )?;
             }
 
-            // Bridge: document.cookie writes also populate the shared HTTP jar.
+            // Bridge: document.cookie reads and writes use the shared HTTP jar.
+            // The getter hides HttpOnly cookies, as browsers do.
             if let Some(base) = base_url {
                 if let Ok(page_url) = url::Url::parse(base) {
+                    let set_url = page_url.clone();
                     globals.set(
                         "__native_cookie_set__",
                         Function::new(ctx.clone(), move |value: String| {
-                            cookie_jar().add_cookie_str(&value, &page_url);
+                            cookie_jar().add_cookie_str(&value, &set_url);
+                        })?,
+                    )?;
+                    globals.set(
+                        "__native_cookie_get__",
+                        Function::new(ctx.clone(), move || -> String {
+                            cookie_jar().document_cookie(&page_url)
                         })?,
                     )?;
                 }
@@ -6527,8 +6792,15 @@ Response.prototype.blob = function () {
     return this.text().then(function (text) { return new Blob([text]); });
 };
 
+var __noc_pending_modules__ = [];
 function __watch_module_promise__(url, promise) {
-    Promise.resolve(promise).then(function () {}, function (e) {
+    var entry = { url: String(url || ''), settled: false, rejected: false };
+    __noc_pending_modules__.push(entry);
+    Promise.resolve(promise).then(function () {
+        entry.settled = true;
+    }, function (e) {
+        entry.settled = true;
+        entry.rejected = true;
         var text = e && e.message
             ? ((e.name ? e.name + ': ' : '') + e.message)
             : String(e);
@@ -6537,6 +6809,22 @@ function __watch_module_promise__(url, promise) {
             __console_log__('[module async error] ' + url + ': ' + text);
         }
     });
+}
+
+function __noc_pending_module_count__() {
+    var pending = 0;
+    for (var i = 0; i < __noc_pending_modules__.length; i++) {
+        if (!__noc_pending_modules__[i].settled) pending++;
+    }
+    return pending;
+}
+
+function __noc_rejected_module_count__() {
+    var rejected = 0;
+    for (var i = 0; i < __noc_pending_modules__.length; i++) {
+        if (__noc_pending_modules__[i].rejected) rejected++;
+    }
+    return rejected;
 }
 
 function __response_from_native__(status, headersJson, streamId) {
@@ -6592,6 +6880,7 @@ function fetch(input, init) {
             );
 
             ctx.eval::<(), _>(bootstrap)?;
+            phase!("bootstrap JS");
 
             if let Some(base) = base_url {
                 let expr = format!("__set_location_base__({})", js_string_literal(base));
@@ -6619,6 +6908,7 @@ function fetch(input, init) {
             if script_report.oom {
                 return Err(page_too_heavy_error("script execution stopped"));
             }
+            phase!("synchronous scripts");
 
             // ── 6. Single-threaded Tokio event loop (current_thread) ──────────────
             // Drain any microtasks scheduled by synchronous scripts first.
@@ -6640,11 +6930,21 @@ function fetch(input, init) {
 
             // Paint the static shell now instead of leaving the TUI on a blank
             // "Loading" screen while slow modules/fetches settle.
+            phase!("DOMContentLoaded");
             if let Some(driver) = driver.as_mut() {
                 if let Err(e) = driver.on_preview(&ctx) {
                     eprintln!("[noc-spike] preview error: {e}");
                 }
             }
+
+            // A module script is complete only when its evaluation promise has
+            // settled: imported modules have finished executing, top-level
+            // await has resumed, and errors have propagated. Browsers delay the
+            // `load` event until deferred/module scripts execute; NOC does the
+            // same, bounded by `NOC_MODULE_SETTLE_MS`. Rejections do not block,
+            // and a module still pending at the deadline is reported rather
+            // than hanging the page.
+            let module_deadline = std::time::Instant::now() + module_settle_budget();
 
             pump_events(
                 &ctx,
@@ -6659,6 +6959,46 @@ function fetch(input, init) {
                     None
                 },
             )?;
+            phase!("initial settle");
+
+            let mut pending_modules = pending_module_count(&ctx);
+            if pending_modules > 0 {
+                eprintln!(
+                    "[noc-spike] waiting for {pending_modules} async module(s) before load (budget {} ms)",
+                    module_settle_budget().as_millis()
+                );
+            }
+            while pending_modules > 0 && std::time::Instant::now() < module_deadline {
+                let remaining = module_deadline.saturating_duration_since(std::time::Instant::now());
+                let slice = remaining.min(std::time::Duration::from_millis(50));
+                pump_events(
+                    &ctx,
+                    &event_loop,
+                    &mut loop_rx,
+                    &tokio_rt,
+                    Some(200),
+                    Some(slice),
+                    Some(slice.min(std::time::Duration::from_millis(20))),
+                )?;
+                log_unless_unresponsive(
+                    drain_jobs_with_budget(&ctx),
+                    "microtask",
+                )?;
+                pending_modules = pending_module_count(&ctx);
+            }
+            if pending_modules > 0 {
+                let message = format!(
+                    "module evaluation still pending after {} ms; firing load",
+                    module_settle_budget().as_millis()
+                );
+                eprintln!("[noc-spike] {message}");
+                let code = format!(
+                    "try {{ __noc_record_error__('module-settle-deadline', {}) }} catch (e) {{}}",
+                    js_string_literal(&message)
+                );
+                let _ = ctx.eval::<(), _>(code);
+            }
+            phase!("modules settled");
 
             // The initial pass (parsing, scripts, timers, fetches, streams) is
             // settled; fire load once.
@@ -6670,6 +7010,7 @@ function fetch(input, init) {
                 drain_jobs_with_budget(&ctx),
                 "microtask",
             )?;
+            phase!("load event");
 
             if let Some(driver) = driver {
                 let mut pump = || {
@@ -6685,21 +7026,30 @@ function fetch(input, init) {
                 };
                 driver.on_ready(&ctx, &navigation, &mut pump)?;
             }
+            phase!("interactive ready");
 
             // ── 7. Read back final innerText + rendered visible text ─────────────
             let result: String = ctx.eval("__inner_text__")?;
             let rendered: String = ctx
                 .eval("__render_visible_text__()")
                 .unwrap_or_else(|_| result.clone());
+            phase!("final render");
             Ok((result, rendered))
         },
     );
+    if trace_timing {
+        eprintln!(
+            "[noc-timing] {:>8.1} ms  runtime teardown (heap peak {} KiB)",
+            timing_start.elapsed().as_secs_f64() * 1000.0,
+            heap_used(&rt) / 1024
+        );
+    }
 
     // A pending async module promise must not keep the QuickJS runtime alive
     // past teardown, on success or error. Release it while the context exists.
     let _ = ctx.with(|ctx| -> anyhow::Result<()> {
         let _ = ctx.eval::<(), _>(
-            "try { delete globalThis.__noc_module_promise__; } catch (e) {}",
+            "try { delete globalThis.__noc_module_promise__; delete globalThis.__noc_pending_modules__; } catch (e) {}",
         );
         Ok(())
     });
@@ -6864,5 +7214,121 @@ mod callee_tests {
             extract_callee_from_source("a[b]();", "    at <eval> (eval_script:1:2)"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::NocCookieStore;
+    use url::Url;
+
+    #[test]
+    fn document_cookie_visiblity_attributes_and_matching() {
+        let store = NocCookieStore::default();
+        let http = Url::parse("http://example.com/app/page").expect("http url");
+        let https = Url::parse("https://example.com/app/page").expect("https url");
+
+        store.add_cookie_str("plain=1; Path=/", &http);
+        store.add_cookie_str("secret=1; Path=/; HttpOnly", &http);
+        store.add_cookie_str("secure=1; Path=/; Secure", &http);
+        store.add_cookie_str("scoped=1; Path=/other", &http);
+        store.add_cookie_str("dom=1; Path=/; Domain=example.com", &http);
+
+        let js = store.document_cookie(&http);
+        assert!(js.contains("plain=1"), "{js}");
+        assert!(js.contains("dom=1"), "{js}");
+        // HttpOnly is invisible to document.cookie but still sent on requests.
+        assert!(!js.contains("secret=1"), "{js}");
+        // Secure cookies are invisible and not sent over public HTTP.
+        assert!(!js.contains("secure=1"), "{js}");
+        // Path matching.
+        assert!(!js.contains("scoped=1"), "{js}");
+
+        let request = store.request_cookie_header(&http).expect("request header");
+        assert!(request.contains("plain=1"), "{request}");
+        assert!(request.contains("secret=1"), "{request}");
+        assert!(!request.contains("secure=1"), "{request}");
+
+        // HTTPS exposes and sends the Secure cookie.
+        let https_js = store.document_cookie(&https);
+        assert!(https_js.contains("secure=1"), "{https_js}");
+        let https_request = store.request_cookie_header(&https).expect("https header");
+        assert!(https_request.contains("secure=1"), "{https_request}");
+
+        // Path-scoped cookie becomes visible on its own path.
+        let scoped_url = Url::parse("http://example.com/other/page").expect("scoped url");
+        assert!(store.document_cookie(&scoped_url).contains("scoped=1"));
+
+        // Domain-scoped cookies do not leak to other hosts.
+        let other = Url::parse("http://other.test/").expect("other url");
+        assert!(!store.document_cookie(&other).contains("dom=1"));
+
+        // Max-Age=0 deletes.
+        store.add_cookie_str("gone=1; Path=/", &http);
+        assert!(store.document_cookie(&http).contains("gone=1"));
+        store.add_cookie_str("gone=; Path=/; Max-Age=0", &http);
+        assert!(!store.document_cookie(&http).contains("gone="), "{}", store.document_cookie(&http));
+    }
+
+    #[test]
+    fn samesite_cookies_remain_visible_same_origin() {
+        let store = NocCookieStore::default();
+        let url = Url::parse("https://example.com/").expect("url");
+        store.add_cookie_str("ss=strict; Path=/; SameSite=Strict", &url);
+        assert!(store.document_cookie(&url).contains("ss=strict"));
+        assert!(store
+            .request_cookie_header(&url)
+            .expect("header")
+            .contains("ss=strict"));
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::StorageStore;
+
+    #[test]
+    fn origin_separation_and_clear_are_exact() {
+        let mut store = StorageStore::default();
+        assert!(store.set("https://a.test", "k", "a".to_string()));
+        assert!(store.set("https://b.test", "k", "b".to_string()));
+        assert_eq!(store.get("https://a.test", "k").map(String::as_str), Some("a"));
+        assert_eq!(store.get("https://b.test", "k").map(String::as_str), Some("b"));
+
+        let mut keys = store.keys("https://a.test");
+        keys.sort();
+        assert_eq!(keys, vec!["k".to_string()]);
+
+        store.clear("https://a.test");
+        assert!(store.get("https://a.test", "k").is_none());
+        assert_eq!(store.get("https://b.test", "k").map(String::as_str), Some("b"));
+    }
+
+    #[test]
+    fn replacement_remove_and_quotas_reclaim_bytes() {
+        let mut store = StorageStore::default();
+        let origin = "https://quota.test";
+        assert!(store.set(origin, "k", "12345".to_string()));
+        // Replacing a smaller value keeps quota accounting consistent.
+        assert!(store.set(origin, "k", "x".to_string()));
+        assert!(store.set(origin, "k2", "yy".to_string()));
+        store.remove(origin, "k");
+        assert!(store.get(origin, "k").is_none());
+        assert_eq!(store.total_bytes, origin.len() + "k2".len() + 2);
+
+        // A single item above the 1 MiB item quota is rejected atomically.
+        let big = "x".repeat(2 * 1024 * 1024);
+        assert!(!store.set(origin, "too-big", big));
+        assert!(store.get(origin, "too-big").is_none());
+
+        // The 5 MiB per-origin quota accepts five ~900 KiB items, not six.
+        let mut accepted = 0;
+        for i in 0..6 {
+            let value = "y".repeat(900 * 1024);
+            if store.set(origin, &format!("f{i}"), value) {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 5, "per-origin quota was not enforced");
     }
 }

@@ -12,7 +12,8 @@ a single Rust binary with a text UI and hard, visible resource limits?
 
 ### Terminal UI (`noc`)
 
-- Loads one URL through the real async pipeline on a background thread.
+- Loads one URL through the real engine in an isolated page-worker process;
+  the TUI stays responsive if that worker crashes.
 - Numbered controls: links/buttons/inputs as `[n]`, checkboxes/radios as
   `[ ]`/`[x]`, text controls as `[value]`.
 - Keyboard focus, numbered jumps, activation, text input, form submission,
@@ -39,9 +40,14 @@ a single Rust binary with a text UI and hard, visible resource limits?
 - `Request`/`Response`/`Headers`, `URLSearchParams`, `ReadableStream`/
   `WritableStream`/`TransformStream`, and basic Shadow DOM
   (`attachShadow`/`ShadowRoot`/slots).
-- A shared HTTP cookie jar (`Set-Cookie` across pages and `fetch`),
-  origin-scoped persistent `localStorage`, viewport/screen/matchMedia
-  environment, and top-level-await async module handling.
+- A shared RFC 6265 cookie store (`Set-Cookie` across pages and `fetch`),
+  a script-visible `document.cookie` that hides `HttpOnly`, origin-scoped
+  quota-bounded `localStorage`, viewport/screen/matchMedia environment, and
+  top-level-await async module handling.
+- Native form POST submission (urlencoded, multipart, text/plain) with
+  redirects and HTTP error bodies.
+- **Process-isolated pages.** The TUI supervises a `noc --page-worker` child;
+  page crashes are recoverable and cannot take down the terminal.
 - A practical slice of Web APIs: URL, events, crypto (ECDSA P-256/SHA-256),
   storage, location/history, MutationObserver, TreeWalker/NodeIterator,
   Range/Selection, and more.
@@ -55,11 +61,15 @@ a single Rust binary with a text UI and hard, visible resource limits?
 - Unhandled promise rejections are logged; navigation drops the old page's
   timers and fetches with its context.
 - `NOC_TRACE_FETCH=1` logs outgoing `fetch` method/URL/status for debugging.
+- `NOC_TRACE_TIMING=1` profiles HTML parse, bootstrap, script/module fetch and
+  eval, settle, module wait, load, and render phases.
 
-ChatGPT's bundles now reach **application execution** rather than missing
-browser primitives: with a raised script budget the inline app module hits the
-time budget, and with the budget disabled it stays Loading beyond 25 s. That is
-progress, not parity: the target SPAs are still not functional end to end.
+ChatGPT's bundles now reach **application execution**, but a cold load is
+dominated by **serial module fetching** (~9.2 s for 37 modules) plus
+parse/eval (~20 s for the inline app module) on a debug build. With a 30 s
+budget it reaches `Done` yet still renders no app text and logs
+`cannot read property 'status' of undefined`. That is progress, not parity:
+the target SPAs are still not functional end to end.
 
 The full feature matrix and known gaps live in
 [`known_limitations.md`](known_limitations.md). The forward-looking
@@ -134,8 +144,10 @@ cargo clippy --all-targets
 
 The suite includes unit tests for the TUI/layout/input and integration tests
 that exercise the real engine against local bare-TCP mock servers (HTTP,
-streaming, modules, navigation, mutation records, fragments/templates,
-selection, wrapping, images, live CSS, teardown, and time budgets).
+streaming, modules, navigation, cookies, POST forms, storage quotas, mutation
+records, fragments/templates, selection, wrapping, images, live CSS, teardown,
+and time budgets). `tests/worker_test.rs` drives a real `noc --page-worker`
+child process over its JSON protocol.
 
 ## Project layout
 
@@ -148,6 +160,7 @@ src/bin/noc.rs             ratatui TUI: layout, wrapping, input, mouse, search,
 src/main.rs                one-shot CLI (noc-spike)
 examples/probe_sites.rs    real-site API probe
 tests/integration_test.rs  end-to-end engine tests
+tests/worker_test.rs       real child-process page-worker IPC tests
 docs/adr/                  architecture decision records
 known_limitations.md       tracked gaps and scope notes
 PERFORMANCE_BACKLOG.md     unimplemented performance work and tradeoffs
@@ -159,15 +172,20 @@ progress.md / handover.md  session log and engineering handover
 - **One engine, two front ends.** The TUI keeps a live QuickJS context alive
   between keypresses; the one-shot CLI uses the same parse/execute/settle
   pipeline.
-- **Visible limits over silent failure.** Heap, time, and module budgets return
-  explicit errors; malformed pages do not take the terminal with them.
+- **Process isolation.** The TUI is a supervisor; pages run in a
+  `noc --page-worker` child process behind line-delimited JSON. Memory is
+  capped with a Windows Job Object or Unix `RLIMIT_AS`, and engine budgets
+  remain the inner defense.
+- **Explicit limits over silent failure.** Heap, time, module, and storage
+  budgets return explicit errors; malformed pages do not take the terminal
+  with them.
 - **Text first.** The renderer intentionally produces readable text with
   semantic markers instead of attempting layout fidelity.
-- **Isolation is a future decision.** The recommended architecture is
-  process-per-page workers with page budgets as defense in depth; see the ADR.
 
 ## Status and license
 
-This is an experimental spike, not a production browser. It intentionally
-executes untrusted page code in-process today; do not treat it as a security
-boundary. No license has been chosen yet — add one before distributing.
+This is an experimental spike, not a production browser. Pages now run in a
+separate worker process, but there is **no OS sandbox** (no AppContainer,
+seccomp, or filesystem namespace): treat the worker boundary as crash
+containment, not a security boundary. No license has been chosen yet — add one
+before distributing.

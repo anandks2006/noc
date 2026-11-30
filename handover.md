@@ -23,9 +23,10 @@ noc/
 │   ├── probe_sites.rs        # Real-site probe → missing_apis.md
 │   └── qjs_parse.rs          # Minimal QuickJS parse-check repro harness
 ├── tests/
-│   └── integration_test.rs   # 97 cargo-test integration tests (bare TcpListener mock servers)
+│   ├── integration_test.rs   # 105 cargo-test integration tests (bare TcpListener mock servers)
+│   └── worker_test.rs        # 2 real child-process IPC tests for `noc --page-worker`
 ├── docs/adr/
-│   └── 0001-page-isolation.md # Security architecture ADR (process-per-page recommended)
+│   └── 0001-page-isolation.md # Security architecture ADR (process-per-page, accepted + implemented)
 ├── missing_apis.md           # Latest 8-site probe output
 ├── known_limitations.md      # Tracked skipped/incomplete behaviour (MO-1..MO-7, etc.)
 ├── PERFORMANCE_BACKLOG.md    # Unimplemented performance work + tradeoffs/decisions
@@ -142,9 +143,19 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   Resize rebuilds the wrapping layout.
 - `<img>` renders `[image: alt]` (or `[image]` when alt is empty), including
   inside image-only links.
+- **Page isolation:** `noc` spawns `noc --page-worker <url>`; the TUI parent
+  exchanges line-delimited JSON `Command`/`UiEvent` values with the child over
+  stdin/stdout. Worker stderr is diagnostics only. A worker crash is a
+  recoverable error; `r` reloads. Windows uses a Job Object with
+  `NOC_WORKER_MEMORY_MB` (default 3072, `0` disables) and kill-on-close; Unix
+  uses `RLIMIT_AS` plus opt-in `NOC_WORKER_CPU_SECONDS`. The engine runs on a
+  large-stack worker thread.
 - Script budget: `NOC_SCRIPT_BUDGET_MS` (default 3000, `0` disables) interrupts
   tight synchronous code as a recoverable `page unresponsive` error; blocking
   module downloads are added back to the budget.
+- Module readiness: `load` waits for async module evaluation promises, bounded
+  by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
+  deadline expiry are recorded in `__noc_errors__`; neither hangs the page.
 - Unhandled promise rejections are logged: `[js unhandled rejection] ...`.
   Navigation drops the old page's timers/promises/fetches with its context;
   a test verifies an old-page timer cannot fire after navigation.
@@ -173,18 +184,32 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
 - Page/script/module fetches share one process-wide blocking HTTP client, so
   TLS sessions and connections are reused across navigations and Back. The
   async `fetch()` client remains per-pipeline for runtime isolation.
-- Still scoped: contenteditable/edit, POST sending, hash-route links, native
-  select dropdowns, mouse input. See `known_limitations.md`.
-- Tests: 24 TUI tests (`TestBackend`), 4 `interactive` lib tests, and real ANSI
-  captures for TodoMVC add/complete/delete and scrolling.
+- **Cookies:** a custom RFC 6265 store (`cookie_store` crate) backs all
+  requests and `document.cookie`. `document.cookie` shows eligible server
+  cookies and hides `HttpOnly`; Path/Domain/Secure/SameSite/expiry/deletion and
+  redirect `Set-Cookie` are covered by tests. `NOC_TRACE_COOKIES=1` logs
+  store/read decisions.
+- **Storage:** `localStorage` is origin-scoped, process-wide, and bounded by
+  `NOC_STORAGE_ITEM_QUOTA_KB` (1024), `NOC_STORAGE_ORIGIN_QUOTA_MB` (5), and
+  `NOC_STORAGE_TOTAL_QUOTA_MB` (50). Over-quota writes throw
+  `QuotaExceededError`. No disk persistence yet.
+- **POST forms:** native submission with urlencoded, multipart, and text/plain
+  encodings; redirects are followed and 4xx/5xx bodies are rendered.
+- Still scoped: contenteditable/edit, hash-route links, native select
+  dropdowns, Workers/WebSocket, CORS. See `known_limitations.md`.
+- Tests: 24 TUI tests (`TestBackend`), 17 lib tests (including cookie/storage),
+  105 integration tests, and 2 worker-process tests.
+- `NOC_TRACE_TIMING=1` logs parse/script/settle/module/load/render phases plus
+  per-module fetch and per-script eval times.
 
 ### Security architecture
 
 `docs/adr/0001-page-isolation.md` compares page-level budgets, process-per-page
-isolation, and WASM-sandboxed JS. Recommendation: **process-per-page** workers
-(self-spawned from the same binary) with page budgets as defense-in-depth;
-staged worker split → OS confinement → network/file policy. Not implemented
-yet.
+isolation, and WASM-sandboxed JS. The decision is **process-per-page** workers,
+now implemented: the TUI is a supervisor and pages run in
+`noc --page-worker`. Page budgets remain defense-in-depth. OS sandboxing
+(AppContainer/seccomp/namespaces), binary IPC framing, and multi-page/tab
+workers are still future work.
 
 ---
 
@@ -273,8 +298,8 @@ Single-threaded, non-blocking Tokio `current_thread` event loop in Rust (`src/li
 | `TextDecoder` | ✅ UTF-8 | `new TextDecoder(encoding).decode(buffer)`; accepts ArrayBuffer/typed arrays/DataView/array-likes/strings; other encodings throw `RangeError` |
 | `TextEncoder` | ✅ UTF-8 | `.encode(str)` → `Uint8Array`; `.encodeInto(str, dest)` |
 | `Intl` | ✅ minimal | `Collator`, `NumberFormat`, `DateTimeFormat`, `PluralRules`; English-centric, **not ICU-correct** |
-| `localStorage` / `sessionStorage` | ? origin-scoped / per page | `localStorage` persists across page loads in one process (origin-scoped native store); `sessionStorage` remains per page |
-| `document.cookie` | ? JS view + HTTP jar | getter/setter with `expires`/`max-age`; writes also populate the shared HTTP cookie jar. The JS getter only shows JS-set cookies, not server HttpOnly cookies |
+| `localStorage` / `sessionStorage` | ? origin-scoped / per page | `localStorage` persists across page loads in one worker process (origin-scoped, quota-bounded native store); `sessionStorage` remains per page |
+| `document.cookie` | ? shared RFC 6265 store | Eligible server cookies are visible; `HttpOnly` ones are hidden from script but still sent. Path/Domain/Secure/SameSite/expiry honored |
 | `AbortController` / `AbortSignal` | ✅ minimal | abort/reason/listeners/`throwIfAborted`/`timeout`/`any` |
 | `structuredClone` | ✅ basic | objects/arrays/Date/RegExp/Map/Set/typed arrays/cycles |
 | `crypto.subtle` | ✅ ECDSA P-256 + SHA-256 | `generateKey`/`sign`/`verify`/`digest` backed by Rust `p256`/`sha2`; `CryptoKey` is an opaque Rust-registry handle; `exportKey` refuses non-extractable keys |
@@ -370,7 +395,7 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 - `Blob` and `File` are implemented as leaf stubs (`Blob`: `size`/`type`/`text()`/`arrayBuffer()`; `File`: `name`/`lastModified` on top of Blob). `NodeFilter`, `createTreeWalker`, and `createNodeIterator` are implemented; filtered traversal caveats are tracked in `known_limitations.md`.
 - `document.currentScript` returns the executing `<script>` during synchronous execution and `null` afterward. `classList.replace` and `performance.mark` returning an entry with `startTime` are implemented; `performance.timing` is a static zero object (PERF-3).
 - `TextDecoderStream` / BYOB readers and binary-fidelity fetch bodies are not implemented. `TextDecoder` is UTF-8 only and non-streaming; other encodings throw.
-- `Intl` is intentionally minimal and English-centric, not full ICU. `sessionStorage` is per page; `localStorage` persists by origin. The JS `document.cookie` getter does not expose server HttpOnly cookies.
+- `Intl` is intentionally minimal and English-centric, not full ICU. `sessionStorage` is per page; `localStorage` persists by origin within a worker process and is quota-bounded. The JS `document.cookie` getter exposes eligible non-HttpOnly server cookies and hides HttpOnly ones.
 - WebCrypto scope is ECDSA P-256 + SHA-256 only; `exportKey` is a non-extractable refusal + `NotSupportedError` stub. `crypto.subtle` does not implement RSA/AES/ECDH/HMAC, key import, or raw/JWK export.
 - Event dispatch is bubble-phase only (no capture). Navigation re-fetch is same-process and capped at 5 hops; there is no back/forward history, popstate, or bfcache.
 - `Intl.*.supportedLocalesOf` is installed globally and backed by a depth-8 guarded helper; a self-referential input throws a catchable `Intl.*.supportedLocalesOf recursion depth exceeded` Error. The original real-bundle recursion was not reproduced in isolation, but the guard is permanent and the react-intl blocker is cleared.
@@ -411,7 +436,7 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 
 ```powershell
 cd c:\Users\Anand\Desktop\noc
-cargo test                              # 11 lib + 24 noc bin + 97 integration tests
+cargo test                              # 17 lib + 24 noc bin + 105 integration + 2 worker tests
 cargo run --bin noc -- https://todomvc.com/examples/react/dist/   # interactive TUI
 cargo run --bin noc -- --demo https://todomvc.com/examples/react/dist/  # scripted smoke test
 cargo run --example probe_sites         # regenerate missing_apis.md (default budget)

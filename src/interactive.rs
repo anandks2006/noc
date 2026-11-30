@@ -6,6 +6,7 @@
 //! loop that keeps the page context alive between keypresses.
 
 use std::cell::RefCell;
+use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ pub struct Snapshot {
     pub elements: Vec<ElementInfo>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
     Focus(usize),
     Click(usize),
@@ -59,7 +60,7 @@ pub enum Command {
     Quit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UiEvent {
     /// Static content is available before slow timers/modules settle.
     Preview { url: String, snapshot: Snapshot },
@@ -73,23 +74,110 @@ pub enum UiEvent {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FormField {
+    pub name: String,
+    pub value: String,
+}
+
+/// A native form submission extracted from the page's DOM.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FormRequest {
+    pub method: String,
+    pub action: String,
+    #[serde(default)]
+    pub enctype: String,
+    #[serde(default)]
+    pub fields: Vec<FormField>,
+}
+
 #[derive(Deserialize)]
 struct CommandResult {
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    request: Option<FormRequest>,
 }
 
-fn fetch_text(url: &str) -> Result<String> {
-    if let Some(path) = url.strip_prefix("file://") {
-        return Ok(std::fs::read_to_string(path)?);
+/// Encode submitted fields according to the form's `enctype`.
+fn encode_form_body(request: &FormRequest) -> (String, Vec<u8>) {
+    let enctype = request.enctype.to_ascii_lowercase();
+    if enctype.starts_with("multipart/form-data") {
+        let boundary = format!(
+            "----nocform{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let mut body = Vec::new();
+        for field in &request.fields {
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                    field.name.replace('"', "%22")
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(field.value.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        (format!("multipart/form-data; boundary={boundary}"), body)
+    } else if enctype.starts_with("text/plain") {
+        let mut body = String::new();
+        for field in &request.fields {
+            body.push_str(&field.name);
+            body.push('=');
+            body.push_str(&field.value);
+            body.push_str("\r\n");
+        }
+        ("text/plain".to_string(), body.into_bytes())
+    } else {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for field in &request.fields {
+            serializer.append_pair(&field.name, &field.value);
+        }
+        (
+            "application/x-www-form-urlencoded".to_string(),
+            serializer.finish().into_bytes(),
+        )
     }
-    let resp = crate::shared_blocking_client().get(url).send()?;
+}
+
+/// Fetch a document with GET, or replay a native form POST. Returns the final
+/// URL (after redirects) and the body. HTTP error bodies are returned, as a
+/// browser would render them; only transport failures abort the session.
+fn fetch_document(url: &str, post: Option<&FormRequest>) -> Result<(String, String)> {
+    if post.is_none() {
+        if let Some(path) = url.strip_prefix("file://") {
+            return Ok((url.to_string(), std::fs::read_to_string(path)?));
+        }
+    }
+    let client = crate::shared_blocking_client();
+    let request = match post {
+        Some(post) => {
+            let (content_type, body) = encode_form_body(post);
+            client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, content_type)
+                .body(body)
+        }
+        None => client.get(url),
+    };
+    let resp = request.send()?;
     let status = resp.status();
+    let final_url = resp.url().to_string();
     let body = resp.text()?;
     if !status.is_success() {
-        return Err(anyhow!("HTTP {} for {}", status.as_u16(), url));
+        eprintln!(
+            "[noc-session] HTTP {} for {} (rendering error body)",
+            status.as_u16(),
+            final_url
+        );
     }
-    Ok(body)
+    Ok((final_url, body))
 }
 
 fn snapshot(ctx: &Ctx<'_>) -> Result<Snapshot> {
@@ -104,7 +192,7 @@ fn snapshot(ctx: &Ctx<'_>) -> Result<Snapshot> {
     serde_json::from_str(&raw).context("parse interactive snapshot")
 }
 
-fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<Option<String>> {
+fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<(Option<String>, Option<FormRequest>)> {
     let code = match command {
         Command::Focus(i) => format!("__interactive_focus__({i})"),
         Command::Click(i) => format!("__interactive_click__({i})"),
@@ -116,8 +204,8 @@ fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<Option<String>> {
             submit
         ),
         Command::Submit(i) => format!("__interactive_submit__({i})"),
-        Command::Navigate(_) => return Ok(None),
-        Command::Quit => return Ok(None),
+        Command::Navigate(_) => return Ok((None, None)),
+        Command::Quit => return Ok((None, None)),
     };
     let guard = crate::ScriptBudgetGuard::arm();
     let result = ctx.eval::<String, _>(code);
@@ -135,8 +223,23 @@ fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<Option<String>> {
         return Err(crate::page_unresponsive_error("command microtask"));
     }
     Ok(serde_json::from_str::<CommandResult>(&raw)
-        .ok()
-        .and_then(|r| r.summary))
+        .map(|r| (r.summary, r.request))
+        .unwrap_or((None, None)))
+}
+
+fn resolve_form_action(base: &str, action: &str) -> String {
+    let action = action.trim();
+    if action.is_empty() {
+        return base.to_string();
+    }
+    match url::Url::parse(base).ok().and_then(|base| base.join(action).ok()) {
+        Some(mut url) => {
+            // Form submissions never carry a fragment to the server.
+            url.set_fragment(None);
+            url.to_string()
+        }
+        None => action.to_string(),
+    }
 }
 
 struct SessionDriver<'a> {
@@ -147,6 +250,8 @@ struct SessionDriver<'a> {
     last_version: u64,
     /// Throttles background redraws so animation loops cannot saturate the UI.
     last_push: Instant,
+    /// Native POST captured from the page, consumed by `run_session`.
+    pending_post: Option<FormRequest>,
 }
 
 /// Background updates are coalesced to at most one snapshot per this window.
@@ -200,9 +305,21 @@ impl InteractiveDriver for SessionDriver<'_> {
                 }
                 Ok(command) => {
                     let is_focus = matches!(&command, Command::Focus(_));
-                    let summary = run_command(ctx, command)?;
+                    let (summary, request) = run_command(ctx, command)?;
                     if is_focus {
                         continue;
+                    }
+                    if let Some(request) = request {
+                        if !request.method.eq_ignore_ascii_case("GET") {
+                            let action = resolve_form_action(&self.url, &request.action);
+                            *navigation.borrow_mut() = Some(action.clone());
+                            self.pending_post = Some(FormRequest {
+                                action: action.clone(),
+                                ..request
+                            });
+                            let _ = self.tx.send(UiEvent::Navigating(action));
+                            return Ok(());
+                        }
                     }
                     pump()?;
                     if let Some(next) = navigation.borrow().clone() {
@@ -262,22 +379,27 @@ impl InteractiveDriver for SessionDriver<'_> {
 /// on a large-stack thread.
 pub fn run_session(start_url: String, rx: Receiver<Command>, tx: Sender<UiEvent>) {
     let mut current = start_url;
+    let mut pending_post: Option<FormRequest> = None;
     loop {
-        let html = match fetch_text(&current) {
-            Ok(html) => html,
+        let (final_url, html) = match fetch_document(&current, pending_post.as_ref()) {
+            Ok(page) => page,
             Err(e) => {
                 let _ = tx.send(UiEvent::Error(crate::describe_pipeline_error(&e)));
                 return;
             }
         };
+        current = final_url;
         let mut driver = SessionDriver {
             url: current.clone(),
             rx: &rx,
             tx: &tx,
             last_version: 0,
             last_push: Instant::now(),
+            pending_post: None,
         };
-        match crate::run_interactive_page(&html, &current, &mut driver, INTERACTIVE_JS) {
+        let outcome = crate::run_interactive_page(&html, &current, &mut driver, INTERACTIVE_JS);
+        pending_post = driver.pending_post.take();
+        match outcome {
             Ok(Some(next)) => current = next,
             Ok(None) => return,
             Err(e) => {
@@ -288,7 +410,125 @@ pub fn run_session(start_url: String, rx: Receiver<Command>, tx: Sender<UiEvent>
     }
 }
 
+/// Entry point for `noc --page-worker <url>`.
+///
+/// The child process runs the whole page engine. It reads line-delimited JSON
+/// [`Command`] values on stdin and writes line-delimited JSON [`UiEvent`]
+/// values on stdout; all diagnostic logging stays on stderr so it can never
+/// corrupt the protocol. When stdin closes (parent died), it asks the session
+/// to quit so an orphaned worker cannot linger on Unix.
+pub fn run_page_worker(start_url: String) {
+    apply_worker_limits();
+
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
+    let (evt_tx, evt_rx) = std::sync::mpsc::channel::<UiEvent>();
+
+    // stdout is reserved for protocol messages.
+    let writer = std::thread::Builder::new()
+        .name("noc-worker-out".to_string())
+        .spawn(move || {
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            for event in evt_rx {
+                match serde_json::to_string(&event) {
+                    Ok(line) => {
+                        if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => eprintln!("[noc-worker] encode event: {e}"),
+                }
+            }
+        });
+
+    let _reader = std::thread::Builder::new()
+        .name("noc-worker-in".to_string())
+        .spawn(move || {
+            use std::io::BufRead as _;
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let text = line.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<Command>(text) {
+                            Ok(Command::Quit) => {
+                                let _ = cmd_tx.send(Command::Quit);
+                                break;
+                            }
+                            Ok(command) => {
+                                if cmd_tx.send(command).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => eprintln!("[noc-worker] bad command: {e}"),
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[noc-worker] stdin: {e}");
+                        break;
+                    }
+                }
+            }
+            // EOF means the parent is gone or stopping: do not outlive it.
+            let _ = cmd_tx.send(Command::Quit);
+        });
+
+    run_session(start_url, cmd_rx, evt_tx);
+    eprintln!("[noc-worker] session finished");
+    if let Ok(writer) = writer {
+        let _ = writer.join();
+    }
+    eprintln!("[noc-worker] output flushed");
+}
+
+/// Worker-side resource limits, applied before the engine starts.
+///
+/// These are containment, not the JS heap budget. `NOC_WORKER_MEMORY_MB`
+/// bounds address space on Unix (`0` disables); on Windows the parent sets the
+/// same cap through a job object. `NOC_WORKER_CPU_SECONDS` optionally caps
+/// cumulative CPU time on Unix.
+fn apply_worker_limits() {
+    #[cfg(unix)]
+    unsafe {
+        let memory_mb = std::env::var("NOC_WORKER_MEMORY_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(3072);
+        if memory_mb > 0 {
+            let bytes = memory_mb.saturating_mul(1024 * 1024) as libc::rlim_t;
+            let limit = libc::rlimit {
+                rlim_cur: bytes,
+                rlim_max: bytes,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                eprintln!("[noc-worker] could not set RLIMIT_AS");
+            }
+        }
+        if let Some(seconds) = std::env::var("NOC_WORKER_CPU_SECONDS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+        {
+            let limit = libc::rlimit {
+                rlim_cur: seconds as libc::rlim_t,
+                rlim_max: (seconds + 1) as libc::rlim_t,
+            };
+            if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
+                eprintln!("[noc-worker] could not set RLIMIT_CPU");
+            }
+        }
+    }
+}
+
 const INTERACTIVE_JS: &str = r##"
+
 var __interactive_elements__ = [];
 
 function __ix_label__(el) {
@@ -549,9 +789,13 @@ function __ix_submit_form__(form, activator) {
     form.dispatchEvent(ev);
     if (ev.defaultPrevented) return { summary: 'submit prevented' };
     var method = String(form.getAttribute('method') || 'GET').toUpperCase();
+    // HTML forms only support GET and POST; anything else behaves as GET.
+    if (method !== 'POST') method = 'GET';
     var action = form.getAttribute('action') || location.href;
+    var enctype = String(form.getAttribute('enctype') || 'application/x-www-form-urlencoded').toLowerCase();
     var controls = __ix_form_controls__(form);
     var pairs = [];
+    var fields = [];
     for (var i = 0; i < controls.length; i++) {
         var c = controls[i];
         var t = c.type || '';
@@ -561,9 +805,10 @@ function __ix_submit_form__(form, activator) {
         var v = c.value === undefined || c.value === null ? '' : String(c.value);
         if ((t === 'checkbox' || t === 'radio') && v === '') v = 'on';
         pairs.push(__ix_form_encode__(c.name) + '=' + __ix_form_encode__(v));
+        fields.push({ name: c.name, value: v });
     }
     var body = pairs.join('&');
-    var request = { method: method, action: action, body: body };
+    var request = { method: method, action: action, enctype: enctype, fields: fields };
     if (method === 'GET') {
         var target = action;
         if (body) target += (target.indexOf('?') >= 0 ? '&' : '?') + body;
@@ -673,10 +918,12 @@ mod tests {
     use std::thread;
 
     struct TestDriver {
+        url: String,
         commands: Vec<Command>,
         snapshots: Vec<Snapshot>,
         summaries: Vec<Option<String>>,
         navigation: Option<String>,
+        pending_post: Option<FormRequest>,
     }
 
     impl InteractiveDriver for TestDriver {
@@ -688,7 +935,20 @@ mod tests {
         ) -> Result<()> {
             self.snapshots.push(snapshot(ctx)?);
             for command in self.commands.drain(..) {
-                let summary = run_command(ctx, command)?;
+                let (summary, request) = run_command(ctx, command)?;
+                if let Some(request) = request {
+                    if !request.method.eq_ignore_ascii_case("GET") {
+                        let action = resolve_form_action(&self.url, &request.action);
+                        *navigation.borrow_mut() = Some(action.clone());
+                        self.pending_post = Some(FormRequest {
+                            action: action.clone(),
+                            ..request
+                        });
+                        self.navigation = Some(action);
+                        self.summaries.push(summary);
+                        break;
+                    }
+                }
                 pump()?;
                 self.snapshots.push(snapshot(ctx)?);
                 self.summaries.push(summary);
@@ -707,10 +967,12 @@ mod tests {
             .stack_size(crate::PIPELINE_THREAD_STACK_SIZE)
             .spawn(move || {
                 let mut driver = TestDriver {
+                    url: "https://example.test/".to_string(),
                     commands,
                     snapshots: Vec::new(),
                     summaries: Vec::new(),
                     navigation: None,
+                    pending_post: None,
                 };
                 crate::run_interactive_page(
                     html,
@@ -863,5 +1125,80 @@ mod tests {
         assert_eq!(el.selected_index, 1);
         assert_eq!(el.value, "b");
     }
-}
 
+    #[test]
+    fn form_post_submission_captures_a_native_request() {
+        let driver = run_test_page(
+            r#"<html><body>
+<form id="f" action="/save" method="post">
+  <input name="title" value="Hello World">
+  <input type="checkbox" name="done" checked>
+  <input type="checkbox" name="skip">
+  <button type="submit">Save</button>
+</form>
+</body></html>"#,
+            {
+                Vec::new()
+            },
+        );
+        let button = find(&driver.snapshots[0], "button", "");
+        let driver = run_test_page(
+            r#"<html><body>
+<form id="f" action="/save" method="post">
+  <input name="title" value="Hello World">
+  <input type="checkbox" name="done" checked>
+  <input type="checkbox" name="skip">
+  <button type="submit">Save</button>
+</form>
+</body></html>"#,
+            vec![Command::Click(button.index)],
+        );
+        assert_eq!(driver.navigation.as_deref(), Some("https://example.test/save"));
+        let post = driver.pending_post.expect("POST request captured");
+        assert_eq!(post.method, "POST");
+        assert_eq!(post.action, "https://example.test/save");
+        assert_eq!(post.enctype, "application/x-www-form-urlencoded");
+        assert_eq!(
+            post.fields,
+            vec![
+                FormField { name: "title".to_string(), value: "Hello World".to_string() },
+                FormField { name: "done".to_string(), value: "on".to_string() },
+            ]
+        );
+    }
+
+    #[test]
+    fn form_body_encoding_honors_enctype() {
+        let fields = vec![
+            FormField { name: "a b".to_string(), value: "1&2".to_string() },
+            FormField { name: "flag".to_string(), value: "".to_string() },
+        ];
+        let urlencoded = FormRequest {
+            method: "POST".to_string(),
+            action: "https://example.test/".to_string(),
+            enctype: "application/x-www-form-urlencoded".to_string(),
+            fields: fields.clone(),
+        };
+        let (ctype, body) = encode_form_body(&urlencoded);
+        assert_eq!(ctype, "application/x-www-form-urlencoded");
+        assert_eq!(String::from_utf8(body).unwrap(), "a+b=1%262&flag=");
+
+        let multipart = FormRequest {
+            enctype: "multipart/form-data".to_string(),
+            ..urlencoded.clone()
+        };
+        let (ctype, body) = encode_form_body(&multipart);
+        assert!(ctype.starts_with("multipart/form-data; boundary="), "{ctype}");
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("Content-Disposition: form-data; name=\"a b\""), "{text}");
+        assert!(text.contains("1&2"), "{text}");
+
+        let plain = FormRequest {
+            enctype: "text/plain".to_string(),
+            ..urlencoded
+        };
+        let (ctype, body) = encode_form_body(&plain);
+        assert_eq!(ctype, "text/plain");
+        assert_eq!(String::from_utf8(body).unwrap(), "a b=1&2\r\nflag=\r\n");
+    }
+}

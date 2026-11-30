@@ -18,6 +18,25 @@ fn t0() -> Instant {
     *T0.get_or_init(Instant::now)
 }
 
+/// Read one HTTP request head. A single `read` can return a partial request,
+/// so header-based assertions must wait for the blank line.
+fn read_http_headers(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if data.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&data).to_string()
+}
+
 fn timed<F: FnOnce()>(name: &str, f: F) {
     let start = Instant::now();
     println!(
@@ -2607,7 +2626,7 @@ fn test_fetch_post_headers_body_and_response_headers() {
 
 #[test]
 fn test_fetch_cookie_jar_persists_set_cookie() {
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cookie server");
     let addr = listener.local_addr().expect("local_addr");
@@ -2624,9 +2643,7 @@ fn test_fetch_cookie_jar_persists_set_cookie() {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut buf = [0u8; 8192];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let request = read_http_headers(&mut stream);
             let path = request
                 .lines()
                 .next()
@@ -2646,7 +2663,7 @@ fn test_fetch_cookie_jar_persists_set_cookie() {
             } else {
                 let has_cookie = request
                     .to_lowercase()
-                    .contains("cookie: noc_test_cookie=abc123");
+                    .contains("noc_test_cookie=abc123");
                 let body = if has_cookie { "cookie=yes" } else { "cookie=no" };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2733,7 +2750,7 @@ fn test_local_storage_persists_across_page_loads() {
 
 #[test]
 fn test_document_cookie_write_reaches_fetch_cookie_jar() {
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind js cookie server");
     let addr = listener.local_addr().expect("local_addr");
@@ -2748,9 +2765,7 @@ fn test_document_cookie_write_reaches_fetch_cookie_jar() {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let request = read_http_headers(&mut stream);
             let path = request
                 .lines()
                 .next()
@@ -2801,4 +2816,521 @@ fn test_never_resolving_top_level_await_teardown() {
 </script></body></html>"#;
     let output = noc_spike::run_pipeline(html).expect("pipeline failed");
     assert_eq!(output, "");
+}
+
+#[test]
+fn test_page_load_waits_for_top_level_await_module() {
+    let html = r#"<html><body><script>
+  window.__order = [];
+  window.addEventListener('load', function () {
+    document.body.innerText = 'order:' + window.__order.join(',');
+  });
+</script><script type="module">
+  window.__order.push('module-start');
+  await new Promise(function (resolve) { setTimeout(resolve, 25); });
+  window.__order.push('module-done');
+</script></body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    // `load` must not fire until the async module settled.
+    assert_eq!(output, "order:module-start,module-done");
+}
+
+#[test]
+fn test_rejected_module_does_not_block_page_load() {
+    let html = r#"<html><body><script>
+  window.addEventListener('load', function () {
+    document.body.innerText = 'loaded errors:' + __noc_errors__.length;
+  });
+</script><script type="module">
+  await Promise.resolve();
+  throw new Error('module-boom');
+</script></body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "loaded errors:1");
+}
+
+#[test]
+fn test_never_resolving_module_reaches_load_after_deadline() {
+    let started = std::time::Instant::now();
+    let html = r#"<html><body><script>
+  window.addEventListener('load', function () {
+    document.body.innerText = 'loaded after deadline';
+  });
+</script><script type="module">
+  await new Promise(function () {});
+</script></body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "loaded after deadline");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "module deadline was not honored"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "module deadline took too long"
+    );
+}
+
+#[test]
+fn test_interactive_ready_waits_for_async_module() {
+    use noc_spike::{run_interactive_page, InteractiveDriver};
+    use rquickjs::Ctx;
+
+    struct ModuleDriver {
+        pending_at_ready: i32,
+        order: String,
+        load_fired: bool,
+    }
+
+    impl InteractiveDriver for ModuleDriver {
+        fn on_ready(
+            &mut self,
+            ctx: &Ctx<'_>,
+            _navigation: &std::rc::Rc<std::cell::RefCell<Option<String>>>,
+            _pump: &mut dyn FnMut() -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            self.pending_at_ready = ctx.eval("__noc_pending_module_count__()")?;
+            self.order = ctx.eval("window.__order.join(',')")?;
+            self.load_fired = ctx.eval("!!window.__load_fired__")?;
+            Ok(())
+        }
+    }
+
+    let html = r#"<html><body><script>
+  window.__order = [];
+  window.addEventListener('load', function () {
+    window.__load_fired__ = true;
+    window.__order.push('load');
+  });
+</script><script type="module">
+  window.__order.push('module-start');
+  await new Promise(function (resolve) { setTimeout(resolve, 30); });
+  window.__order.push('module-done');
+</script></body></html>"#;
+    let (pending, order, load_fired) = std::thread::Builder::new()
+        .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || {
+            let mut driver = ModuleDriver {
+                pending_at_ready: -1,
+                order: String::new(),
+                load_fired: false,
+            };
+            let nav = run_interactive_page(html, "https://example.test/", &mut driver, "")
+                .expect("interactive page");
+            assert!(nav.is_none());
+            (driver.pending_at_ready, driver.order, driver.load_fired)
+        })
+        .expect("spawn pipeline thread")
+        .join()
+        .expect("pipeline thread");
+
+    assert_eq!(pending, 0, "on_ready must see settled module promises");
+    assert_eq!(order, "module-start,module-done,load");
+    assert!(load_fired, "load must fire before interactive readiness");
+}
+
+#[test]
+fn test_cookie_model_matches_browser_visibility_rules() {
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cookie model server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let page_html = r#"<!DOCTYPE html><html><body><script>
+  document.cookie = 'noc_test_del=1; path=/';
+  var hadDelete = document.cookie.indexOf('noc_test_del=1') >= 0;
+  document.cookie = 'noc_test_del=; path=/; max-age=0';
+  var deleted = document.cookie.indexOf('noc_test_del=') < 0;
+  var js = document.cookie;
+  fetch('/echo').then(function (r) { return r.text(); }).then(function (http) {
+    document.body.innerText = 'js=' + js + '\nhttp=' + http
+      + '\nhadDelete=' + hadDelete + ' deleted=' + deleted;
+  });
+</script></body></html>"#;
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let request = read_http_headers(&mut stream);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+
+            if path == "/echo" {
+                let sent = request
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("cookie: ")
+                            .or_else(|| line.strip_prefix("Cookie: "))
+                    })
+                    .unwrap_or("");
+                let body = sent.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                continue;
+            }
+
+            if path == "/redirect" {
+                let response = "HTTP/1.1 302 Found\r\nSet-Cookie: noc_test_redirect=1; Path=/\r\nLocation: /page.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(response.as_bytes());
+                continue;
+            }
+
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/html\r\n\
+                 Set-Cookie: noc_test_plain=server; Path=/\r\n\
+                 Set-Cookie: noc_test_secret=hidden; Path=/; HttpOnly\r\n\
+                 Set-Cookie: noc_test_scoped=sub; Path=/sub\r\n\
+                 Set-Cookie: noc_test_secure=yes; Path=/; Secure\r\n\
+                 Set-Cookie: noc_test_samesite=strict; Path=/; SameSite=Strict\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                page_html.len(),
+                page_html
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
+        .expect("root page pipeline");
+    let js_line = output
+        .lines()
+        .find(|line| line.starts_with("js="))
+        .unwrap_or("");
+    // Non-HttpOnly server cookies are visible to scripts.
+    assert!(js_line.contains("noc_test_plain=server"), "{output}");
+    assert!(js_line.contains("noc_test_samesite=strict"), "{output}");
+    // HttpOnly cookies remain hidden from document.cookie.
+    assert!(!js_line.contains("noc_test_secret=hidden"), "{output}");
+    // Path scoping is enforced.
+    assert!(!js_line.contains("noc_test_scoped=sub"), "{output}");
+    // Loopback is a secure context (like localhost in browsers), so Secure
+    // cookies are visible and sent here. Public-host Secure behavior is covered
+    // by the `cookie_tests` unit test in src/lib.rs.
+    assert!(js_line.contains("noc_test_secure=yes"), "{output}");
+    // HTTP still sends HttpOnly cookies.
+    let http_line = output
+        .lines()
+        .find(|line| line.starts_with("http="))
+        .unwrap_or("");
+    assert!(http_line.contains("noc_test_secret=hidden"), "{output}");
+    assert!(http_line.contains("noc_test_secure=yes"), "{output}");
+    // Deletion through max-age=0 is reflected in document.cookie.
+    assert!(output.contains("hadDelete=true deleted=true"), "{output}");
+
+    // Path=/sub cookies only appear at /sub URLs.
+    let sub = noc_spike::run_pipeline_from_url(&format!("{base}/sub/page.html"))
+        .expect("sub page pipeline");
+    let sub_js = sub
+        .lines()
+        .find(|line| line.starts_with("js="))
+        .unwrap_or("");
+    assert!(sub_js.contains("noc_test_plain=server"), "{sub}");
+    assert!(sub_js.contains("noc_test_scoped=sub"), "{sub}");
+    assert!(!sub_js.contains("noc_test_secret=hidden"), "{sub}");
+    assert!(sub_js.contains("noc_test_secure=yes"), "{sub}");
+
+    // Cookies set on an intermediate redirect response are kept.
+    let redirected = noc_spike::run_pipeline_from_url(&format!("{base}/redirect"))
+        .expect("redirect page pipeline");
+    assert!(redirected.contains("noc_test_redirect=1"), "{redirected}");
+}
+
+#[test]
+fn test_native_post_form_submission_end_to_end() {
+    use noc_spike::interactive::{Command, UiEvent};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let header_end = data
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(data.len());
+        let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = data.get(header_end + 4..).unwrap_or(&[]).to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        (headers, body)
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind form server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_for_thread = Arc::clone(&log);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (headers, body) = read_http_request(&mut stream);
+            let path = headers
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            let method = headers
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().next())
+                .unwrap_or("GET")
+                .to_string();
+            let content_type = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-type")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            log_for_thread.lock().unwrap().push(format!(
+                "{}|{}|{}|{}",
+                path,
+                method,
+                content_type,
+                String::from_utf8_lossy(&body)
+            ));
+
+            let form_page = |action: &str, marker: &str| {
+                format!(
+                    "<!DOCTYPE html><html><body><p>{marker}</p>\
+                     <form action=\"{action}\" method=\"post\">\
+                     <input name=\"title\" value=\"Hello World\">\
+                     <input type=\"checkbox\" name=\"done\" checked>\
+                     <button type=\"submit\">Save</button>\
+                     </form></body></html>"
+                )
+            };
+
+            let (status, extra_headers, body) = match path.as_str() {
+                "/form-post" => ("200 OK", String::new(), form_page("/submit", "FORM_POST")),
+                "/form-redirect" => {
+                    ("200 OK", String::new(), form_page("/submit-redirect", "FORM_REDIRECT"))
+                }
+                "/form-error" => ("200 OK", String::new(), form_page("/submit-error", "FORM_ERROR")),
+                "/submit" => (
+                    "200 OK",
+                    String::new(),
+                    format!(
+                        "<div>POST_OK ctype={} body={}</div>",
+                        content_type,
+                        String::from_utf8_lossy(&body)
+                    ),
+                ),
+                "/submit-redirect" => (
+                    "303 See Other",
+                    "Location: /after-redirect\r\n".to_string(),
+                    String::new(),
+                ),
+                "/after-redirect" => (
+                    "200 OK",
+                    String::new(),
+                    "<div>AFTER_REDIRECT</div>".to_string(),
+                ),
+                "/submit-error" => (
+                    "500 Internal Server Error",
+                    String::new(),
+                    "<div>SERVER_ERROR_BODY</div>".to_string(),
+                ),
+                _ => ("404 Not Found", String::new(), "missing".to_string()),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    fn run_form_session(base: &str, path: &str, marker: &str, expected: &str) -> String {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+        let url = format!("{base}{path}");
+        let handle = std::thread::Builder::new()
+            .name("post-form-session".to_string())
+            .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+            .spawn(move || noc_spike::interactive::run_session(url, cmd_rx, evt_tx))
+            .expect("spawn session thread");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut submitted = false;
+        let text = loop {
+            match evt_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(UiEvent::Loaded { snapshot, .. }) | Ok(UiEvent::Updated { snapshot, .. }) => {
+                    if !submitted && snapshot.text.contains(marker) {
+                        let button = snapshot
+                            .elements
+                            .iter()
+                            .find(|element| element.tag == "button")
+                            .expect("submit button");
+                        cmd_tx.send(Command::Click(button.index)).expect("click");
+                        submitted = true;
+                    } else if submitted && snapshot.text.contains(expected) {
+                        break snapshot.text;
+                    }
+                }
+                Ok(UiEvent::Error(message)) => panic!("session error: {message}"),
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if std::time::Instant::now() >= deadline =>
+                {
+                    panic!("timed out waiting for {expected}")
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("session ended before {expected}")
+                }
+            }
+        };
+        let _ = cmd_tx.send(Command::Quit);
+        let _ = handle.join();
+        text
+    }
+
+    let success = run_form_session(&base, "/form-post", "FORM_POST", "POST_OK");
+    assert!(success.contains("POST_OK"), "{success}");
+    assert!(
+        success.contains("ctype=application/x-www-form-urlencoded"),
+        "{success}"
+    );
+    assert!(success.contains("title=Hello+World"), "{success}");
+    assert!(success.contains("done=on"), "{success}");
+
+    let redirected = run_form_session(&base, "/form-redirect", "FORM_REDIRECT", "AFTER_REDIRECT");
+    assert!(redirected.contains("AFTER_REDIRECT"), "{redirected}");
+
+    let errored = run_form_session(&base, "/form-error", "FORM_ERROR", "SERVER_ERROR_BODY");
+    assert!(errored.contains("SERVER_ERROR_BODY"), "{errored}");
+
+    let log = log.lock().unwrap();
+    assert!(
+        log.iter().any(|entry| entry.starts_with("/submit|POST|application/x-www-form-urlencoded|")),
+        "no urlencoded POST observed: {log:?}"
+    );
+    assert!(
+        log.iter().any(|entry| entry.starts_with("/submit-redirect|POST|")),
+        "no redirect POST observed: {log:?}"
+    );
+    assert!(
+        log.iter().any(|entry| entry.starts_with("/submit-error|POST|")),
+        "no error POST observed: {log:?}"
+    );
+    assert!(
+        log.iter().any(|entry| entry.starts_with("/after-redirect|GET|")),
+        "redirect target was not fetched with GET: {log:?}"
+    );
+}
+
+#[test]
+fn test_local_storage_quota_throws_quota_exceeded() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind quota server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var name = 'none';
+  try {
+    localStorage.setItem('noc_quota_big', 'x'.repeat(2 * 1024 * 1024));
+  } catch (e) {
+    name = e.name;
+  }
+  document.body.innerText = 'threw=' + name
+    + ' stored=' + String(localStorage.getItem('noc_quota_big'));
+</script></body></html>"#;
+    let html_for_thread = html.to_string();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html_for_thread.len(),
+                html_for_thread
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
+        .expect("quota page pipeline");
+    assert_eq!(output, "threw=QuotaExceededError stored=null");
+}
+
+#[test]
+fn test_local_storage_is_scoped_by_origin() {
+    use std::io::{Read, Write};
+
+    fn serve(html: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind origin server");
+        let addr = listener.local_addr().expect("local_addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{}/page.html", addr.port())
+    }
+
+    let first = serve(
+        "<!DOCTYPE html><html><body><script>localStorage.setItem('noc_origin_key', 'from-a'); document.body.innerText = 'set-a';</script></body></html>",
+    );
+    let second = serve(
+        "<!DOCTYPE html><html><body><script>document.body.innerText = 'b=' + String(localStorage.getItem('noc_origin_key'));</script></body></html>",
+    );
+
+    assert_eq!(
+        noc_spike::run_pipeline_from_url(&first).expect("first origin"),
+        "set-a"
+    );
+    assert_eq!(
+        noc_spike::run_pipeline_from_url(&second).expect("second origin"),
+        "b=null"
+    );
 }

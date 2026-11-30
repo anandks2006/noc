@@ -2,13 +2,25 @@
 //! `interactive::Page` session, show numbered interactive elements, scroll,
 //! focus, type, click, toggle, and submit forms.
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+};
+
+use anyhow::{Context, Result};
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -108,6 +120,7 @@ struct App {
     quit: bool,
     cmd_tx: Option<Sender<Command>>,
     evt_rx: Option<Receiver<UiEvent>>,
+    worker: Option<WorkerSession>,
     needs_clear: bool,
     needs_draw: bool,
     demo_phase: u8,
@@ -119,18 +132,16 @@ struct App {
 
 impl App {
     fn new(url: String) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (evt_tx, evt_rx) = mpsc::channel();
-        let thread_url = url.clone();
-        let spawned = thread::Builder::new()
-            .name("noc-session".to_string())
-            .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
-            .spawn(move || noc_spike::interactive::run_session(thread_url, cmd_rx, evt_tx));
-
-        let (state, cmd_tx, evt_rx) = match spawned {
-            Ok(_) => (LoadState::Loading, Some(cmd_tx), Some(evt_rx)),
+        let (state, cmd_tx, evt_rx, worker) = match WorkerSession::spawn(&url) {
+            Ok((worker, cmd_tx, evt_rx)) => (
+                LoadState::Loading,
+                Some(cmd_tx),
+                Some(evt_rx),
+                Some(worker),
+            ),
             Err(e) => (
-                LoadState::Error(format!("could not start session: {e}")),
+                LoadState::Error(format!("could not start page worker: {e}")),
+                None,
                 None,
                 None,
             ),
@@ -163,6 +174,7 @@ impl App {
             quit: false,
             cmd_tx,
             evt_rx,
+            worker,
             needs_clear: false,
             needs_draw: false,
             demo_phase: 0,
@@ -202,6 +214,7 @@ impl App {
             quit: false,
             cmd_tx: None,
             evt_rx: None,
+            worker: None,
             needs_clear: false,
             needs_draw: false,
             demo_phase: 0,
@@ -237,6 +250,33 @@ impl App {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(command);
         }
+    }
+
+    /// Replace a dead page worker with a fresh one for the current URL.
+    fn reload(&mut self) {
+        match WorkerSession::spawn(&self.url) {
+            Ok((worker, cmd_tx, evt_rx)) => {
+                self.worker = Some(worker);
+                self.cmd_tx = Some(cmd_tx);
+                self.evt_rx = Some(evt_rx);
+                self.state = LoadState::Loading;
+                self.load_started = Some(Instant::now());
+                self.summary = None;
+                self.pending_focus = None;
+                self.lines = Vec::new().into();
+                self.elements.clear();
+                self.visual.clear();
+                self.scroll = 0;
+                self.layout_dirty = true;
+                self.focus = 0;
+                self.mode = Mode::Nav;
+            }
+            Err(e) => {
+                self.state = LoadState::Error(format!("could not restart page worker: {e}"));
+            }
+        }
+        self.needs_clear = true;
+        self.needs_draw = true;
     }
 
     fn set_snapshot(&mut self, snapshot: Snapshot) {
@@ -486,7 +526,17 @@ impl App {
         // Only invent a generic error when nothing explicit arrived; an
         // Err event followed by disconnect must keep its real message.
         if disconnected && matches!(self.state, LoadState::Loading) {
-            self.state = LoadState::Error("session stopped unexpectedly".to_string());
+            let detail = self
+                .worker
+                .as_mut()
+                .and_then(WorkerSession::exit_description);
+            self.state = LoadState::Error(match detail {
+                Some(detail) => {
+                    format!("page worker stopped unexpectedly ({detail}); press r to reload")
+                }
+                None => "page worker stopped unexpectedly; press r to reload".to_string(),
+            });
+            self.needs_clear = true;
             self.needs_draw = true;
         }
     }
@@ -923,6 +973,11 @@ impl App {
         // Back snapshot must not send commands against stale indices.
         if self.state != LoadState::Done {
             match key.code {
+                KeyCode::Char('r') | KeyCode::Char('R')
+                    if matches!(self.state, LoadState::Error(_)) =>
+                {
+                    self.reload();
+                }
                 KeyCode::Char('q') | KeyCode::Char('Q') => {
                     self.send(Command::Quit);
                     self.quit = true;
@@ -1282,6 +1337,201 @@ impl App {
     }
 }
 
+/// Default per-worker address-space cap. Override with `NOC_WORKER_MEMORY_MB`
+/// (`0` disables the cap). This is a containment limit, not the JS heap budget:
+/// the QuickJS heap budget lives inside the worker.
+const DEFAULT_WORKER_MEMORY_MB: u64 = 3072;
+const WORKER_MEMORY_ENV: &str = "NOC_WORKER_MEMORY_MB";
+
+fn worker_memory_limit_mb() -> u64 {
+    std::env::var(WORKER_MEMORY_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WORKER_MEMORY_MB)
+}
+
+/// The TUI's handle to the isolated page process.
+///
+/// All untrusted HTML/CSS/JavaScript runs in a child `noc --page-worker`
+/// process. The parent only exchanges line-delimited JSON `Command`/`UiEvent`
+/// values with it, so an engine crash, a QuickJS assertion, or native memory
+/// exhaustion cannot take down the terminal UI.
+struct WorkerSession {
+    child: Child,
+    /// Kept so `Drop` can ask the worker to shut down even after the UI's
+    /// sender has been dropped.
+    quit_tx: Sender<Command>,
+    #[cfg(windows)]
+    _job: Option<JobHandle>,
+}
+
+impl WorkerSession {
+    fn spawn(url: &str) -> Result<(Self, Sender<Command>, Receiver<UiEvent>)> {
+        let exe = std::env::current_exe().context("locate the noc executable")?;
+        let mut child = ProcessCommand::new(&exe)
+            .arg("--page-worker")
+            .arg(url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("spawn page worker {}", exe.display()))?;
+
+        // Windows: put the child (and any descendants) in a job object. The
+        // job enforces the memory cap and dies with the parent even if the UI
+        // is killed from Task Manager.
+        #[cfg(windows)]
+        let job = match JobHandle::assign(&child) {
+            Ok(job) => Some(job),
+            Err(e) => {
+                eprintln!("[noc] page-worker confinement unavailable: {e}");
+                None
+            }
+        };
+
+        let worker_stdin = child.stdin.take().context("page worker stdin")?;
+        let worker_stdout = child.stdout.take().context("page worker stdout")?;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+        let (evt_tx, evt_rx) = mpsc::channel::<UiEvent>();
+
+        thread::Builder::new()
+            .name("noc-worker-in".to_string())
+            .spawn(move || {
+                let mut out = BufWriter::new(worker_stdin);
+                for command in cmd_rx {
+                    let encoded = match serde_json::to_string(&command) {
+                        Ok(encoded) => encoded,
+                        Err(e) => {
+                            eprintln!("[noc] encode command: {e}");
+                            break;
+                        }
+                    };
+                    if writeln!(out, "{encoded}").is_err() || out.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("spawn worker stdin bridge")?;
+
+        thread::Builder::new()
+            .name("noc-worker-out".to_string())
+            .spawn(move || {
+                for line in BufReader::new(worker_stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<UiEvent>(&line) {
+                        Ok(event) => {
+                            if evt_tx.send(event).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => eprintln!("[noc] bad page-worker event: {e}"),
+                    }
+                }
+            })
+            .context("spawn worker stdout bridge")?;
+
+        Ok((
+            Self {
+                child,
+                quit_tx: cmd_tx.clone(),
+                #[cfg(windows)]
+                _job: job,
+            },
+            cmd_tx,
+            evt_rx,
+        ))
+    }
+
+    /// Human-readable exit status once the worker has actually exited.
+    fn exit_description(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(match status.code() {
+                Some(code) => format!("exit code {code}"),
+                None => "terminated by signal".to_string(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for WorkerSession {
+    fn drop(&mut self) {
+        // Ask the worker to stop, then give it a moment to flush and exit.
+        let _ = self.quit_tx.send(Command::Quit);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+struct JobHandle(HANDLE);
+
+#[cfg(windows)]
+// SAFETY: a Windows job handle is process-wide; dropping it from another
+// thread is allowed as long as it is not used concurrently. `WorkerSession`
+// keeps the only reference and is confined to the UI thread.
+unsafe impl Send for JobHandle {}
+
+#[cfg(windows)]
+impl JobHandle {
+    fn assign(child: &Child) -> io::Result<Self> {
+        use std::ffi::c_void;
+
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let memory_mb = worker_memory_limit_mb();
+        if memory_mb > 0 {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.ProcessMemoryLimit = (memory_mb as usize).saturating_mul(1024 * 1024);
+        }
+        let configured = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            let e = io::Error::last_os_error();
+            unsafe { CloseHandle(job) };
+            return Err(e);
+        }
+        let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) };
+        if assigned == 0 {
+            let e = io::Error::last_os_error();
+            unsafe { CloseHandle(job) };
+            return Err(e);
+        }
+        Ok(Self(job))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -1437,6 +1687,24 @@ fn main() -> Result<()> {
     maybe_panic_test();
     let mut args = std::env::args().skip(1);
     let first = args.next();
+    // Isolated page worker: no TUI, no alternate screen. The parent speaks a
+    // line-delimited JSON protocol over stdin/stdout.
+    if first.as_deref() == Some("--page-worker") {
+        let Some(url) = args.next() else {
+            eprintln!("usage: noc --page-worker <url>");
+            std::process::exit(2);
+        };
+        // The engine needs the same large stack the old in-process session
+        // thread used; the process main thread is too small on Windows.
+        thread::Builder::new()
+            .name("noc-page-worker".to_string())
+            .stack_size(noc_spike::PIPELINE_THREAD_STACK_SIZE)
+            .spawn(move || noc_spike::interactive::run_page_worker(url))
+            .context("spawn page-worker thread")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("page-worker thread panicked"))?;
+        return Ok(());
+    }
     let demo = first.as_deref() == Some("--demo");
     let smoke = first.as_deref() == Some("--smoke");
     let url = if demo || smoke { args.next() } else { first };
