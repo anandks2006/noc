@@ -77,12 +77,12 @@ a single Rust binary with a text UI and hard, visible resource limits?
 - `NOC_TRACE_TIMING=1` profiles HTML parse, bootstrap, script/module fetch and
   eval, settle, module wait, load, and render phases.
 
-ChatGPT's bundles now reach **application execution**, but a cold load is
-dominated by **serial module fetching** (~9.2 s for 37 modules) plus
-parse/eval (~20 s for the inline app module) on a debug build. With a 30 s
-budget it reaches `Done` yet still renders no app text and logs
-`cannot read property 'status' of undefined`. That is progress, not parity:
-the target SPAs are still not functional end to end.
+ChatGPT's bundles now reach **application execution**, and a cold load is much
+faster after the performance pass: ~0.9 s of synchronous scripts on Google,
+~9.8 s for ChatGPT's inline app module. ChatGPT then fails on its desktop host
+bridge (`appInfo.getLocaleInfo is not a function`) and shows its own error
+page. That is progress, not parity: the target SPAs are still not functional
+end to end.
 
 The full feature matrix and known gaps live in
 [`known_limitations.md`](known_limitations.md). The forward-looking
@@ -103,6 +103,11 @@ performance/architecture work is in
 cargo build --release
 cargo run --release --bin noc -- https://todomvc.com/examples/react/dist/
 ```
+
+The dev/test profiles are built at `opt-level = 2` (with debug info). QuickJS
+and the DOM/CSS mock are interpreter-heavy; an `-O0` dev build was many times
+slower and forced users to raise time budgets. `cargo run` is now usable
+without switching to `--release`.
 
 `noc <url>` is the normal interactive entry point. Optional modes:
 

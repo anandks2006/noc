@@ -1,6 +1,39 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 38 — security hardening, IPC framing, WebSocket, custom elements (2026-11-30)
+## Status: 🚧 Session 39 — performance pass: optimized dev builds, CSS index (2026-12-01)
+
+---
+
+## Session 39 — 2026-12-01
+
+The apparent "interpreter is slow" problem was partly a build-profile bug:
+`cargo run` used an unoptimized QuickJS/DOM engine. Fixes:
+
+- **Dev/test profiles now use `opt-level = 2` with debug info.** This compiles
+  QuickJS and the Rust bridges optimized, matching release behavior for
+  interactive use. `cargo run` no longer needs `--release` for real pages.
+- **CSS matching index.** Rules are bucketed by the rightmost id/class/tag and
+  candidates are sorted by specificity/order. This removed the O(nodes × rules)
+  scan; Google's main script fell from ~10.4 s to ~0.55 s (debug -O0) and to
+  ~75 ms with optimized builds.
+- **Separate load/snapshot budgets.** Initial scripts and snapshots get 15 s,
+  interactive commands stay at 3 s. With optimized builds and the CSS index,
+  these are safety caps rather than the normal path.
+- **Google.com** now loads: ~0.94 s synchronous scripts, ~1.2 s to load event
+  (dev opt-level 2), search box interactive.
+- **ChatGPT** cold load: ~9.8 s synchronous scripts, ~11.8 s initial settle,
+  no `page unresponsive`. It still hits the app-level
+  `appInfo.getLocaleInfo` failure and renders its error page.
+- **Control labels exclude `<script>`/`<style>` text**, fixing Google's
+  style-in-button label dump.
+- **Ctrl+C/SIGINT** exits via TUI teardown with a restored terminal.
+
+```text
+cargo test --offline -j 1
+  21 lib + 24 noc bin + 109 integration + 4 worker passed
+  2 real-site acceptance tests pass
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
 
 ---
 

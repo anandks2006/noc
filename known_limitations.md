@@ -212,6 +212,20 @@ not HTML parsing or DOM construction. Raising the budget makes the page reach
 renders no app text. Parallel module prefetch/bytecode reuse and the remaining
 app-state bridge are the next targets.
 
+### Session 39 re-measurement
+
+After `[profile.dev] opt-level = 2` and the CSS rule index (dev build):
+
+| Page | Synchronous scripts | Load event | Result |
+|---|---:|---:|---|
+| google.com | ~0.94 s | ~1.2 s | loads; search interactive |
+| chatgpt.com | ~9.8 s | ~11.8 s | loads app shell, then `appInfo.getLocaleInfo` failure |
+
+The earlier 20 s ChatGPT figure was mostly an unoptimized (-O0) QuickJS/dev
+build. The 15 s load budget is now a safety cap rather than the normal path.
+Remaining ChatGPT cost is ~5.5 s of serial module fetches plus app startup; the
+blocker is the desktop host bridge, not the time budget.
+
 ## Other currently known gaps
 
 These were observed during the session-20/21 rechecks and are not fixed in this

@@ -159,6 +159,13 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   terminating mid-frame.
 - CSS matching is indexed by the rightmost id/class/tag, which keeps large
   sites (e.g. google.com) from spending seconds per getComputedStyle call.
+- **Build profiles:** dev/test use `opt-level = 2` with debug info. The engine
+  is interpreter-bound; `-O0` QuickJS made real pages many times slower and was
+  the main reason budgets had to be raised. Release remains the distribution
+  build.
+- Measured after optimization (dev opt-level 2): Google ~0.94 s synchronous
+  scripts / ~1.2 s to load; ChatGPT ~9.8 s synchronous scripts / ~11.8 s to
+  load, then fails on `appInfo.getLocaleInfo` rather than timing out.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.
