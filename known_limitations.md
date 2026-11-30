@@ -4,7 +4,7 @@ This file records behaviour that is deliberately incomplete or skipped. It is
 not a bug list for upstream sites; it is the list of things this browser spike
 knows it does not do yet, so they are not quietly lost.
 
-Last updated: 2026-11-30 (session 37).
+Last updated: 2026-11-30 (session 38).
 
 ## MutationObserver
 
@@ -159,12 +159,37 @@ Still missing:
 
 | ID | Gap |
 |---|---|
-| NET-1 | CORS is checked on the final response, not every redirect hop; redirect `Set-Cookie`/credential stripping at intermediate cross-origin hops is delegated to reqwest |
-| NET-2 | `SameSite` request context (top-level vs subresource, cross-site) is not modelled |
-| DOM-1 | `customElements.define`/lifecycle is not implemented; custom-element libraries that rely on upgrade will fall back to ordinary elements |
+| NET-1 | ~~CORS is checked only on the final response~~ **Fixed:** fetch follows redirects in JS and checks CORS/credentials/method rules per hop. Intermediate cross-origin redirects no longer skip validation |
+| NET-2 | SameSite context is approximate: cross-origin subresources omit Strict/Lax cookies, but same-site/cross-origin subdomains and top-level cross-site navigation are not distinguished |
+| DOM-1 | `customElements.define`/constructor/connected/attributeChanged lifecycle is implemented for elements created after definition and upgraded in place for existing trees. Constructor fields are not retroactively initialized for already-parsed elements |
 | DOM-2 | `Worker` is not implemented; bundles that construct workers will log an error |
-| DOM-3 | `WebSocket` is not implemented |
-| DOM-4 | CSS still lacks `:not`/`:is`/`:where`, general sibling `~`, most attribute operators, and full cascade/pseudo-state behavior |
+| DOM-3 | ~~`WebSocket` is not implemented~~ **Fixed:** `WebSocket` supports ws/wss, text/binary messages, ping/pong, close/error events, and policy/private-network checks |
+| DOM-4 | CSS now supports `:not`/`:is`/`:where`, `~`, attribute operators, `:empty`, of-type variants, and nth-last variants. Still missing full cascade/importance, media queries, pseudo-elements, and `:hover`/`:focus` state |
+
+## Isolation and policy hardening (session 38)
+
+Security posture, stated precisely:
+
+- **Process boundary:** real child process per page, length-prefixed IPC with a
+  version handshake and 64 MiB frame cap, bounded event queues, malformed frame
+  rejection, crash detection, and reload.
+- **Secrets:** the worker environment is cleared except OS essentials, proxy
+  settings, and `NOC_*` configuration.
+- **Windows:** Job Object memory/job limits, `ACTIVE_PROCESS=1` (pages cannot
+  spawn processes), die-on-unhandled-exception, and clipboard/desktop/UI
+  restrictions. **No AppContainer/restricted token yet.**
+- **Linux:** rlimits, no core dumps, non-dumpable, `no_new_privs`, and a
+  seccomp denylist blocking process creation, mount/namespace changes, ptrace,
+  kernel modules/keyrings, and similar escape syscalls. **No namespaces or
+  Landlock path confinement yet.**
+- **Network policy:** HTTP(S)-only fetch; file navigation only from file
+  documents; optional `NOC_ALLOWED_ORIGINS` and
+  `NOC_BLOCK_PRIVATE_NETWORK=1`; CORS per redirect hop; SameSite
+  Strict/Lax suppression for cross-site subresources.
+- **Unchanged limitation:** this is not yet a complete OS sandbox. A
+  memory-safety bug in a host bridge or in QuickJS is contained to the worker
+  process, but the worker still runs with the user's network identity and
+  filesystem read access outside a path sandbox.
 
 ## Performance profile: ChatGPT (session 36)
 
@@ -200,28 +225,25 @@ round.
 | DOM-1 | `document.createHTMLDocument` is not implemented | youtube.com `webcomponents-sd.js`: `cannot read property 'createHTMLDocument' of undefined` |
 | PERF-3 | `performance.timing` is a static zero-valued Navigation Timing object, not real navigation data; `getEntriesByType('navigation')` / `PerformanceNavigationTiming` are not implemented | accepted for YouTube's telemetry-only `responseStart` read; real navigation metrics would need actual data |
 | CANVAS-1 | `HTMLCanvasElement.getContext` is not implemented | youtube.com |
-| NET-1 | `WebSocket` is not implemented | tradingview.com |
+| NET-WS | `WebSocket` was implemented in session 38; the old tradingview probe result is stale |
 
 ## Structural gaps (not leaf stubs)
 
 These remain deliberately unbuilt because they are subsystems, not small fixes:
 
-1. **Custom elements + full Shadow DOM** — basic `attachShadow`/`ShadowRoot`/
-   `getRootNode`/`assignedNodes` and open/closed roots exist, but
-   `customElements.define/get/whenDefined`, lifecycle callbacks, full slot
-   eventing, closed-root traversal policy, shadow-aware selectors/styles, and
-   constructable stylesheets are still missing.
-2. **WebSocket** — real async TCP/TLS client, readyState, send/close, events,
-   binary frames, and backpressure.
-3. **Canvas** — `HTMLCanvasElement.getContext` and real 2D/WebGL rendering.
-4. **Workers** — `Worker`, `SharedWorker`, module workers, message ports,
+1. **Full Shadow DOM** — basic `attachShadow`/`ShadowRoot`/`getRootNode`/
+   `assignedNodes`, open/closed roots, and custom-element lifecycle exist, but
+   full slot eventing, closed-root traversal policy, shadow-aware
+   selectors/styles, and constructable stylesheets are still missing.
+2. **Canvas** — `HTMLCanvasElement.getContext` and real 2D/WebGL rendering.
+3. **Workers** — `Worker`, `SharedWorker`, module workers, message ports,
    structured clone, and worker lifecycle.
-5. **Browser session state** — cookie persistence/`Set-Cookie`, CORS, redirect
-   policy controls, storage persistence across pages, and offline caching.
-6. **Host/desktop bridges** — ChatGPT's `appInfo.getLocaleInfo` and similar
+4. **Browser session persistence** — cookies/storage survive navigations but
+   not process restarts; there is no profile/disk lifecycle or offline cache.
+5. **Host/desktop bridges** — ChatGPT's `appInfo.getLocaleInfo` and similar
    app-specific native bridges are not part of the web platform and are not
    stubbed. Pages that detect a desktop shell may fail here.
-7. **Constructable stylesheets** — `CSS`, `CSSStyleSheet`, `adoptedStyleSheets`
+6. **Constructable stylesheets** — `CSS`, `CSSStyleSheet`, `adoptedStyleSheets`
    (also tracked as CSS-1 above).
 
 ## Recently cleared

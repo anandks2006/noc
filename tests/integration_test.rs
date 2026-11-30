@@ -3401,12 +3401,22 @@ fn test_fetch_cors_abort_scheme_and_redirects() {
                 ("GET", "/cors-bad") => ("200 OK", String::new(), "bad".to_string()),
                 ("GET", "/echo-cookie") => ("200 OK", format!("{acao}Access-Control-Allow-Credentials: true\r\n"), format!("cookie={}", if cookie { "yes" } else { "no" })),
                 ("GET", "/echo-cookie-nocred") => ("200 OK", acao.clone(), format!("cookie={}", if cookie { "yes" } else { "no" })),
+                ("GET", "/echo-cookie-raw") => {
+                    let raw = headers.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("cookie").then(|| value.trim().to_string())
+                    }).unwrap_or_default();
+                    ("200 OK", format!("{acao}Access-Control-Allow-Credentials: true\r\n"), format!("cookies={raw}"))
+                }
                 ("GET", "/slow") => {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     ("200 OK", acao.clone(), "slow".to_string())
                 }
-                ("GET", "/loop") => ("302 Found", "Location: /loop\r\n".to_string(), String::new()),
-                ("POST", "/redirect307") => ("307 Temporary Redirect", format!("Location: {api_base_for_thread}/method\r\n"), String::new()),
+                ("GET", "/loop") => ("302 Found", format!("{acao}Location: /loop\r\n"), String::new()),
+                ("POST", "/redirect307") => ("307 Temporary Redirect", format!("{acao}Location: {api_base_for_thread}/method\r\n"), String::new()),
+                ("POST", "/redirect-303") => ("303 See Other", format!("{acao}Location: {api_base_for_thread}/method\r\n"), String::new()),
+                ("GET", "/redirect-bad") => ("302 Found", "Location: /cors-bad\r\n".to_string(), String::new()),
+                ("GET", "/redirect-good") => ("302 Found", format!("{acao}Location: /cors-ok\r\n"), String::new()),
                 ("POST", "/method") | ("GET", "/method") => {
                     let ctype = headers.lines().find_map(|line| {
                         let (name, value) = line.split_once(':')?;
@@ -3431,6 +3441,9 @@ fn test_fetch_cors_abort_scheme_and_redirects() {
 async function run() {{
   var out = [];
   document.cookie = 'noc_cors_cookie=1; path=/';
+  document.cookie = 'noc_ss_strict=1; path=/; SameSite=Strict';
+  document.cookie = 'noc_ss_lax=1; path=/; SameSite=Lax';
+  document.cookie = 'noc_ss_none=1; path=/; SameSite=None; Secure';
   try {{ out.push('ok:' + await (await fetch('{api_base}/cors-ok')).text()); }}
   catch (e) {{ out.push('ok-err:' + e.name); }}
   try {{ await fetch('{api_base}/cors-bad'); out.push('bad:resolved'); }}
@@ -3445,6 +3458,8 @@ async function run() {{
   catch (e) {{ out.push('cookiedefault-err:' + e.name); }}
   try {{ out.push('cookieinclude:' + await (await fetch('{api_base}/echo-cookie', {{ credentials: 'include' }})).text()); }}
   catch (e) {{ out.push('cookieinclude-err:' + e.name); }}
+  try {{ out.push('samesite:' + await (await fetch('{api_base}/echo-cookie-raw', {{ credentials: 'include' }})).text()); }}
+  catch (e) {{ out.push('samesite-err:' + e.name); }}
   try {{ await fetch('{api_base}/echo-cookie-nocred', {{ credentials: 'include' }}); out.push('nocred:resolved'); }}
   catch (e) {{ out.push('nocred:' + e.name); }}
   var controller = new AbortController();
@@ -3455,8 +3470,18 @@ async function run() {{
   catch (e) {{ out.push('loop:error'); }}
   try {{
     var r307 = await fetch('{api_base}/redirect307', {{ method: 'POST', headers: {{ 'content-type': 'text/plain' }}, body: 'payload' }});
-    out.push('r307:' + await r307.text());
+    out.push('r307:' + await r307.text() + ' redir=' + r307.redirected);
   }} catch (e) {{ out.push('r307-err:' + e.name + ':' + e.message); }}
+  try {{
+    var r303 = await fetch('{api_base}/redirect-303', {{ method: 'POST', headers: {{ 'content-type': 'text/plain' }}, body: 'payload' }});
+    out.push('r303:' + await r303.text() + ' redir=' + r303.redirected);
+  }} catch (e) {{ out.push('r303-err:' + e.name + ':' + e.message); }}
+  try {{ await fetch('{api_base}/redirect-bad'); out.push('redirbad:resolved'); }}
+  catch (e) {{ out.push('redirbad:' + e.name); }}
+  try {{
+    var good = await fetch('{api_base}/redirect-good');
+    out.push('redirgood:' + await good.text() + ' redir=' + good.redirected);
+  }} catch (e) {{ out.push('redirgood-err:' + e.name); }}
   try {{ await fetch('file:///C:/Windows/win.ini'); out.push('file:resolved'); }}
   catch (e) {{ out.push('file:' + e.name); }}
   document.body.innerText = out.join('|');
@@ -3479,19 +3504,135 @@ run();
 
     let output = noc_spike::run_pipeline_from_url(&format!("{web_base}/page.html"))
         .expect("cors page pipeline");
-    println!("CORS OUTPUT: {output}");
     assert!(output.contains("ok:ok"), "{output}");
     assert!(output.contains("bad:TypeError"), "{output}");
     assert!(output.contains("pre:pre-ok"), "{output}");
     assert!(output.contains("prebad:TypeError"), "{output}");
     assert!(output.contains("cookiedefault:cookie=no"), "{output}");
     assert!(output.contains("cookieinclude:cookie=yes"), "{output}");
+    assert!(output.contains("samesite:cookies="), "{output}");
+    assert!(output.contains("noc_ss_none=1"), "{output}");
+    assert!(!output.contains("noc_ss_strict=1"), "{output}");
+    assert!(!output.contains("noc_ss_lax=1"), "{output}");
     assert!(output.contains("nocred:TypeError"), "{output}");
     assert!(output.contains("abort:AbortError"), "{output}");
     assert!(output.contains("loop:error"), "{output}");
-    assert!(output.contains("r307:method=POST body=payload ct=text/plain"), "{output}");
+    assert!(output.contains("r307:method=POST body=payload ct=text/plain redir=true"), "{output}");
+    assert!(output.contains("r303:method=GET body= ct= redir=true"), "{output}");
+    assert!(output.contains("redirbad:TypeError"), "{output}");
+    assert!(output.contains("redirgood:ok redir=true"), "{output}");
     assert!(output.contains("file:TypeError"), "{output}");
     let preflight = seen_preflight.lock().unwrap();
     assert!(preflight.iter().any(|item| item == "preflight"));
     assert!(preflight.iter().any(|item| item == "preflight-bad"));
+}
+
+#[test]
+fn test_websocket_connect_message_and_close() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ws server");
+    let addr = listener.local_addr().expect("ws addr");
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("ws runtime");
+        rt.block_on(async move {
+            let (stream, _) = tokio::net::TcpListener::from_std(listener)
+                .expect("tokio listener")
+                .accept()
+                .await
+                .expect("ws accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws handshake");
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                assert_eq!(text.as_str(), "ping");
+                ws.send(Message::Text("pong".into())).await.expect("ws reply");
+            }
+            let _ = ws.next().await; // close
+        });
+    });
+
+    let html = format!(
+        r#"<html><body><div id="out"></div><script>
+  var out = document.getElementById('out');
+  var ws = new WebSocket('ws://127.0.0.1:{}');
+  ws.onopen = function () {{ out.innerText = 'open'; ws.send('ping'); }};
+  ws.onmessage = function (event) {{ out.innerText = 'ws:' + event.data; ws.close(); }};
+  ws.onerror = function () {{ out.innerText = 'ws-error'; }};
+  setTimeout(function () {{ if (out.innerText === '') out.innerText = 'ws-timeout'; }}, 3000);
+</script></body></html>"#,
+        addr.port()
+    );
+    let output = noc_spike::run_pipeline(&html).expect("websocket pipeline");
+    assert_eq!(output, "ws:pong");
+}
+
+#[test]
+fn test_custom_elements_constructor_lifecycle_and_attributes() {
+    let html = r#"<html><body><div id="out"></div><script>
+  customElements.define('x-counter', class extends HTMLElement {
+    static get observedAttributes() { return ['label']; }
+    constructor() {
+      super();
+      this._count = 0;
+      this.setAttribute('data-ready', 'yes');
+    }
+    connectedCallback() { this.render(); }
+    disconnectedCallback() { this.setAttribute('data-gone', 'yes'); }
+    attributeChangedCallback(name, oldValue, newValue) {
+      this.setAttribute('data-seen', name + ':' + newValue);
+    }
+    render() {
+      document.getElementById('out').innerText =
+        'count=' + this._count + ' label=' + this.getAttribute('label')
+        + ' ready=' + this.getAttribute('data-ready');
+    }
+  });
+  var el = document.createElement('x-counter');
+  el.setAttribute('label', 'alpha');
+  document.body.appendChild(el);
+</script></body></html>"#;
+    let output = run_pipeline(html).expect("custom elements pipeline");
+    assert!(output.contains("count=0 label=alpha ready=yes"), "got: {output}");
+
+    let late = r#"<html><body><x-late></x-late><div id="out"></div><script>
+  customElements.define('x-late', class extends HTMLElement {
+    connectedCallback() { document.getElementById('out').innerText = 'late-connected'; }
+  });
+</script></body></html>"#;
+    let output = run_pipeline(late).expect("late custom elements pipeline");
+    assert!(output.contains("late-connected"), "got: {output}");
+}
+
+#[test]
+fn test_css_selector_depth_is_and_not_and_siblings() {
+    let html = r#"<html><head><style>
+      .done { display: none; }
+      p:is(.a, .b) { display: none; }
+      p ~ span { display: none; }
+      [data-k^="x"] { display: none; }
+      li:nth-last-child(1) { display: none; }
+    </style></head><body>
+      <ul>
+        <li class="done">hidden-done</li>
+        <li>visible-one</li>
+        <li>hidden-last</li>
+      </ul>
+      <p class="a">hidden-is</p>
+      <span>hidden-sibling</span>
+      <div data-k="xyz">hidden-attr</div>
+    </body></html>"#;
+    let output = noc_spike::run_pipeline_render(html).expect("css selector pipeline");
+    let visible = output.trim();
+    assert!(visible.contains("visible-one"), "{output}");
+    assert!(!visible.contains("hidden-done"), "{output}");
+    assert!(!visible.contains("hidden-last"), "{output}");
+    assert!(!visible.contains("hidden-is"), "{output}");
+    assert!(!visible.contains("hidden-sibling"), "{output}");
+    assert!(!visible.contains("hidden-attr"), "{output}");
 }

@@ -1,6 +1,44 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 37 — CORS/abort/scheme, hash history, Svelte/React acceptance (2026-11-30)
+## Status: 🚧 Session 38 — security hardening, IPC framing, WebSocket, custom elements (2026-11-30)
+
+---
+
+## Session 38 — 2026-11-30
+
+Closed the ADR's remaining isolation/policy gaps as far as the current OS
+layers allow:
+
+- **IPC hardening.** Length-prefixed frames (64 MiB cap), protocol handshake,
+  bounded event queue, malformed/oversized-frame rejection. Worker env is
+  scrubbed to OS essentials, proxies, and `NOC_*`.
+- **Windows confinement.** Job Object now adds `ACTIVE_PROCESS=1` (no page
+  child processes), per-job memory, die-on-unhandled-exception, and UI
+  restrictions (clipboard/desktop/global atoms/display/exit).
+- **Linux confinement.** `RLIMIT_CORE=0`, non-dumpable, `no_new_privs`, and a
+  seccomp-BPF denylist for exec/process-creation, mount/namespace changes,
+  ptrace, kernel modules/keyrings, and similar escape syscalls. Best-effort;
+  `NOC_NO_SECCOMP=1` opts out.
+- **Policy.** `NOC_ALLOWED_ORIGINS`, `NOC_BLOCK_PRIVATE_NETWORK=1`, HTTP(S)
+  fetch / file-navigation rules, CORS per redirect hop, SameSite Strict/Lax
+  suppression on cross-site subresources.
+- **WebSocket.** Real ws/wss client over tokio-tungstenite with text/binary,
+  ping/pong, close/error, policy checks.
+- **Custom elements.** `customElements.define/get/whenDefined/upgrade`,
+  constructor path via `Reflect.construct`, connected/disconnected/
+  attributeChanged callbacks, in-place upgrade for already-parsed trees.
+- **CSS depth.** `:not`/`:is`/`:where`, `~`, attribute operators, `:empty`,
+  of-type and nth-last variants, and a parenthesis-aware selector splitter.
+
+Still not implemented, and explicitly not claimed: Windows
+AppContainer/restricted token, Linux namespaces/Landlock, and `Worker`.
+
+```text
+cargo test --offline -j 1
+  21 lib + 24 noc bin + 109 integration + 4 worker passed
+  2 ignored real-site tests (React/Svelte TodoMVC) pass
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
 
 ---
 

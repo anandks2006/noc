@@ -6,9 +6,8 @@
 //! loop that keeps the page context alive between keypresses.
 
 use std::cell::RefCell;
-use std::io::Write as _;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
@@ -65,6 +64,9 @@ pub enum Command {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UiEvent {
+    /// Sent once by the worker before any page event. Lets the parent reject
+    /// protocol mismatches and confirm the child reached the engine.
+    Ready { protocol: u32 },
     /// Static content is available before slow timers/modules settle.
     Preview { url: String, snapshot: Snapshot },
     Loaded { url: String, snapshot: Snapshot },
@@ -75,6 +77,45 @@ pub enum UiEvent {
     },
     Navigating(String),
     Error(String),
+}
+
+/// IPC protocol version. Bump whenever `Command` or `UiEvent` changes shape.
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
+/// Hard cap for one IPC frame. Prevents a compromised/buggy worker from
+/// forcing unbounded parent allocations.
+pub const IPC_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn write_frame<W: std::io::Write>(out: &mut W, payload: &[u8]) -> std::io::Result<()> {
+    if payload.len() > IPC_MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC frame exceeds limit",
+        ));
+    }
+    out.write_all(&(payload.len() as u32).to_be_bytes())?;
+    out.write_all(payload)?;
+    out.flush()
+}
+
+/// Read one length-prefixed frame. `Ok(None)` is a clean EOF at a frame
+/// boundary; partial frames and oversized frames are errors.
+pub fn read_frame<R: std::io::Read>(input: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+    let mut header = [0u8; 4];
+    match input.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let length = u32::from_be_bytes(header) as usize;
+    if length > IPC_MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("IPC frame too large: {length} bytes"),
+        ));
+    }
+    let mut payload = vec![0u8; length];
+    input.read_exact(&mut payload)?;
+    Ok(Some(payload))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -250,7 +291,7 @@ fn resolve_form_action(base: &str, action: &str) -> String {
 struct SessionDriver<'a> {
     url: String,
     rx: &'a Receiver<Command>,
-    tx: &'a Sender<UiEvent>,
+    tx: &'a SyncSender<UiEvent>,
     /// Last `__dom_version__` reflected in a snapshot we sent.
     last_version: u64,
     /// Throttles background redraws so animation loops cannot saturate the UI.
@@ -390,7 +431,33 @@ impl InteractiveDriver for SessionDriver<'_> {
 
 /// Drive a live page session on the current thread. The caller should run this
 /// on a large-stack thread.
+///
+/// This compatibility wrapper accepts an unbounded sender (used by tests and
+/// embedders). The worker process uses [`run_session_bounded`] so a slow parent
+/// applies backpressure instead of growing an unbounded event queue.
 pub fn run_session(start_url: String, rx: Receiver<Command>, tx: Sender<UiEvent>) {
+    let (bounded_tx, bounded_rx) = std::sync::mpsc::sync_channel(16);
+    let forward = std::thread::Builder::new()
+        .name("noc-event-forward".to_string())
+        .spawn(move || {
+            for event in bounded_rx {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+    run_session_bounded(start_url, rx, bounded_tx);
+    if let Ok(forward) = forward {
+        let _ = forward.join();
+    }
+}
+
+/// Drive a live page session with a bounded event channel.
+pub fn run_session_bounded(
+    start_url: String,
+    rx: Receiver<Command>,
+    tx: SyncSender<UiEvent>,
+) {
     let mut current = start_url;
     let mut pending_post: Option<FormRequest> = None;
     loop {
@@ -433,23 +500,38 @@ pub fn run_session(start_url: String, rx: Receiver<Command>, tx: Sender<UiEvent>
 pub fn run_page_worker(start_url: String) {
     apply_worker_limits();
 
-    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
-    let (evt_tx, evt_rx) = std::sync::mpsc::channel::<UiEvent>();
+    // Bounded: a slow parent applies backpressure instead of letting snapshots
+    // pile up in the worker.
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<Command>(64);
+    let (evt_tx, evt_rx) = std::sync::mpsc::sync_channel::<UiEvent>(8);
 
-    // stdout is reserved for protocol messages.
+    // stdout is reserved for length-prefixed protocol frames.
     let writer = std::thread::Builder::new()
         .name("noc-worker-out".to_string())
         .spawn(move || {
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             for event in evt_rx {
-                match serde_json::to_string(&event) {
-                    Ok(line) => {
-                        if writeln!(out, "{line}").is_err() || out.flush().is_err() {
-                            break;
-                        }
+                let encoded = match serde_json::to_vec(&event) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("[noc-worker] encode event: {e}");
+                        continue;
                     }
-                    Err(e) => eprintln!("[noc-worker] encode event: {e}"),
+                };
+                // Never let one pathological snapshot allocate unbounded parent
+                // memory; replace oversized events with a compact error.
+                let encoded = if encoded.len() > crate::interactive::IPC_MAX_FRAME_BYTES {
+                    serde_json::to_vec(&UiEvent::Error(format!(
+                        "page snapshot exceeded IPC limit ({} bytes)",
+                        encoded.len()
+                    )))
+                    .unwrap_or_default()
+                } else {
+                    encoded
+                };
+                if write_frame(&mut out, &encoded).is_err() {
+                    break;
                 }
             }
         });
@@ -457,34 +539,25 @@ pub fn run_page_worker(start_url: String) {
     let _reader = std::thread::Builder::new()
         .name("noc-worker-in".to_string())
         .spawn(move || {
-            use std::io::BufRead as _;
             let stdin = std::io::stdin();
             let mut stdin = stdin.lock();
-            let mut line = String::new();
             loop {
-                line.clear();
-                match stdin.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let text = line.trim();
-                        if text.is_empty() {
-                            continue;
+                match read_frame(&mut stdin) {
+                    Ok(Some(payload)) => match serde_json::from_slice::<Command>(&payload) {
+                        Ok(Command::Quit) => {
+                            let _ = cmd_tx.send(Command::Quit);
+                            break;
                         }
-                        match serde_json::from_str::<Command>(text) {
-                            Ok(Command::Quit) => {
-                                let _ = cmd_tx.send(Command::Quit);
+                        Ok(command) => {
+                            if cmd_tx.send(command).is_err() {
                                 break;
                             }
-                            Ok(command) => {
-                                if cmd_tx.send(command).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(e) => eprintln!("[noc-worker] bad command: {e}"),
                         }
-                    }
+                        Err(e) => eprintln!("[noc-worker] bad command: {e}"),
+                    },
+                    Ok(None) => break,
                     Err(e) => {
-                        eprintln!("[noc-worker] stdin: {e}");
+                        eprintln!("[noc-worker] stdin frame: {e}");
                         break;
                     }
                 }
@@ -493,7 +566,10 @@ pub fn run_page_worker(start_url: String) {
             let _ = cmd_tx.send(Command::Quit);
         });
 
-    run_session(start_url, cmd_rx, evt_tx);
+    let _ = evt_tx.send(UiEvent::Ready {
+        protocol: IPC_PROTOCOL_VERSION,
+    });
+    run_session_bounded(start_url, cmd_rx, evt_tx);
     eprintln!("[noc-worker] session finished");
     if let Ok(writer) = writer {
         let _ = writer.join();
@@ -536,6 +612,135 @@ fn apply_worker_limits() {
             if libc::setrlimit(libc::RLIMIT_CPU, &limit) != 0 {
                 eprintln!("[noc-worker] could not set RLIMIT_CPU");
             }
+        }
+        // No core dumps (they can contain page data) and no same-user ptrace.
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let _ = libc::setrlimit(libc::RLIMIT_CORE, &no_core);
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    #[cfg(target_os = "linux")]
+    install_seccomp_filter();
+}
+
+/// Linux: deny process creation, namespace/mount manipulation, tracing, and
+/// other escape-oriented syscalls. Threads (`clone`) and network requests stay
+/// available. Best-effort: kernels without seccomp continue with rlimits and
+/// the Job/parent supervision boundary.
+#[cfg(target_os = "linux")]
+fn install_seccomp_filter() {
+    if std::env::var("NOC_NO_SECCOMP").is_ok_and(|v| v == "1") {
+        return;
+    }
+
+    #[repr(C)]
+    struct SockFilter {
+        code: u16,
+        jt: u8,
+        jf: u8,
+        k: u32,
+    }
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const SockFilter,
+    }
+
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+    const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+    const OFFSET_NR: u32 = 0;
+    const OFFSET_ARCH: u32 = 4;
+
+    let expected_arch = if cfg!(target_arch = "x86_64") {
+        AUDIT_ARCH_X86_64
+    } else if cfg!(target_arch = "aarch64") {
+        AUDIT_ARCH_AARCH64
+    } else {
+        return;
+    };
+
+    let denied: &[libc::c_long] = &[
+        libc::SYS_execve,
+        libc::SYS_execveat,
+        libc::SYS_ptrace,
+        libc::SYS_mount,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_bpf,
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_delete_module,
+        libc::SYS_reboot,
+        libc::SYS_swapon,
+        libc::SYS_swapoff,
+        libc::SYS_chroot,
+        libc::SYS_pivot_root,
+        libc::SYS_settimeofday,
+        libc::SYS_clock_settime,
+        libc::SYS_adjtimex,
+        libc::SYS_syslog,
+        libc::SYS_quotactl,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_userfaultfd,
+        libc::SYS_io_uring_setup,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_name_to_handle_at,
+    ];
+
+    let mut program = Vec::with_capacity(denied.len() * 2 + 5);
+    program.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_ARCH });
+    program.push(SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: expected_arch });
+    program.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
+    program.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+    for syscall in denied {
+        program.push(SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: *syscall as u32,
+        });
+        program.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+        });
+    }
+    program.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+
+    let filter = SockFprog {
+        len: program.len() as u16,
+        filter: program.as_ptr(),
+    };
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            eprintln!("[noc-worker] seccomp unavailable: no_new_privs failed");
+            return;
+        }
+        let rc = libc::syscall(
+            libc::SYS_seccomp,
+            1usize, // SECCOMP_SET_MODE_FILTER
+            0usize,
+            &filter as *const SockFprog,
+        );
+        if rc != 0 {
+            eprintln!("[noc-worker] seccomp unavailable: filter install failed");
         }
     }
 }

@@ -49,7 +49,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 
 use html5ever::driver::parse_document;
 use html5ever::tendril::TendrilSink;
@@ -381,13 +381,39 @@ impl NocCookieStore {
 
     /// Test/diagnostics helper: the raw `Cookie` header a request would send.
     fn request_cookie_header(&self, url: &url::Url) -> Option<String> {
+        self.request_cookie_header_for(url, false)
+    }
+
+    /// Request cookies, optionally applying SameSite request context. A
+    /// cross-site subresource request must not send Strict/Lax cookies.
+    fn request_cookie_header_for(&self, url: &url::Url, cross_site: bool) -> Option<String> {
         let store = self.inner.lock().ok()?;
         let value = store
-            .get_request_values(url)
-            .map(|(name, value)| format!("{name}={value}"))
+            .matches(url)
+            .iter()
+            .filter(|cookie| {
+                if !cross_site {
+                    return true;
+                }
+                matches!(
+                    cookie.same_site(),
+                    None | Some(cookie::SameSite::None)
+                )
+            })
+            .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
             .collect::<Vec<_>>()
             .join("; ");
         (!value.is_empty()).then_some(value)
+    }
+
+    /// Store `Set-Cookie` response headers seen by an async fetch (which does
+    /// not use a cookie-provider client).
+    fn store_response_headers(&self, headers: &reqwest::header::HeaderMap, url: &url::Url) {
+        for value in headers.get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(text) = value.to_str() {
+                self.add_cookie_str(text, url);
+            }
+        }
     }
 }
 
@@ -602,23 +628,41 @@ struct PendingRead {
     on_reject: Persistent<Function<'static>>,
 }
 
+enum WsCommand {
+    Text(String),
+    Close(Option<u16>, String),
+}
+
+struct PendingWebSocket {
+    on_event: Persistent<Function<'static>>,
+    send: tokio::sync::mpsc::UnboundedSender<WsCommand>,
+}
+
+type FetchResult = Result<
+    (
+        u16,
+        String,
+        usize,
+        tokio::sync::mpsc::UnboundedSender<usize>,
+        String,
+        bool,
+    ),
+    String,
+>;
+
 enum LoopMsg {
     FetchHeaders {
         id: usize,
-        result: Result<
-            (
-                u16,
-                String,
-                usize,
-                tokio::sync::mpsc::UnboundedSender<usize>,
-            ),
-            String,
-        >,
+        result: FetchResult,
     },
     StreamChunk {
         read_id: usize,
         stream_id: usize,
         result: Result<Option<String>, String>,
+    },
+    WebSocketEvent {
+        id: usize,
+        json: String,
     },
 }
 
@@ -628,6 +672,7 @@ struct EventLoopState {
     fetches: HashMap<usize, PendingFetch>,
     streams: HashMap<usize, tokio::sync::mpsc::UnboundedSender<usize>>,
     reads: HashMap<usize, PendingRead>,
+    websockets: HashMap<usize, PendingWebSocket>,
     /// Timer ids cleared while their interval callback was executing.
     cancelled: std::collections::HashSet<usize>,
 }
@@ -640,6 +685,7 @@ impl EventLoopState {
             fetches: HashMap::new(),
             streams: HashMap::new(),
             reads: HashMap::new(),
+            websockets: HashMap::new(),
             cancelled: std::collections::HashSet::new(),
         }
     }
@@ -1566,7 +1612,29 @@ Element.prototype.attachShadow = function (init) {
     return root;
 };
 
-function HTMLElement() {}
+function HTMLElement() {
+    // Called by class-based custom elements via super(). Initialise the mock
+    // element internals so constructors can use this.setAttribute()/etc.
+    if (!this || this === globalThis) return;
+    if (!Object.prototype.hasOwnProperty.call(this, '_attrs')) {
+        this._tag = 'div';
+        this._attrs = {};
+        this._text = '';
+        this._children = [];
+        this._parent = null;
+        this._listeners = {};
+        this._dataset_proxy = null;
+        this._class_list = null;
+        this._value = null;
+        this._checked = null;
+        this._selected = null;
+        this._style_proxy = null;
+        this._style_cache = null;
+        this._style_cache_version = -1;
+        this._content = null;
+        this._shadow_root = null;
+    }
+}
 HTMLElement.prototype = Object.create(Element.prototype);
 HTMLElement.prototype.constructor = HTMLElement;
 
@@ -2177,6 +2245,7 @@ function __make_element__(tag, attrs, text) {
             var old = Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null;
             this._attrs[name] = String(value);
             __mo_queue__(this, 'attributes', name, old, null, null);
+            __notify_attribute__(this, name, old, this._attrs[name]);
         },
         removeAttribute: function (name) {
             name = String(name);
@@ -2184,6 +2253,7 @@ function __make_element__(tag, attrs, text) {
             var old = this._attrs[name];
             delete this._attrs[name];
             __mo_queue__(this, 'attributes', name, old, null, null);
+            __notify_attribute__(this, name, old, null);
         },
         hasAttribute: function (name) { return Object.prototype.hasOwnProperty.call(this._attrs, String(name)); },
         getAttributeNames: function () { return Object.keys(this._attrs); },
@@ -2298,6 +2368,7 @@ function __make_element__(tag, attrs, text) {
             this._children.push(child);
             if (child._parent !== undefined) child._parent = this;
             __mo_queue__(this, 'childList', null, null, [child], []);
+            __notify_connected__(child);
             return child;
         },
         remove: function () {
@@ -2307,6 +2378,7 @@ function __make_element__(tag, attrs, text) {
             var idx = this._children.indexOf(child);
             if (idx >= 0) {
                 __mo_queue__(this, 'childList', null, null, [], [child]);
+                __notify_disconnected__(child);
                 this._children.splice(idx, 1);
                 if (child._parent !== undefined) child._parent = null;
             }
@@ -2337,6 +2409,7 @@ function __make_element__(tag, attrs, text) {
             else this._children.splice(idx, 0, child);
             if (child._parent !== undefined) child._parent = this;
             __mo_queue__(this, 'childList', null, null, [child], []);
+            __notify_connected__(child);
             return child;
         },
         replaceChild: function (newChild, oldChild) {
@@ -2475,6 +2548,9 @@ function __make_element__(tag, attrs, text) {
     }
     var elCtor = __interface_for_tag__(el._tag);
     if (elCtor && elCtor.prototype) Object.setPrototypeOf(el, elCtor.prototype);
+    if (__custom_elements__ && __custom_elements__[el._tag]) {
+        return __upgrade_element__(el);
+    }
     return el;
 }
 
@@ -2513,11 +2589,28 @@ function __sync_inner_text__() {
     var body = __body__ || null;
     if (!body && typeof document !== 'undefined') body = document.body;
     if (body) {
-        body._text = body.textContent;
+        body._text = __inner_text_from_node__(body);
         __inner_text__ = body._text;
     }
     __inner_text_dirty__ = false;
     return __inner_text__;
+}
+function __inner_text_from_node__(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) return node._text || '';
+    if (node.nodeType !== 1) return '';
+    var tag = node._tag;
+    if (tag === 'script' || tag === 'style' || tag === 'noscript'
+        || tag === 'template' || tag === 'head' || tag === 'title'
+        || tag === 'meta' || tag === 'link') return '';
+    if (node._children && node._children.length) {
+        var out = '';
+        for (var i = 0; i < node._children.length; i++) {
+            out += __inner_text_from_node__(node._children[i]);
+        }
+        return out;
+    }
+    return node._text || '';
 }
 function __read_inner_text__() {
     return __sync_inner_text__();
@@ -2712,6 +2805,152 @@ function __clone_node__(node, deep) {
     install(Document.prototype);
     install(DocumentFragment.prototype);
 })();
+
+// Expose the mock element methods on HTMLElement.prototype so class-based
+// custom elements can call this.setAttribute() inside their constructors.
+(function install_element_methods_on_prototype() {
+    var sample = __make_element__('div', {}, '');
+    var names = Object.getOwnPropertyNames(sample);
+    for (var i = 0; i < names.length; i++) {
+        var name = names[i];
+        if (name === 'constructor' || name.charAt(0) === '_') continue;
+        if (Object.getOwnPropertyDescriptor(HTMLElement.prototype, name)) continue;
+        var descriptor = Object.getOwnPropertyDescriptor(sample, name);
+        if (!descriptor) continue;
+        if (typeof descriptor.value === 'function' || descriptor.get || descriptor.set) {
+            try { Object.defineProperty(HTMLElement.prototype, name, descriptor); } catch (e) {}
+        }
+    }
+})();
+
+var __custom_elements__ = {};
+var __custom_waiters__ = {};
+function __node_is_connected__(node) {
+    var current = node;
+    while (current) {
+        if (current === document || current === __body__ || current === __document_element__) {
+            return true;
+        }
+        current = current._parent;
+    }
+    return false;
+}
+function __call_custom__(el, name, arg1, arg2, arg3) {
+    if (!el || typeof el[name] !== 'function') return;
+    try {
+        el[name](arg1, arg2, arg3);
+    } catch (e) {
+        if (typeof __console_log__ === 'function') {
+            __console_log__('[custom element error] ' + name + ': ' + e
+                + (e && e.stack ? '\n' + e.stack : ''));
+        }
+    }
+}
+function __notify_connected__(node) {
+    if (!node) return;
+    if (node._upgraded && !node._connected && __node_is_connected__(node)) {
+        node._connected = true;
+        __call_custom__(node, 'connectedCallback');
+    }
+    for (var i = 0; i < (node._children || []).length; i++) {
+        __notify_connected__(node._children[i]);
+    }
+}
+function __notify_disconnected__(node) {
+    if (!node) return;
+    if (node._upgraded && node._connected) {
+        node._connected = false;
+        __call_custom__(node, 'disconnectedCallback');
+    }
+    for (var i = 0; i < (node._children || []).length; i++) {
+        __notify_disconnected__(node._children[i]);
+    }
+}
+function __notify_attribute__(node, name, oldValue, newValue) {
+    if (!node || !node._upgraded) return;
+    var ctor = node.constructor;
+    var observed = ctor && ctor.observedAttributes;
+    if (!observed || observed.indexOf(String(name)) === -1) return;
+    __call_custom__(node, 'attributeChangedCallback', String(name), oldValue, newValue);
+}
+function __upgrade_in_place__(node) {
+    if (!node || node.nodeType !== 1) return;
+    var ctor = __custom_elements__[node._tag];
+    if (ctor && !node._upgraded) {
+        try {
+            Object.setPrototypeOf(node, ctor.prototype);
+            node._upgraded = true;
+            if (__node_is_connected__(node)) {
+                node._connected = true;
+                __call_custom__(node, 'connectedCallback');
+            }
+        } catch (e) {}
+    }
+    for (var i = 0; i < (node._children || []).length; i++) {
+        __upgrade_in_place__(node._children[i]);
+    }
+}
+function __upgrade_element__(el) {
+    if (!el || !__custom_elements__) return el;
+    var ctor = __custom_elements__[el._tag];
+    if (!ctor) return el;
+    try {
+        var instance = Reflect.construct(ctor, []);
+        var names = Object.getOwnPropertyNames(el);
+        for (var i = 0; i < names.length; i++) {
+            var name = names[i];
+            if (name === '_attrs' || name === '_tag') continue;
+            if (name.charAt(0) !== '_' && Object.prototype.hasOwnProperty.call(instance, name)) {
+                continue;
+            }
+            var descriptor = Object.getOwnPropertyDescriptor(el, name);
+            try { Object.defineProperty(instance, name, descriptor); } catch (e) {}
+        }
+        instance._tag = el._tag;
+        instance._attrs = Object.assign({}, el._attrs, instance._attrs || {});
+        instance._upgraded = true;
+        instance._connected = false;
+        return instance;
+    } catch (e) {
+        if (typeof __console_log__ === 'function') {
+            __console_log__('[custom element construct error] ' + el._tag + ': ' + e);
+        }
+        el._upgraded = true;
+        return el;
+    }
+}
+var customElements = {
+    define: function (name, ctor) {
+        name = String(name);
+        if (!/^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/.test(name)) {
+            var error = new Error('customElements.define: invalid name');
+            error.name = 'SyntaxError';
+            throw error;
+        }
+        if (__custom_elements__[name]) {
+            throw new Error('customElements.define: ' + name + ' is already defined');
+        }
+        __custom_elements__[name] = ctor;
+        var waiters = __custom_waiters__[name] || [];
+        __custom_waiters__[name] = [];
+        for (var i = 0; i < waiters.length; i++) waiters[i](ctor);
+        if (document && document.body) __upgrade_in_place__(document.body);
+    },
+    get: function (name) {
+        return __custom_elements__[String(name)];
+    },
+    whenDefined: function (name) {
+        name = String(name);
+        if (__custom_elements__[name]) return Promise.resolve(__custom_elements__[name]);
+        return new Promise(function (resolve) {
+            if (!__custom_waiters__[name]) __custom_waiters__[name] = [];
+            __custom_waiters__[name].push(resolve);
+        });
+    },
+    upgrade: function (root) {
+        __upgrade_in_place__(root || document.body);
+    }
+};
 function __node_arg__(value) {
     if (typeof value === 'string' || typeof value === 'number') {
         return __make_text_node__(String(value));
@@ -2915,7 +3154,7 @@ function __element_matches__(el, selector) {
 
 function __query_selector_all__(root, selector) {
     var out = [];
-    var parts = String(selector).split(',');
+    var parts = __split_selector_list__(selector);
     var scoped = !!root && root !== document && (root.nodeType === 1 || root.nodeType === 11);
     function visit(node) {
         if (!node || !node._children) return;
@@ -3325,22 +3564,104 @@ function __parse_css_declarations__(text) {
     return out;
 }
 
-function __css_split_selector__(selector) {
-    var text = String(selector).trim();
-    text = text.replace(/\s*>\s*/g, ' > ').replace(/\s*\+\s*/g, ' + ');
-    var raw = text.split(/\s+/);
-    var parts = [];
-    var pending = ' ';
-    for (var i = 0; i < raw.length; i++) {
-        var tok = raw[i];
-        if (!tok) continue;
-        if (tok === '>' || tok === '+') {
-            pending = tok;
+function __split_top_level__(text, separator) {
+    var out = [];
+    var buf = '';
+    var depth = 0;
+    var quote = null;
+    text = String(text);
+    for (var i = 0; i < text.length; i++) {
+        var ch = text.charAt(i);
+        if (quote) {
+            buf += ch;
+            if (ch === quote) quote = null;
             continue;
         }
-        parts.push({ compound: tok, combinator: parts.length === 0 ? null : pending });
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            buf += ch;
+            continue;
+        }
+        if (ch === '(' || ch === '[') {
+            depth++;
+            buf += ch;
+            continue;
+        }
+        if (ch === ')' || ch === ']') {
+            if (depth > 0) depth--;
+            buf += ch;
+            continue;
+        }
+        if (depth === 0 && ch === separator) {
+            out.push(buf);
+            buf = '';
+            continue;
+        }
+        buf += ch;
+    }
+    out.push(buf);
+    return out;
+}
+function __split_selector_list__(text) {
+    return __split_top_level__(text, ',').map(function (part) {
+        return part.trim();
+    }).filter(function (part) {
+        return part.length > 0;
+    });
+}
+function __css_split_selector__(selector) {
+    var text = String(selector).trim();
+    var parts = [];
+    var buf = '';
+    var pending = ' ';
+    var depth = 0;
+    var quote = null;
+    function flush() {
+        var compound = buf.trim();
+        if (!compound) return;
+        parts.push({
+            compound: compound,
+            combinator: parts.length === 0 ? null : pending
+        });
+        buf = '';
         pending = ' ';
     }
+    for (var i = 0; i < text.length; i++) {
+        var ch = text.charAt(i);
+        if (quote) {
+            buf += ch;
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            buf += ch;
+            continue;
+        }
+        if (ch === '(' || ch === '[') {
+            depth++;
+            buf += ch;
+            continue;
+        }
+        if (ch === ')' || ch === ']') {
+            if (depth > 0) depth--;
+            buf += ch;
+            continue;
+        }
+        if (depth === 0) {
+            if (/\s/.test(ch)) {
+                if (buf.trim()) flush();
+                continue;
+            }
+            if (ch === '>' || ch === '+' || ch === '~') {
+                if (buf.trim()) flush();
+                pending = ch;
+                continue;
+            }
+        }
+        buf += ch;
+    }
+    flush();
     return parts;
 }
 
@@ -3391,12 +3712,45 @@ function __nth_matches__(index, arg) {
 
 function __pseudo_matches__(el, name, arg) {
     if (name === 'root') return el === document.documentElement;
+    if (name === 'not') return arg !== undefined && !__selector_matches__(el, arg);
+    if (name === 'is' || name === 'where') {
+        if (arg === undefined) return false;
+        var alternatives = __split_selector_list__(arg);
+        for (var a = 0; a < alternatives.length; a++) {
+            if (__selector_matches__(el, alternatives[a].trim())) return true;
+        }
+        return false;
+    }
+    if (name === 'empty') {
+        for (var e = 0; e < (el._children || []).length; e++) {
+            var child = el._children[e];
+            if (child.nodeType === 1 || child.nodeType === 3) return false;
+        }
+        return true;
+    }
+    if (name === 'checked') return !!el.checked;
+    if (name === 'disabled') return !!el.disabled;
+    if (name === 'enabled') return !el.disabled;
+    if (name === 'required') return el.hasAttribute('required');
+    if (name === 'optional') return !el.hasAttribute('required');
     var sibs = __element_siblings__(el);
     var idx = sibs.indexOf(el);
     if (name === 'first-child') return idx === 0;
     if (name === 'last-child') return idx >= 0 && idx === sibs.length - 1;
     if (name === 'only-child') return sibs.length === 1;
     if (name === 'nth-child') return idx >= 0 && __nth_matches__(idx + 1, arg);
+    if (name === 'nth-last-child') {
+        return idx >= 0 && __nth_matches__(sibs.length - idx, arg);
+    }
+    var sameType = sibs.filter(function (node) { return node._tag === el._tag; });
+    var typeIdx = sameType.indexOf(el);
+    if (name === 'first-of-type') return typeIdx === 0;
+    if (name === 'last-of-type') return typeIdx >= 0 && typeIdx === sameType.length - 1;
+    if (name === 'only-of-type') return sameType.length === 1;
+    if (name === 'nth-of-type') return typeIdx >= 0 && __nth_matches__(typeIdx + 1, arg);
+    if (name === 'nth-last-of-type') {
+        return typeIdx >= 0 && __nth_matches__(sameType.length - typeIdx, arg);
+    }
     return false;
 }
 
@@ -3450,6 +3804,14 @@ function __selector_matches__(el, selector) {
             var sib = node.previousSibling;
             while (sib && sib.nodeType !== 1) sib = sib.previousSibling;
             return matchAt(sib, idx - 1);
+        }
+        if (comb === '~') {
+            var prev = node.previousSibling;
+            while (prev) {
+                if (prev.nodeType === 1 && matchAt(prev, idx - 1)) return true;
+                prev = prev.previousSibling;
+            }
+            return false;
         }
         var p = node._parent;
         while (p) {
@@ -3545,7 +3907,7 @@ function __parse_css__(css) {
             if (prop === 'display' || prop === 'visibility' || prop.indexOf('--') === 0) keep = true;
         }
         if (!keep) continue;
-        var selectors = selectorText.split(',');
+        var selectors = __split_selector_list__(selectorText);
         for (var s = 0; s < selectors.length; s++) {
             var sel = selectors[s].trim();
             if (!sel) continue;
@@ -4070,6 +4432,34 @@ var __location_state__ = {
     origin: 'https://example.invalid'
 };
 var __cors_enabled__ = false;
+var __noc_allowed_origins__ = [];
+var __noc_block_private__ = false;
+function __host_is_private__(hostname) {
+    var host = String(hostname || '').toLowerCase();
+    if (host.charAt(0) === '[' && host.charAt(host.length - 1) === ']') {
+        host = host.slice(1, -1);
+    }
+    if (host === 'localhost' || host === '::1' || host === '0.0.0.0') return true;
+    if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)
+        || /^169\.254\./.test(host)
+        || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(host)) return true;
+    if (/^f[cd][0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host)) return true;
+    return false;
+}
+function __url_blocked_by_policy__(url) {
+    var u;
+    try { u = new URL(String(url)); } catch (e) { return true; }
+    if (__noc_block_private__ && __host_is_private__(u.hostname)) return true;
+    if (__noc_allowed_origins__.length) {
+        if (__noc_allowed_origins__.indexOf('*') !== -1) return false;
+        var origin = u.origin;
+        if (u.protocol === 'ws:') origin = 'http://' + u.host;
+        else if (u.protocol === 'wss:') origin = 'https://' + u.host;
+        if (origin === location.origin) return false;
+        return __noc_allowed_origins__.indexOf(origin) === -1;
+    }
+    return false;
+}
 function __apply_location_url__(value) {
     try {
         var u = new URL(String(value), __location_state__.href);
@@ -4092,6 +4482,12 @@ function __navigate__(value) {
     try {
         u = new URL(String(value), before);
     } catch (e) {
+        return;
+    }
+    if (__url_blocked_by_policy__(u.href)) {
+        if (typeof __console_log__ === 'function') {
+            __console_log__('[navigation blocked] policy: ' + u.href);
+        }
         return;
     }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') {
@@ -6346,7 +6742,7 @@ fn pump_events(
                 let pending = event_loop.borrow_mut().fetches.remove(&id);
                 if let Some(pending) = pending {
                     match result {
-                        Ok((status, headers_json, stream_id, cmd_tx)) => {
+                        Ok((status, headers_json, stream_id, cmd_tx, final_url, redirected)) => {
                             event_loop.borrow_mut().streams.insert(stream_id, cmd_tx);
                             if let Ok(func) = pending.on_resolve.restore(ctx) {
                                 let (result, tripped) = call_with_budget(|| {
@@ -6354,6 +6750,8 @@ fn pump_events(
                                         status,
                                         headers_json,
                                         stream_id,
+                                        final_url,
+                                        redirected,
                                     ))
                                 });
                                 if tripped {
@@ -6436,6 +6834,28 @@ fn pump_events(
                             }
                         }
                     }
+                }
+            }
+            LoopEvent::Msg(LoopMsg::WebSocketEvent { id, json }) => {
+                let callback = event_loop
+                    .borrow()
+                    .websockets
+                    .get(&id)
+                    .map(|socket| socket.on_event.clone());
+                if let Some(callback) = callback {
+                    if let Ok(func) = callback.restore(ctx) {
+                        let (result, tripped) =
+                            call_with_budget(|| func.call::<_, rquickjs::Value>((json.clone(),)));
+                        if tripped {
+                            return Err(page_unresponsive_error("websocket callback"));
+                        }
+                        if let Err(e) = result {
+                            eprintln!("[noc-spike] websocket #{} callback error: {}", id, e);
+                        }
+                    }
+                }
+                if json.contains("\"type\":\"close\"") || json.contains("\"type\":\"error\"") {
+                    event_loop.borrow_mut().websockets.remove(&id);
                 }
             }
         }
@@ -6580,18 +7000,18 @@ fn run_pipeline_inner_ext(
     // The async client is per pipeline/runtime: sharing one across short-lived
     // runtimes (as tests do) can strand pooled connections, while the blocking
     // client below owns its own runtime and is safe to share process-wide.
-    let http_client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .user_agent(BROWSER_USER_AGENT)
-        .cookie_provider(std::sync::Arc::clone(cookie_jar()))
-        .redirect(reqwest::redirect::Policy::limited(max_redirects()))
-        .build()?;
-    // Cross-origin requests with credentials=omit/same-origin must not attach
-    // cookies. This client has no cookie provider.
     let http_client_no_cookies = reqwest::Client::builder()
         .use_rustls_tls()
         .user_agent(BROWSER_USER_AGENT)
         .redirect(reqwest::redirect::Policy::limited(max_redirects()))
+        .build()?;
+    // `redirect: manual` client. The JS fetch layer follows redirects itself
+    // so it can enforce CORS, credential, and method rules per hop. Async fetch
+    // attaches/stores cookies explicitly so SameSite request context is applied.
+    let http_client_manual_no_cookies = reqwest::Client::builder()
+        .use_rustls_tls()
+        .user_agent(BROWSER_USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let script_client = shared_blocking_client().clone();
     let (loop_tx, mut loop_rx) = tokio::sync::mpsc::unbounded_channel::<LoopMsg>();
@@ -6827,8 +7247,8 @@ fn run_pipeline_inner_ext(
             // by reqwest::Response::bytes_stream().
             {
                 let el_state = Rc::clone(&event_loop);
-                let client = http_client.clone();
                 let no_cookies = http_client_no_cookies.clone();
+                let manual_no_cookies = http_client_manual_no_cookies.clone();
                 let handle = tokio_handle.clone();
                 let tx = loop_tx.clone();
                 globals.set(
@@ -6839,9 +7259,12 @@ fn run_pipeline_inner_ext(
                               method: String,
                               headers_json: String,
                               body: Option<String>,
-                              use_cookies: bool,
+                              options: i64,
                               on_resolve: Function<'_>,
                               on_reject: Function<'_>| {
+                            let use_cookies = options & 1 != 0;
+                            let follow_redirects = options & 2 != 0;
+                            let cross_site = options & 4 != 0;
                             let resolve_ctx = on_resolve.ctx().clone();
                             let reject_ctx = on_reject.ctx().clone();
                             let p_resolve = Persistent::save(&resolve_ctx, on_resolve);
@@ -6881,15 +7304,25 @@ fn run_pipeline_inner_ext(
                                 return id;
                             }
 
-                            let client = if use_cookies {
-                                client.clone()
-                            } else {
+                            let client = if follow_redirects {
                                 no_cookies.clone()
+                            } else {
+                                manual_no_cookies.clone()
                             };
                             let tx = tx.clone();
                             let stream_handle = handle.clone();
                             handle.spawn(async move {
+                                let cookie_url = url::Url::parse(&url).ok();
                                 let mut request = client.request(method, &url);
+                                if use_cookies {
+                                    if let Some(cookie_url) = &cookie_url {
+                                        if let Some(cookie) = cookie_jar()
+                                            .request_cookie_header_for(cookie_url, cross_site)
+                                        {
+                                            request = request.header("cookie", cookie);
+                                        }
+                                    }
+                                }
                                 for (name, value) in headers {
                                     request = request.header(name, value);
                                 }
@@ -6911,7 +7344,17 @@ fn run_pipeline_inner_ext(
                                 };
                                 match response {
                                     Ok(resp) => {
+                                        if use_cookies {
+                                            if let Some(cookie_url) = &cookie_url {
+                                                cookie_jar().store_response_headers(
+                                                    resp.headers(),
+                                                    cookie_url,
+                                                );
+                                            }
+                                        }
                                         let status = resp.status().as_u16();
+                                        let final_url = resp.url().to_string();
+                                        let was_redirected = final_url != url_label;
                                         if std::env::var_os("NOC_TRACE_FETCH").is_some() {
                                             eprintln!(
                                                 "[fetch] {} {} -> {}",
@@ -6954,7 +7397,14 @@ fn run_pipeline_inner_ext(
                                         });
                                         let _ = tx.send(LoopMsg::FetchHeaders {
                                             id,
-                                            result: Ok((status, headers_json, stream_id, cmd_tx)),
+                                            result: Ok((
+                                                status,
+                                                headers_json,
+                                                stream_id,
+                                                cmd_tx,
+                                                final_url,
+                                                was_redirected,
+                                            )),
                                         });
                                     }
                                     Err(e) => {
@@ -6987,6 +7437,213 @@ fn run_pipeline_inner_ext(
                             if let Some(cancel) = pending.cancel {
                                 let _ = cancel.send(());
                             }
+                        }
+                    })?,
+                )?;
+            }
+
+            // Bridge: WebSocket connect/send/close. Each socket runs on the
+            // page's tokio runtime; events are marshalled back as JSON.
+            {
+                let el_state = Rc::clone(&event_loop);
+                let handle = tokio_handle.clone();
+                let tx = loop_tx.clone();
+                let origin = base_url
+                    .and_then(|base| url::Url::parse(base).ok())
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_else(|| "https://example.invalid".to_string());
+                globals.set(
+                    "__native_ws_connect__",
+                    Function::new(ctx.clone(), move |url: String, on_event: Function<'_>| -> usize {
+                        let mut state = el_state.borrow_mut();
+                        let id = state.next_id;
+                        state.next_id += 1;
+                        let cb_ctx = on_event.ctx().clone();
+                        let persistent = Persistent::save(&cb_ctx, on_event);
+                        let (cmd_tx, mut cmd_rx) =
+                            tokio::sync::mpsc::unbounded_channel::<WsCommand>();
+                        state.websockets.insert(
+                            id,
+                            PendingWebSocket {
+                                on_event: persistent,
+                                send: cmd_tx,
+                            },
+                        );
+                        drop(state);
+
+                        let tx = tx.clone();
+                        let origin = origin.clone();
+                        handle.spawn(async move {
+                            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                            use tokio_tungstenite::tungstenite::Message;
+
+                            let send_event = |json: String| {
+                                let _ = tx.send(LoopMsg::WebSocketEvent { id, json });
+                            };
+                            let mut request = match url.as_str().into_client_request() {
+                                Ok(request) => request,
+                                Err(e) => {
+                                    send_event(
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "message": e.to_string()
+                                        })
+                                        .to_string(),
+                                    );
+                                    return;
+                                }
+                            };
+                            if let Ok(value) =
+                                reqwest::header::HeaderValue::from_str(&origin)
+                            {
+                                request.headers_mut().insert("origin", value);
+                            }
+                            match tokio_tungstenite::connect_async(request).await {
+                                Ok((stream, _response)) => {
+                                    send_event("{\"type\":\"open\"}".to_string());
+                                    let (mut write, mut read) = stream.split();
+                                    loop {
+                                        tokio::select! {
+                                            command = cmd_rx.recv() => {
+                                                match command {
+                                                    Some(WsCommand::Text(text)) => {
+                                                        if let Err(e) =
+                                                            write.send(Message::Text(text.into())).await
+                                                        {
+                                                            send_event(
+                                                                serde_json::json!({
+                                                                    "type": "error",
+                                                                    "message": e.to_string()
+                                                                })
+                                                                .to_string(),
+                                                            );
+                                                            break;
+                                                        }
+                                                    }
+                                                    Some(WsCommand::Close(code, reason)) => {
+                                                        let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                                            code: code
+                                                                .unwrap_or(1000)
+                                                                .into(),
+                                                            reason: reason.into(),
+                                                        };
+                                                        let _ = write
+                                                            .send(Message::Close(Some(frame)))
+                                                            .await;
+                                                        break;
+                                                    }
+                                                    None => break,
+                                                }
+                                            }
+                                            message = read.next() => {
+                                                match message {
+                                                    Some(Ok(Message::Text(text))) => {
+                                                        send_event(
+                                                            serde_json::json!({
+                                                                "type": "message",
+                                                                "data": text.to_string()
+                                                            })
+                                                            .to_string(),
+                                                        );
+                                                    }
+                                                    Some(Ok(Message::Binary(bytes))) => {
+                                                        send_event(
+                                                            serde_json::json!({
+                                                                "type": "message",
+                                                                "data": String::from_utf8_lossy(&bytes)
+                                                            })
+                                                            .to_string(),
+                                                        );
+                                                    }
+                                                    Some(Ok(Message::Ping(payload))) => {
+                                                        let _ = write.send(Message::Pong(payload)).await;
+                                                    }
+                                                    Some(Ok(Message::Close(frame))) => {
+                                                        let code = frame
+                                                            .as_ref()
+                                                            .map(|frame| u16::from(frame.code))
+                                                            .unwrap_or(1000);
+                                                        let reason = frame
+                                                            .as_ref()
+                                                            .map(|frame| frame.reason.to_string())
+                                                            .unwrap_or_default();
+                                                        send_event(
+                                                            serde_json::json!({
+                                                                "type": "close",
+                                                                "code": code,
+                                                                "reason": reason,
+                                                                "wasClean": true
+                                                            })
+                                                            .to_string(),
+                                                        );
+                                                        break;
+                                                    }
+                                                    Some(Ok(_)) => {}
+                                                    Some(Err(e)) => {
+                                                        send_event(
+                                                            serde_json::json!({
+                                                                "type": "error",
+                                                                "message": e.to_string()
+                                                            })
+                                                            .to_string(),
+                                                        );
+                                                        break;
+                                                    }
+                                                    None => {
+                                                        send_event(
+                                                            "{\"type\":\"close\",\"code\":1006,\"reason\":\"\",\"wasClean\":false}".to_string(),
+                                                        );
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    send_event(
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "message": e.to_string()
+                                        })
+                                        .to_string(),
+                                    );
+                                    send_event(
+                                        "{\"type\":\"close\",\"code\":1006,\"reason\":\"\",\"wasClean\":false}".to_string(),
+                                    );
+                                }
+                            }
+                        });
+                        id
+                    })?,
+                )?;
+            }
+            {
+                let el_state = Rc::clone(&event_loop);
+                globals.set(
+                    "__native_ws_send__",
+                    Function::new(ctx.clone(), move |id: usize, text: String| {
+                        if let Some(socket) = el_state.borrow().websockets.get(&id) {
+                            let _ = socket.send.send(WsCommand::Text(text));
+                        }
+                    })?,
+                )?;
+            }
+            {
+                let el_state = Rc::clone(&event_loop);
+                globals.set(
+                    "__native_ws_close__",
+                    Function::new(ctx.clone(), move |id: usize, code: i32, reason: String| {
+                        let send = el_state
+                            .borrow()
+                            .websockets
+                            .get(&id)
+                            .map(|socket| socket.send.clone());
+                        if let Some(send) = send {
+                            let _ = send.send(WsCommand::Close(
+                                u16::try_from(code).ok(),
+                                reason,
+                            ));
                         }
                     })?,
                 )?;
@@ -7256,10 +7913,12 @@ function __noc_rejected_module_count__() {
     return rejected;
 }
 
-function __response_from_native__(status, headersJson, streamId) {
+function __response_from_native__(status, headersJson, streamId, finalUrl, redirected) {
     var response = new Response(null, {
         status: status,
-        headers: JSON.parse(headersJson || '{}')
+        headers: JSON.parse(headersJson || '{}'),
+        url: finalUrl || '',
+        redirected: !!redirected
     });
     response.body = __readable_stream_from_native__(streamId);
     return response;
@@ -7292,7 +7951,7 @@ function __cors_simple_header__(name, value) {
         || value === 'multipart/form-data'
         || value === 'text/plain';
 }
-function __start_native_fetch__(url, method, headers, body, useCookies) {
+function __start_native_fetch__(url, method, headers, body, useCookies, followRedirects, crossSite) {
     var control = { id: 0 };
     control.promise = new Promise(function (resolve, reject) {
         control.id = __native_fetch__(
@@ -7300,9 +7959,13 @@ function __start_native_fetch__(url, method, headers, body, useCookies) {
             method,
             JSON.stringify(headers),
             body,
-            useCookies,
-            function (status, headersJson, streamId) {
-                resolve(__response_from_native__(status, headersJson, streamId));
+            (useCookies ? 1 : 0)
+                | (followRedirects ? 2 : 0)
+                | (crossSite ? 4 : 0),
+            function (status, headersJson, streamId, finalUrl, redirected) {
+                resolve(__response_from_native__(
+                    status, headersJson, streamId, finalUrl, redirected
+                ));
             },
             function (errMsg) {
                 reject(new Error(errMsg));
@@ -7325,7 +7988,7 @@ function __cors_preflight__(url, method, headers) {
         'access-control-request-method': method
     };
     if (names.length) preflight['access-control-request-headers'] = names.join(',');
-    return __start_native_fetch__(url, 'OPTIONS', preflight, null, false).promise
+    return __start_native_fetch__(url, 'OPTIONS', preflight, null, false, false, false).promise
         .then(function (response) {
             var allowOrigin = response.headers.get('access-control-allow-origin');
             if (allowOrigin !== '*' && allowOrigin !== location.origin) {
@@ -7347,6 +8010,18 @@ function __cors_preflight__(url, method, headers) {
             }
             return true;
         });
+}
+function __cors_validate_redirect__(response, credentialsInclude) {
+    var allowOrigin = response.headers.get('access-control-allow-origin');
+    if (allowOrigin !== '*' && allowOrigin !== location.origin) {
+        throw new TypeError('CORS redirect: origin not allowed');
+    }
+    if (credentialsInclude) {
+        if (allowOrigin === '*') throw new TypeError('CORS redirect: wildcard with credentials');
+        if (response.headers.get('access-control-allow-credentials') !== 'true') {
+            throw new TypeError('CORS redirect: credentials not allowed');
+        }
+    }
 }
 function __cors_validate_response__(response, credentialsInclude) {
     var allowOrigin = response.headers.get('access-control-allow-origin');
@@ -7381,21 +8056,17 @@ function fetch(input, init) {
             reject(new TypeError('fetch: unsupported URL scheme ' + (scheme || '(invalid)')));
             return;
         }
+        if (__url_blocked_by_policy__(request.url)) {
+            reject(new TypeError('fetch: blocked by navigation policy'));
+            return;
+        }
 
-        var sameOrigin = !__cors_enabled__
-            || __fetch_origin__(request.url) === location.origin;
-        var enforceCors = __cors_enabled__ && !sameOrigin;
         var credentials = request.credentials || 'same-origin';
-        var includeCredentials = sameOrigin
-            ? credentials !== 'omit'
-            : credentials === 'include';
 
         var headers = {};
         request.headers.forEach(function (value, name) {
             if (name !== 'cookie' && name !== 'host') headers[name] = value;
         });
-        if (enforceCors && request.mode !== 'no-cors') headers.origin = location.origin;
-
         var body = null;
         if (request.body !== null && request.body !== undefined
             && request.method !== 'GET' && request.method !== 'HEAD') {
@@ -7408,17 +8079,6 @@ function fetch(input, init) {
                 body = new TextDecoder('utf-8').decode(request.body._bytes);
             } else {
                 body = String(request.body);
-            }
-        }
-
-        var simple = __cors_simple_method__(request.method);
-        if (simple) {
-            for (var name in headers) {
-                if (name === 'origin') continue;
-                if (!__cors_simple_header__(name, headers[name])) {
-                    simple = false;
-                    break;
-                }
             }
         }
 
@@ -7452,36 +8112,201 @@ function fetch(input, init) {
         }
         if (signal) signal.addEventListener('abort', onAbort);
 
-        var chain;
-        if (enforceCors && request.mode !== 'no-cors' && !simple) {
-            controls.push({ id: 0, promise: __cors_preflight__(request.url, request.method, headers) });
-            chain = controls[0].promise.then(function () {
+        var maxRedirects = typeof __noc_max_redirects__ === 'number'
+            ? __noc_max_redirects__ : 10;
+        var currentUrl = request.url;
+        var currentMethod = request.method;
+        var currentBody = body;
+        var redirects = 0;
+        var redirected = false;
+
+        function isRedirect(status) {
+            return status === 301 || status === 302 || status === 303
+                || status === 307 || status === 308;
+        }
+        function finalize(response, enforce) {
+            var reqSame = !__cors_enabled__ || __fetch_origin__(currentUrl) === location.origin;
+            var include = reqSame ? credentials !== 'omit' : credentials === 'include';
+            if (enforce && request.mode !== 'no-cors') {
+                __cors_validate_response__(response, include);
+            }
+            response.url = currentUrl;
+            response.redirected = redirected;
+            return response;
+        }
+        function attempt() {
+            var reqSame = !__cors_enabled__ || __fetch_origin__(currentUrl) === location.origin;
+            var enforce = __cors_enabled__ && !reqSame;
+            var include = reqSame ? credentials !== 'omit' : credentials === 'include';
+            var attemptHeaders = {};
+            for (var name in headers) {
+                if (Object.prototype.hasOwnProperty.call(headers, name)) {
+                    attemptHeaders[name] = headers[name];
+                }
+            }
+            if (enforce && request.mode !== 'no-cors') {
+                attemptHeaders.origin = location.origin;
+            }
+            var simpleReq = __cors_simple_method__(currentMethod);
+            if (simpleReq) {
+                for (var headerName in attemptHeaders) {
+                    if (headerName === 'origin') continue;
+                    if (!__cors_simple_header__(headerName, attemptHeaders[headerName])) {
+                        simpleReq = false;
+                        break;
+                    }
+                }
+            }
+            var preflight = (enforce && request.mode !== 'no-cors' && !simpleReq)
+                ? __cors_preflight__(currentUrl, currentMethod, attemptHeaders)
+                : Promise.resolve(true);
+            return preflight.then(function () {
+                // Real pages follow redirects in JS to enforce CORS and
+                // credential/method rules on every hop. Inline/test pipelines
+                // keep native following for compatibility.
+                var follow = !__cors_enabled__;
+                var crossSite = __cors_enabled__ && !reqSame;
                 var control = __start_native_fetch__(
-                    request.url, request.method, headers, body, includeCredentials
+                    currentUrl, currentMethod, attemptHeaders, currentBody, include, follow,
+                    crossSite
                 );
                 controls.push(control);
                 return control.promise;
-            });
-        } else {
-            var control = __start_native_fetch__(
-                request.url, request.method, headers, body, includeCredentials
-            );
-            controls.push(control);
-            chain = control.promise;
-        }
-        chain.then(function (response) {
-            try {
-                if (enforceCors && request.mode !== 'no-cors') {
-                    __cors_validate_response__(response, includeCredentials);
+            }).then(function (response) {
+                if (__cors_enabled__ && isRedirect(response.status)
+                    && request.redirect !== 'manual') {
+                    if (request.redirect === 'error') {
+                        throw new TypeError('fetch: redirect blocked');
+                    }
+                    var locationHeader = response.headers.get('location');
+                    if (!locationHeader) return finalize(response, enforce);
+                    if (enforce && request.mode !== 'no-cors') {
+                        __cors_validate_redirect__(response, include);
+                    }
+                    redirects++;
+                    if (redirects > maxRedirects) {
+                        throw new TypeError('fetch: too many redirects');
+                    }
+                    var next;
+                    try {
+                        next = new URL(locationHeader, currentUrl).href;
+                    } catch (e) {
+                        throw new TypeError('fetch: invalid redirect URL');
+                    }
+                    var nextScheme = __fetch_scheme__(next);
+                    if (nextScheme !== 'http:' && nextScheme !== 'https:') {
+                        throw new TypeError('fetch: unsupported redirect scheme');
+                    }
+                    if (__url_blocked_by_policy__(next)) {
+                        throw new TypeError('fetch: redirect blocked by policy');
+                    }
+                    if (response.status === 303
+                        || ((response.status === 301 || response.status === 302)
+                            && currentMethod === 'POST')) {
+                        currentMethod = 'GET';
+                        currentBody = null;
+                        delete headers['content-type'];
+                        delete headers['content-length'];
+                    }
+                    currentUrl = next;
+                    redirected = true;
+                    return attempt();
                 }
-            } catch (error) {
-                finishReject(error);
-                return;
-            }
-            finishResolve(response);
-        }, finishReject);
+                return finalize(response, enforce);
+            });
+        }
+        attempt().then(finishResolve, finishReject);
     });
 }
+
+function WebSocket(url, protocols) {
+    if (!(this instanceof WebSocket)) return new WebSocket(url, protocols);
+    var parsed;
+    try {
+        parsed = new URL(String(url), location.href);
+    } catch (e) {
+        var syntax = new Error('WebSocket: invalid URL');
+        syntax.name = 'SyntaxError';
+        throw syntax;
+    }
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+        var scheme = new Error('WebSocket: URL scheme must be ws or wss');
+        scheme.name = 'SyntaxError';
+        throw scheme;
+    }
+    if (__url_blocked_by_policy__(parsed.href)) {
+        var blocked = new Error('WebSocket: blocked by navigation policy');
+        blocked.name = 'SecurityError';
+        throw blocked;
+    }
+    this.url = parsed.href;
+    this.readyState = WebSocket.CONNECTING;
+    this.bufferedAmount = 0;
+    this.extensions = '';
+    this.protocol = '';
+    this.binaryType = 'blob';
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    var self = this;
+    this._id = __native_ws_connect__(this.url, function (json) {
+        var data;
+        try { data = JSON.parse(json); } catch (e) { return; }
+        if (data.type === 'open') self.readyState = WebSocket.OPEN;
+        var event;
+        if (data.type === 'message') {
+            event = new MessageEvent('message', { data: data.data });
+        } else if (data.type === 'close') {
+            self.readyState = WebSocket.CLOSED;
+            event = new Event('close');
+            event.code = data.code === undefined ? 1006 : data.code;
+            event.reason = data.reason || '';
+            event.wasClean = !!data.wasClean;
+        } else if (data.type === 'error') {
+            self.readyState = WebSocket.CLOSED;
+            event = new Event('error');
+            event.message = data.message || '';
+        } else {
+            event = new Event(data.type);
+        }
+        self.dispatchEvent(event);
+    });
+}
+WebSocket.prototype = Object.create(EventTarget.prototype);
+WebSocket.prototype.constructor = WebSocket;
+WebSocket.CONNECTING = 0;
+WebSocket.OPEN = 1;
+WebSocket.CLOSING = 2;
+WebSocket.CLOSED = 3;
+WebSocket.prototype.CONNECTING = 0;
+WebSocket.prototype.OPEN = 1;
+WebSocket.prototype.CLOSING = 2;
+WebSocket.prototype.CLOSED = 3;
+WebSocket.prototype.dispatchEvent = function (event) {
+    var handler = this['on' + event.type];
+    if (typeof handler === 'function') {
+        try { handler.call(this, event); } catch (e) {}
+    }
+    return EventTarget.prototype.dispatchEvent.call(this, event);
+};
+WebSocket.prototype.send = function (data) {
+    if (this.readyState !== WebSocket.OPEN) {
+        var error = new Error('WebSocket is not open');
+        error.name = 'InvalidStateError';
+        throw error;
+    }
+    __native_ws_send__(this._id, String(data));
+};
+WebSocket.prototype.close = function (code, reason) {
+    if (this.readyState >= WebSocket.CLOSING) return;
+    this.readyState = WebSocket.CLOSING;
+    __native_ws_close__(
+        this._id,
+        code === undefined ? 1000 : Number(code),
+        reason === undefined ? '' : String(reason)
+    );
+};
 "#;
             let bootstrap = format!(
                 "{}\n{}\n{}",
@@ -7492,6 +8317,27 @@ function fetch(input, init) {
 
             ctx.eval::<(), _>(bootstrap)?;
             phase!("bootstrap JS");
+            {
+                let allowed: Vec<String> = std::env::var("NOC_ALLOWED_ORIGINS")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                globals.set(
+                    "__noc_allowed_origins_json__",
+                    serde_json::to_string(&allowed).unwrap_or_else(|_| "[]".to_string()),
+                )?;
+                let _ = ctx.eval::<(), _>(
+                    "__noc_allowed_origins__ = JSON.parse(__noc_allowed_origins_json__);",
+                );
+                globals.set(
+                    "__noc_block_private__",
+                    std::env::var_os("NOC_BLOCK_PRIVATE_NETWORK").is_some(),
+                )?;
+                globals.set("__noc_max_redirects__", max_redirects() as i64)?;
+            }
             if std::env::var_os("NOC_TRACE_EVENTS").is_some() {
                 let _ = ctx.eval::<(), _>("globalThis.__noc_event_trace__ = true;");
             }
@@ -7678,6 +8524,7 @@ function fetch(input, init) {
         state.fetches.clear();
         state.reads.clear();
         state.streams.clear();
+        state.websockets.clear();
         state.cancelled.clear();
     }
     rt.run_gc();

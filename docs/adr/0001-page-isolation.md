@@ -202,25 +202,48 @@ Rationale:
 - Testing must cover worker death, IPC framing, timeout kills, and terminal
   restoration independently of page behavior.
 
-## Implementation status (session 36)
+## Implementation status (session 38)
 
 Implemented:
 
 - `noc --page-worker <url>` runs the engine in a child process; the TUI parent
-  only speaks line-delimited JSON (`Command` in, `UiEvent` out).
-- `WorkerSession` owns the child, bridges stdin/stdout on threads, sends `Quit`
-  on drop, kills after a 500 ms grace period, and reports an unexpected exit as
-  a recoverable error. `r` respawns a worker for the current URL.
-- Windows: Job Object with `KILL_ON_JOB_CLOSE` and `PROCESS_MEMORY`
-  (`NOC_WORKER_MEMORY_MB`). Unix: `RLIMIT_AS`; `RLIMIT_CPU` when
-  `NOC_WORKER_CPU_SECONDS` is set.
+  only speaks **length-prefixed JSON frames** with a protocol version
+  handshake, a 64 MiB frame cap, a bounded event channel, and explicit
+  malformed/oversized-frame handling.
+- The worker starts with a **scrubbed environment**: only OS essentials,
+  proxy variables, and `NOC_*` settings are inherited. User API keys and
+  unrelated secrets are not exposed to page code.
+- `WorkerSession` owns the child, sends `Quit` on drop, kills after a 500 ms
+  grace period, and reports an unexpected exit as a recoverable error. `r`
+  respawns a worker for the current URL.
+- Windows: Job Object with `KILL_ON_JOB_CLOSE`, per-process and per-job memory
+  limits (`NOC_WORKER_MEMORY_MB`), `ACTIVE_PROCESS=1` (no child processes),
+  die-on-unhandled-exception, and UI restrictions that deny clipboard,
+  desktop, global atom, display-setting, and exit-Windows access.
+- Linux: `RLIMIT_AS`, optional `RLIMIT_CPU`, `RLIMIT_CORE=0`, non-dumpable,
+  `no_new_privs`, and a seccomp-BPF denylist for exec/fork-adjacent process
+  creation, mount/namespace changes, ptrace, kernel module and keyring
+  operations, and similar escape primitives. Threads and network stay
+  available. `NOC_NO_SECCOMP=1` opts out.
+- Fetch/navigation policy: HTTP(S)-only fetch; `file:` navigation only from a
+  file document; optional `NOC_ALLOWED_ORIGINS` allowlist and
+  `NOC_BLOCK_PRIVATE_NETWORK=1`; CORS is checked on **every redirect hop**;
+  SameSite Strict/Lax cookies are suppressed for cross-site subresources.
 - The worker engine runs on a large-stack thread, preserving the pre-split
   stack budget.
-- Tests: `tests/worker_test.rs` loads a page through the real child protocol
-  and verifies the orphan guard (stdin EOF exits the worker).
+- Tests cover worker handshake/load/IPC frames, oversized frames, malformed
+  commands, stdin-EOF orphan cleanup, spawned WebSocket traffic, custom
+  elements, CSS selector depth, and the React/Svelte TodoMVC acceptance flow.
 
-Not implemented yet: OS sandboxing (AppContainer/seccomp/namespaces), binary
-IPC framing, snapshot compression, multi-page/tab workers, and idle eviction.
+Still not implemented:
+
+- Windows AppContainer/restricted-token creation. The Job Object is the
+  practical confinement layer; AppContainer requires granting package access
+  to the executable and a profile lifecycle that is not yet built.
+- Linux mount/user namespaces or Landlock path confinement. Seccomp and
+  rlimits are the current Linux layer.
+- Multi-page/tab workers, idle eviction, binary snapshot compression, and a
+  pre-warmed worker for the sub-second launch target.
 
 ## Open questions
 

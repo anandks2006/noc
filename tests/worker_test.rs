@@ -1,16 +1,19 @@
 //! End-to-end tests for the `noc --page-worker` process boundary.
 //!
-//! These exercise the real child executable, the line-delimited JSON protocol,
-//! and the orphan guard that makes a worker exit when its parent closes stdin.
+//! These exercise the real child executable, the length-prefixed JSON protocol,
+//! handshake, and the orphan guard that makes a worker exit when its parent
+//! closes stdin.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use noc_spike::interactive::{Command as PageCommand, UiEvent};
+use noc_spike::interactive::{
+    read_frame, write_frame, Command as PageCommand, UiEvent, IPC_PROTOCOL_VERSION,
+};
 
 struct Worker {
     child: Child,
@@ -33,18 +36,24 @@ impl Worker {
         let stdin = child.stdin.take().expect("worker stdin");
         let (tx, events) = mpsc::channel();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if line.trim().is_empty() {
+            let mut reader = BufReader::new(stdout);
+            let mut handshaken = false;
+            loop {
+                let payload = match read_frame(&mut reader) {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => break,
+                    Err(e) => panic!("worker IPC framing error: {e}"),
+                };
+                let event: UiEvent =
+                    serde_json::from_slice(&payload).expect("worker emitted invalid JSON");
+                if let UiEvent::Ready { protocol } = event {
+                    assert_eq!(protocol, IPC_PROTOCOL_VERSION, "protocol mismatch");
+                    handshaken = true;
                     continue;
                 }
-                match serde_json::from_str::<UiEvent>(&line) {
-                    Ok(event) => {
-                        if tx.send(event).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => panic!("worker emitted invalid JSON: {e}\n{line}"),
+                assert!(handshaken, "worker event before handshake");
+                if tx.send(event).is_err() {
+                    break;
                 }
             }
         });
@@ -57,10 +66,14 @@ impl Worker {
     }
 
     fn send(&mut self, command: &PageCommand) {
-        let json = serde_json::to_string(command).expect("encode command");
+        let json = serde_json::to_vec(command).expect("encode command");
         let stdin = self.stdin.as_mut().expect("worker stdin still open");
-        writeln!(stdin, "{json}").expect("write command");
-        stdin.flush().expect("flush command");
+        write_frame(stdin, &json).expect("write command");
+    }
+
+    fn send_raw_frame(&mut self, payload: &[u8]) {
+        let stdin = self.stdin.as_mut().expect("worker stdin still open");
+        write_frame(stdin, payload).expect("write raw frame");
     }
 
     fn wait_for_loaded(&self) -> String {
@@ -70,6 +83,7 @@ impl Worker {
             match self.events.recv_timeout(remaining.min(Duration::from_millis(500))) {
                 Ok(UiEvent::Loaded { snapshot, .. }) => return snapshot.text,
                 Ok(UiEvent::Error(message)) => panic!("worker reported error: {message}"),
+                Ok(UiEvent::Ready { .. }) => {}
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
                     panic!("timed out waiting for Loaded event")
@@ -151,4 +165,33 @@ fn page_worker_exits_when_parent_closes_stdin() {
         worker.wait_exit(Duration::from_secs(10)),
         "worker survived stdin EOF (orphan guard failed)"
     );
+}
+
+#[test]
+fn page_worker_rejects_oversized_frame_lengths() {
+    let url = serve_html("<!DOCTYPE html><html><body>frame-limit</body></html>");
+    let mut worker = Worker::spawn(&url);
+    // 0xFFFFFFFF length: the worker must refuse to allocate it and stop.
+    let stdin = worker.stdin.as_mut().expect("worker stdin");
+    stdin.write_all(&[0xFF, 0xFF, 0xFF, 0xFF]).expect("raw length");
+    stdin.flush().expect("flush");
+    assert!(
+        worker.wait_exit(Duration::from_secs(10)),
+        "worker did not stop after an oversized frame header"
+    );
+}
+
+#[test]
+fn page_worker_rejects_malformed_json_but_stays_alive() {
+    let url = serve_html("<!DOCTYPE html><html><body>survives-bad-frame</body></html>");
+    let mut worker = Worker::spawn(&url);
+    assert!(worker.wait_for_loaded().contains("survives-bad-frame"));
+    worker.send_raw_frame(b"{not a command");
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        worker.stdin.is_some(),
+        "worker stdin should remain open after a malformed command"
+    );
+    worker.send(&PageCommand::Quit);
+    assert!(worker.wait_exit(Duration::from_secs(10)));
 }

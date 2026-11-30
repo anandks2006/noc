@@ -22,7 +22,8 @@ rquickjs = { version = "0.15", features = ["full"] }
 # HTTP client, rustls only — no OpenSSL
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "stream", "cookies"] }
 
-# Stream utilities for reqwest::Response::bytes_stream()
+# WebSocket client (same rustls/webpki trust roots as reqwest)
+tokio-tungstenite = { version = "0.26", features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 
 # HTML5 parser + DOM tree
@@ -37,6 +38,7 @@ serde = { version = "1", features = ["derive"] }
 # RFC 6265 cookie storage with per-cookie metadata (HttpOnly/Secure/SameSite),
 # so document.cookie can expose server cookies while hiding HttpOnly ones.
 cookie_store = "0.22"
+cookie = "0.18"
 
 # Async runtime (current_thread event loop + mock server in tests)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }

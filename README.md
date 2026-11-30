@@ -46,12 +46,18 @@ a single Rust binary with a text UI and hard, visible resource limits?
   top-level-await async module handling.
 - Native form POST submission (urlencoded, multipart, text/plain) with
   redirects and HTTP error bodies.
-- Browser networking rules: CORS preflight/response checks, credential-aware
-  cookies, `AbortSignal` cancellation, bounded concurrent requests/redirects,
-  and an HTTP(S)-only fetch/navigation policy.
+- Browser networking rules: CORS preflight/response checks on every redirect
+  hop, credential-aware cookies with SameSite suppression, `AbortSignal`
+  cancellation, bounded concurrent requests/redirects, and an HTTP(S)-only
+  fetch/navigation policy plus optional origin/private-network allowlists.
 - Hash routing and in-page history (`hashchange`, `popstate`,
   `history.pushState/go/back/forward`) plus contenteditable and
   double-click-to-edit interaction.
+- `WebSocket` (ws/wss), `customElements` lifecycle, and deeper CSS selector
+  support (`:not`/`:is`/`:where`, `~`, attribute operators, of-type variants).
+- Hardened page-worker IPC: length-prefixed frames, protocol handshake, frame
+  caps, scrubbed environment, Windows Job Object process/memory/UI limits, and
+  Linux rlimits + seccomp.
 - **Process-isolated pages.** The TUI supervises a `noc --page-worker` child;
   page crashes are recoverable and cannot take down the terminal.
 - A practical slice of Web APIs: URL, events, crypto (ECDSA P-256/SHA-256),
@@ -182,9 +188,9 @@ progress.md / handover.md  session log and engineering handover
   between keypresses; the one-shot CLI uses the same parse/execute/settle
   pipeline.
 - **Process isolation.** The TUI is a supervisor; pages run in a
-  `noc --page-worker` child process behind line-delimited JSON. Memory is
-  capped with a Windows Job Object or Unix `RLIMIT_AS`, and engine budgets
-  remain the inner defense.
+  `noc --page-worker` child process behind length-prefixed JSON frames. Memory
+  and process-spawn limits are enforced with a Windows Job Object or Unix
+  rlimits/seccomp.
 - **Explicit limits over silent failure.** Heap, time, module, and storage
   budgets return explicit errors; malformed pages do not take the terminal
   with them.
@@ -193,8 +199,11 @@ progress.md / handover.md  session log and engineering handover
 
 ## Status and license
 
-This is an experimental spike, not a production browser. Pages now run in a
-separate worker process, but there is **no OS sandbox** (no AppContainer,
-seccomp, or filesystem namespace): treat the worker boundary as crash
-containment, not a security boundary. No license has been chosen yet — add one
-before distributing.
+This is an experimental spike, not a production browser. Pages run in a
+separate worker process with length-prefixed IPC, a scrubbed environment,
+Windows Job Object limits (including no child processes), and Linux rlimits +
+seccomp. That contains crashes and common escapes, but there is still **no
+AppContainer, user/mount namespace, or Landlock path sandbox**: treat the
+worker boundary as strong crash containment plus a partial OS policy layer,
+not a complete sandbox. No license has been chosen yet — add one before
+distributing.

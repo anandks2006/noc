@@ -2,7 +2,7 @@
 //! `interactive::Page` session, show numbered interactive elements, scroll,
 //! focus, type, click, toggle, and submit forms.
 
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -15,9 +15,16 @@ use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
+    JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
+    JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
 
 use anyhow::{Context, Result};
@@ -30,7 +37,9 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use noc_spike::interactive::{Command, ElementInfo, Snapshot, UiEvent};
+use noc_spike::interactive::{
+    read_frame, write_frame, Command, ElementInfo, Snapshot, UiEvent, IPC_PROTOCOL_VERSION,
+};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -483,6 +492,7 @@ impl App {
         }
         for event in events {
             match event {
+                UiEvent::Ready { .. } => {}
                 UiEvent::Preview { url, snapshot } => {
                     // Paint the static shell while slow modules settle. Keep
                     // `state = Loading` so commands cannot hit stale elements.
@@ -1383,6 +1393,87 @@ fn worker_memory_limit_mb() -> u64 {
         .unwrap_or(DEFAULT_WORKER_MEMORY_MB)
 }
 
+fn host_is_private(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segments = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (segments[0] & 0xfe00) == 0xfc00
+                    || (segments[0] & 0xffc0) == 0xfe80
+            }
+        }
+    } else {
+        false
+    }
+}
+
+fn page_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https" | "file") {
+        return false;
+    }
+    if std::env::var_os("NOC_BLOCK_PRIVATE_NETWORK").is_some()
+        && parsed
+            .host_str()
+            .is_some_and(host_is_private)
+    {
+        return false;
+    }
+    let allowed = std::env::var("NOC_ALLOWED_ORIGINS").unwrap_or_default();
+    let allowed: Vec<&str> = allowed
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect();
+    if allowed.is_empty() || allowed.contains(&"*") {
+        return true;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    allowed.contains(&origin.as_str())
+}
+
+/// Start the worker with a minimal environment. Page code must not inherit
+/// user API keys, tokens, or unrelated secrets from the TUI's environment.
+fn apply_worker_environment(command: &mut ProcessCommand) {    command.env_clear();
+    const KEEP: &[&str] = &[
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+    for key in KEEP {
+        if let Ok(value) = std::env::var(key) {
+            command.env(key, value);
+        }
+    }
+    for (key, value) in std::env::vars() {
+        if key.starts_with("NOC_") {
+            command.env(key, value);
+        }
+    }
+}
+
 /// The TUI's handle to the isolated page process.
 ///
 /// All untrusted HTML/CSS/JavaScript runs in a child `noc --page-worker`
@@ -1400,8 +1491,13 @@ struct WorkerSession {
 
 impl WorkerSession {
     fn spawn(url: &str) -> Result<(Self, Sender<Command>, Receiver<UiEvent>)> {
+        if !page_url_allowed(url) {
+            anyhow::bail!("page URL blocked by NOC_ALLOWED_ORIGINS/private-network policy");
+        }
         let exe = std::env::current_exe().context("locate the noc executable")?;
-        let mut child = ProcessCommand::new(&exe)
+        let mut command = ProcessCommand::new(&exe);
+        apply_worker_environment(&mut command);
+        let mut child = command
             .arg("--page-worker")
             .arg(url)
             .stdin(Stdio::piped())
@@ -1426,21 +1522,23 @@ impl WorkerSession {
         let worker_stdout = child.stdout.take().context("page worker stdout")?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
-        let (evt_tx, evt_rx) = mpsc::channel::<UiEvent>();
+        // Bounded event channel: a fast page cannot force the parent to buffer
+        // unbounded snapshots. The reader thread blocks on the pipe instead.
+        let (evt_tx, evt_rx) = mpsc::sync_channel::<UiEvent>(8);
 
         thread::Builder::new()
             .name("noc-worker-in".to_string())
             .spawn(move || {
                 let mut out = BufWriter::new(worker_stdin);
                 for command in cmd_rx {
-                    let encoded = match serde_json::to_string(&command) {
+                    let encoded = match serde_json::to_vec(&command) {
                         Ok(encoded) => encoded,
                         Err(e) => {
                             eprintln!("[noc] encode command: {e}");
                             break;
                         }
                     };
-                    if writeln!(out, "{encoded}").is_err() || out.flush().is_err() {
+                    if write_frame(&mut out, &encoded).is_err() {
                         break;
                     }
                 }
@@ -1450,19 +1548,52 @@ impl WorkerSession {
         thread::Builder::new()
             .name("noc-worker-out".to_string())
             .spawn(move || {
-                for line in BufReader::new(worker_stdout).lines() {
-                    let Ok(line) = line else { break };
-                    if line.trim().is_empty() {
+                let mut reader = BufReader::new(worker_stdout);
+                let mut handshaken = false;
+                loop {
+                    let payload = match read_frame(&mut reader) {
+                        Ok(Some(payload)) => payload,
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = evt_tx.send(UiEvent::Error(format!(
+                                "page-worker IPC framing error: {e}"
+                            )));
+                            break;
+                        }
+                    };
+                    let event = match serde_json::from_slice::<UiEvent>(&payload) {
+                        Ok(event) => event,
+                        Err(e) => {
+                            let _ = evt_tx.send(UiEvent::Error(format!(
+                                "page-worker sent invalid event: {e}"
+                            )));
+                            break;
+                        }
+                    };
+                    if let UiEvent::Ready { protocol } = event {
+                        if protocol != IPC_PROTOCOL_VERSION {
+                            let _ = evt_tx.send(UiEvent::Error(format!(
+                                "page-worker protocol {protocol} != expected {IPC_PROTOCOL_VERSION}"
+                            )));
+                            break;
+                        }
+                        handshaken = true;
                         continue;
                     }
-                    match serde_json::from_str::<UiEvent>(&line) {
-                        Ok(event) => {
-                            if evt_tx.send(event).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => eprintln!("[noc] bad page-worker event: {e}"),
+                    if !handshaken {
+                        let _ = evt_tx.send(UiEvent::Error(
+                            "page-worker sent an event before its handshake".to_string(),
+                        ));
+                        break;
                     }
+                    if evt_tx.send(event).is_err() {
+                        break;
+                    }
+                }
+                if !handshaken {
+                    let _ = evt_tx.send(UiEvent::Error(
+                        "page-worker closed before completing its handshake".to_string(),
+                    ));
                 }
             })
             .context("spawn worker stdout bridge")?;
@@ -1529,11 +1660,17 @@ impl JobHandle {
             return Err(io::Error::last_os_error());
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        // The worker itself is one active process; descendants are forbidden.
+        info.BasicLimitInformation.ActiveProcessLimit = 1;
         let memory_mb = worker_memory_limit_mb();
         if memory_mb > 0 {
-            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.BasicLimitInformation.LimitFlags |=
+                JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
             info.ProcessMemoryLimit = (memory_mb as usize).saturating_mul(1024 * 1024);
+            info.JobMemoryLimit = info.ProcessMemoryLimit;
         }
         let configured = unsafe {
             SetInformationJobObject(
@@ -1547,6 +1684,24 @@ impl JobHandle {
             let e = io::Error::last_os_error();
             unsafe { CloseHandle(job) };
             return Err(e);
+        }
+        // UI restrictions are a separate job information class.
+        let mut ui: JOBOBJECT_BASIC_UI_RESTRICTIONS = unsafe { std::mem::zeroed() };
+        ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_HANDLES
+            | JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_DESKTOP
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS;
+        unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectBasicUIRestrictions,
+                &ui as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            );
         }
         let assigned = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) };
         if assigned == 0 {

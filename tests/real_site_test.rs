@@ -71,6 +71,7 @@ impl RealSession {
                     }
                 }
                 Ok(UiEvent::Navigating(_)) => {}
+                Ok(UiEvent::Ready { .. }) => {}
                 Ok(UiEvent::Error(message)) => panic!("{what}: session error: {message}"),
                 Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
                     panic!("{what}: timed out; last snapshot:\n{}", self.snapshot.text);
