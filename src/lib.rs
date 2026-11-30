@@ -6322,6 +6322,9 @@ function fetch(input, init) {
             // document order, like a real page load. Classic scripts are evaluated
             // in sloppy mode (rquickjs defaults to strict), so browser-style
             // implicit globals such as `$RB = []` work as they do on the web.
+            // `execute_script_tags` returns a ScriptReport. The pre-report
+            // boolean only meant "heap exhausted"; both fatal outcomes are now
+            // explicit, and neither field is ignored.
             let script_report = execute_script_tags(
                 &ctx,
                 &scripts,
