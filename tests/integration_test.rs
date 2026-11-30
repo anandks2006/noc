@@ -2305,3 +2305,302 @@ fn test_navigation_tears_down_old_page_timer() {
         "old page timer fired after navigation: {counts:?}"
     );
 }
+
+#[test]
+fn test_url_search_params_full_surface() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var p = new URLSearchParams('a=1&b=2&a=3');
+  p.delete('a', '1');
+  p.append('c', '4');
+  p.set('b', '9');
+  var entries = [];
+  var it = p.entries();
+  var step;
+  while (!(step = it.next()).done) entries.push(step.value[0] + '=' + step.value[1]);
+  var out = [
+    p.get('a'),
+    p.getAll('a').join(','),
+    p.get('b'),
+    p.has('c'),
+    p.size,
+    p.toString(),
+    entries.join(';')
+  ].join('|');
+  document.body.innerText = out;
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "3|3|9|true|3|b=9&a=3&c=4|b=9;a=3;c=4");
+}
+
+#[test]
+fn test_shadow_dom_basics() {
+    let html = r#"<!DOCTYPE html><html><body><div id="host"></div><script>
+  var host = document.getElementById('host');
+  var root = host.attachShadow({ mode: 'open' });
+  var span = document.createElement('span');
+  span.textContent = 'shadow';
+  root.appendChild(span);
+  var out = [
+    host.shadowRoot === root,
+    root.host === host,
+    root.nodeType,
+    span.getRootNode() === root,
+    root.querySelector('span').textContent,
+    root instanceof ShadowRoot,
+    root instanceof DocumentFragment
+  ].join('|');
+  document.body.innerText = out;
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "true|true|11|true|shadow|true|true");
+}
+
+#[test]
+fn test_message_error_and_rejection_events() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var m = new MessageEvent('message', { data: { x: 1 }, origin: 'https://example.test' });
+  var e = new ErrorEvent('error', { message: 'bad', filename: 'a.js', lineno: 3, colno: 4 });
+  var p = new PromiseRejectionEvent('unhandledrejection', { reason: 'why' });
+  document.body.innerText = [
+    m instanceof Event, m.type, m.data.x, m.origin,
+    e.message, e.filename, e.lineno, e.colno,
+    p.reason, p instanceof Event
+  ].join('|');
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "true|message|1|https://example.test|bad|a.js|3|4|why|true");
+}
+
+#[test]
+fn test_writable_and_transform_streams() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var out = '';
+  var ts = new TransformStream({
+    start: function (controller) { controller.enqueue('start-'); },
+    transform: function (chunk, controller) { controller.enqueue(String(chunk).toUpperCase()); },
+    flush: function (controller) { controller.enqueue('-end'); }
+  });
+  var reader = ts.readable.getReader();
+  function pump() {
+    return reader.read().then(function (res) {
+      if (res.done) { document.body.innerText = out; return; }
+      out += res.value;
+      return pump();
+    });
+  }
+  var writer = ts.writable.getWriter();
+  writer.write('a');
+  writer.write('b');
+  writer.close();
+  pump();
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "start-AB-end");
+}
+
+#[test]
+fn test_headers_request_response_fetch_surface() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var h = new Headers({ A: '1' });
+  h.append('a', '2');
+  h.set('b', '3');
+  var req = new Request('/p', { method: 'post', headers: { X: '1' } });
+  var res = new Response('{"x":1}', { status: 201, headers: { 'Content-Type': 'application/json' } });
+  var copy = res.clone();
+  Promise.all([res.json(), copy.text()]).then(function (values) {
+    document.body.innerText = [
+      h.get('a'), h.get('b'), h.has('a'), h.delete('a'), h.has('a'),
+      req.method, req.url.indexOf('/p') >= 0,
+      res.status, res.ok, values[0].x, values[1]
+    ].join('|');
+  });
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "1, 2|3|true||false|POST|true|201|true|1|{\"x\":1}");
+}
+
+#[test]
+fn test_attributes_named_node_map_and_rel_list() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var d = document.createElement('div');
+  d.setAttribute('a', '1');
+  d.setAttribute('b', '2');
+  var attrs = d.attributes;
+  var names = [];
+  for (var i = 0; i < attrs.length; i++) names.push(attrs[i].name + '=' + attrs[i].value);
+  d.removeAttributeNode(attrs[0]);
+  var link = document.createElement('link');
+  link.setAttribute('rel', 'stylesheet preload');
+  document.body.innerText = [
+    names.join(','), d.attributes.length,
+    link.relList.supports('preload'), link.relList.supports('madeup'),
+    link.relList.contains('stylesheet'), link.relList.length
+  ].join('|');
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "a=1,b=2|1|true|false|true|2");
+}
+
+#[test]
+fn test_attributes_collection_is_live() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var d = document.createElement('div');
+  d.setAttribute('a', '1');
+  d.setAttribute('b', '2');
+  var live = d.attributes;
+  var removed = [];
+  while (live.length) {
+    removed.push(live[0].name);
+    d.removeAttributeNode(live[0]);
+  }
+  document.body.innerText = [removed.join(','), live.length, d.attributes.length].join('|');
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "a,b|0|0");
+}
+
+#[test]
+fn test_intl_locale_direction() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var en = new Intl.Locale('en-US');
+  var ar = new Intl.Locale('ar-EG');
+  document.body.innerText = [
+    en.language, en.region, en.toString(), en.getTextInfo().direction,
+    ar.getTextInfo?.().direction, ar.textInfo?.direction,
+    Intl.Locale.prototype.getWeekInfo.call(en).firstDay
+  ].join('|');
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "en|US|en-US|ltr|rtl|rtl|7");
+}
+
+#[test]
+fn test_common_element_methods() {
+    let html = r#"<!DOCTYPE html><html><body><div id="outer" class="x"><span id="inner">i</span></div><script>
+  var inner = document.getElementById('inner');
+  var outer = document.getElementById('outer');
+  inner.toggleAttribute('data-flag');
+  var first = inner.toggleAttribute('data-flag');
+  var second = inner.toggleAttribute('data-flag');
+  var rect = inner.getBoundingClientRect();
+  document.body.innerText = [
+    first, second, inner.hasAttribute('data-flag'),
+    inner.matches('.x span'), inner.closest('.x') === outer,
+    inner.localName, inner.isConnected, inner.offsetWidth,
+    rect.width, inner.checkVisibility(), typeof inner.animate().finished.then
+  ].join('|');
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "false|true|true|true|true|span|true|0|0|true|function");
+}
+
+#[test]
+fn test_set_interval_repeats_and_clears() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+  var count = 0;
+  var id = setInterval(function () {
+    count++;
+    if (count >= 3) {
+      clearInterval(id);
+      document.body.innerText = 'n=' + count;
+    }
+  }, 5);
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "n=3");
+}
+
+#[test]
+fn test_style_set_property_and_remove_property() {
+    let html = r#"<!DOCTYPE html><html><body><div id="d">text</div><script>
+  var d = document.getElementById('d');
+  d.style.setProperty('--decorative-animation-play-state', 'paused');
+  d.style.setProperty('display', 'none');
+  var paused = d.style.getPropertyValue('--decorative-animation-play-state');
+  var count = d.style.length;
+  var removed = d.style.removeProperty('display');
+  document.body.innerText = [
+    paused, count, removed, d.style.getPropertyValue('display'),
+    d.getAttribute('style').indexOf('paused') >= 0
+  ].join('|');
+</script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "paused|2|none||true");
+}
+
+#[test]
+fn test_fetch_post_headers_body_and_response_headers() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind echo server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let html = r#"<!DOCTYPE html><html><body><script>
+  fetch('/api', { method: 'POST', headers: { 'X-Client': 'noc' }, body: 'hello' })
+    .then(function (r) {
+      return Promise.all([r.text(), r.status, r.headers.get('x-test')]);
+    })
+    .then(function (values) { document.body.innerText = values.join('|'); });
+</script></body></html>"#
+        .to_string();
+    let html_for_thread = html.clone();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 { break; }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            }
+            let headers = String::from_utf8_lossy(&buf).to_string();
+            let path = headers
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            if path == "/page.html" {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html_for_thread.len(),
+                    html_for_thread
+                );
+                let _ = stream.write_all(response.as_bytes());
+                continue;
+            }
+            let lower = headers.to_lowercase();
+            let length = lower
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let header_end = headers.find("\r\n\r\n").map(|i| i + 4).unwrap_or(headers.len());
+            let mut have = headers.len().saturating_sub(header_end);
+            while have < length {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 { break; }
+                buf.extend_from_slice(&tmp[..n]);
+                have += n;
+            }
+            let full = String::from_utf8_lossy(&buf);
+            let method_ok = full.starts_with("POST /api");
+            let header_ok = full.to_lowercase().contains("x-client: noc");
+            let body_ok = full.ends_with("hello");
+            let body = format!("{method_ok}|{header_ok}|{body_ok}");
+            let response = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nX-Test: yes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
+        .expect("pipeline failed");
+    assert_eq!(output, "true|true|true|201|yes");
+}

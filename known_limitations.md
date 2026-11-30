@@ -20,7 +20,7 @@ replacement text node), MO-5 (`FILTER_REJECT` prunes the subtree), and MO-6
 
 | ID | Gap | Consequence |
 |---|---|---|
-| MO-7 | Shadow-root/subtree crossing is not modelled | **Deferred until Shadow DOM exists.** Mutations inside a shadow root cannot be observed because `attachShadow`/`ShadowRoot` themselves are not built; a partial traversal model would be misleading |
+| MO-7 | Shadow-root/subtree crossing is not modelled | Basic `attachShadow`/`ShadowRoot` now exist, so observing a shadow root directly works. Observing a host with `subtree: true` does not cross into its shadow root, and closed-root policy/slot eventing is incomplete |
 
 ## Interactive browser session (session 23)
 
@@ -79,8 +79,8 @@ round.
 
 | ID | Gap | Observed at |
 |---|---|---|
-| JS-1 | `TypeError: not a function` at `617936.*.js:184:3925` (call site not yet diagnosed) | chatgpt.com |
-| API-1 | `r.append` is not a function (likely `URLSearchParams.append` / `FormData.append` / `Headers.append`; not diagnosed) | hoppscotch.io |
+| JS-1 | Original `not a function` was `URLSearchParams.delete` (fixed). ChatGPT now reaches app-level failures: `appInfo.getLocaleInfo` host bridge, `status` of undefined in app state, and occasional stack exhaustion. These are app integration/state issues, not leaf API stubs | chatgpt.com |
+| API-1 | `r.append` was most likely `URLSearchParams.append`; the full collection is now implemented. Not re-probed on hoppscotch after the fix | hoppscotch.io |
 | CSS-1 | `CSS` / `CSSStyleSheet` / `adoptedStyleSheets` are not implemented | vaadin.com: `ReferenceError: CSS is not defined` in `vaadin-button.js` |
 | DOM-1 | `document.createHTMLDocument` is not implemented | youtube.com `webcomponents-sd.js`: `cannot read property 'createHTMLDocument' of undefined` |
 | PERF-3 | `performance.timing` is a static zero-valued Navigation Timing object, not real navigation data; `getEntriesByType('navigation')` / `PerformanceNavigationTiming` are not implemented | accepted for YouTube's telemetry-only `responseStart` read; real navigation metrics would need actual data |
@@ -91,17 +91,33 @@ round.
 
 These remain deliberately unbuilt because they are subsystems, not small fixes:
 
-1. **Custom elements + Shadow DOM** — `customElements.define/get/whenDefined`,
-   lifecycle callbacks, `attachShadow`, `ShadowRoot`, slots, shadow-aware
-   selectors/styles, and constructable stylesheets.
+1. **Custom elements + full Shadow DOM** — basic `attachShadow`/`ShadowRoot`/
+   `getRootNode`/`assignedNodes` and open/closed roots exist, but
+   `customElements.define/get/whenDefined`, lifecycle callbacks, full slot
+   eventing, closed-root traversal policy, shadow-aware selectors/styles, and
+   constructable stylesheets are still missing.
 2. **WebSocket** — real async TCP/TLS client, readyState, send/close, events,
    binary frames, and backpressure.
 3. **Canvas** — `HTMLCanvasElement.getContext` and real 2D/WebGL rendering.
-4. **Constructable stylesheets** — `CSS`, `CSSStyleSheet`, `adoptedStyleSheets`
+4. **Workers** — `Worker`, `SharedWorker`, module workers, message ports,
+   structured clone, and worker lifecycle.
+5. **Browser session state** — cookie persistence/`Set-Cookie`, CORS, redirect
+   policy controls, storage persistence across pages, and offline caching.
+6. **Host/desktop bridges** — ChatGPT's `appInfo.getLocaleInfo` and similar
+   app-specific native bridges are not part of the web platform and are not
+   stubbed. Pages that detect a desktop shell may fail here.
+7. **Constructable stylesheets** — `CSS`, `CSSStyleSheet`, `adoptedStyleSheets`
    (also tracked as CSS-1 above).
 
 ## Recently cleared
 
+- Session 34: full `URLSearchParams` (`delete`/`append`/`getAll`/iterators/size),
+  basic Shadow DOM (`attachShadow`/`ShadowRoot`/`getRootNode`/`assignedNodes`/
+  `Node.*_NODE`), `MessageEvent`/`ErrorEvent`/`PromiseRejectionEvent`,
+  `WritableStream`/`TransformStream`, `Request`/`Response`/`Headers`,
+  fetch method/headers/body + response headers, live `element.attributes`,
+  `relList.supports`, `toggleAttribute`, common element methods,
+  `style.setProperty`/`removeProperty`, and `setInterval`/`clearInterval`.
 - `URL.prototype.searchParams` (session 20).
 - `Blob` with `size` / `type` / `text()` / `arrayBuffer()` (session 20).
 - `NodeFilter`, `document.createTreeWalker`, and `document.createNodeIterator`

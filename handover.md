@@ -23,7 +23,7 @@ noc/
 │   ├── probe_sites.rs        # Real-site probe → missing_apis.md
 │   └── qjs_parse.rs          # Minimal QuickJS parse-check repro harness
 ├── tests/
-│   └── integration_test.rs   # 79 cargo-test integration tests (bare TcpListener mock servers)
+│   └── integration_test.rs   # 91 cargo-test integration tests (bare TcpListener mock servers)
 ├── docs/adr/
 │   └── 0001-page-isolation.md # Security architecture ADR (process-per-page recommended)
 ├── missing_apis.md           # Latest 8-site probe output
@@ -226,11 +226,12 @@ Single-threaded, non-blocking Tokio `current_thread` event loop in Rust (`src/li
 - **Runtime**: `tokio::runtime::Builder::new_current_thread().enable_all().build()?` (stays on the QuickJS thread; `rquickjs` context never moves across threads).
 - **Timers**:
   - `PendingTimer { id, due: Instant, callback: Persistent<Function<'static>> }`.
-  - `setTimeout(fn, ms)` records `(callback, Instant::now() + Duration::from_millis(ms))`.
-  - `clearTimeout(id)` removes the matching timer before it fires.
-- **Async `fetch(url)` & streaming `response.body.getReader()`**:
-  - JS `fetch(url)` returns a real `Promise` wrapping `__native_fetch__(url, onResolve, onReject)`.
-  - `__native_fetch__` spawns `client.get(&url).send().await` on `tokio_rt.handle()`.
+  - `setTimeout(fn, ms)` records a one-shot timer.
+  - `setInterval(fn, ms)` records a repeating timer re-armed after each callback.
+  - `clearTimeout(id)` / `clearInterval(id)` remove the matching timer before it fires; clearing an interval from inside its callback prevents re-arming.
+- **Async `fetch(input, init)` & streaming `response.body.getReader()`**:
+  - JS `fetch(input, init)` builds a `Request`, returns a real `Promise` wrapping `__native_fetch__(url, method, headers, body, onResolve, onReject)`.
+  - `__native_fetch__` spawns a reqwest request with the method, headers, and body on `tokio_rt.handle()`; response headers are returned to JS as a `Headers` object.
   - **Network failure** (`Err(e)` from `send()`) sends `LoopMsg::FetchHeaders { result: Err(...) }` → calls `onReject` → rejects the JS Promise.
   - **Any HTTP response** (`Ok(resp)`, including 404/500) resolves immediately once headers arrive: spawns a stream task over `resp.bytes_stream()` (via `futures_util::StreamExt`) and resolves the JS `Response` with `ok: status >= 200 && status < 300`, `status`, `body: ReadableStream`, and `text()` (implemented in JS by pumping `body.getReader()`).
   - **Streaming reads**: `reader.read()` calls `__native_stream_read__(streamId, onResolve, onReject)`, which sends `read_id` to the stream task; the task awaits `stream.next().await` on the live TCP connection and sends `LoopMsg::StreamChunk` back to the `tokio::select!` loop, resolving `{ done: false, value: chunkString }` (or `{ done: true, value: undefined }` at EOF).
@@ -260,14 +261,14 @@ Single-threaded, non-blocking Tokio `current_thread` event loop in Rust (`src/li
 | `requestAnimationFrame(cb)` / `cancelAnimationFrame(id)` | ✅ timer-backed stub | Delegates to `setTimeout(cb, 16)` / `clearTimeout(id)` |
 | `addEventListener` / `removeEventListener` / `dispatchEvent` | ✅ bubble phase | Listener registry with `once`, stop/prevent, target/currentTarget; bubbles up the parsed tree to document/window (capture ignored) |
 | `URL` | ✅ Rust-backed | `url` crate; `.href`, `.pathname`, `.search`, `.searchParams`, `.hostname`, plus origin/protocol/host/port/hash |
-| `URLSearchParams` | ✅ leaf stub | Parses `application/x-www-form-urlencoded`; `get`/`set`/`has`/`toString`; `+` ⇄ space and percent encoding |
+| `URLSearchParams` | ? full collection | String/record/iterable constructors, `append`/`delete`/`get`/`getAll`/`has`/`set`/`sort`/`size`/`forEach`/`entries`/`keys`/`values`/iterator, encoding |
 | `Blob` | ✅ leaf stub | `new Blob(parts, {type})`, `.size`, `.type`, `.text()`, `.arrayBuffer()`; no `slice` or streams |
 | `File` | ✅ leaf stub | `new File(parts, name, {type, lastModified})` reuses `Blob`; adds `.name` / `.lastModified` |
 | `NodeFilter` / `TreeWalker` / `NodeIterator` | ✅ first version | `NodeFilter` constants; `document.createTreeWalker` and `document.createNodeIterator` with `whatToShow`, filter functions/`acceptNode`, pre-order `nextNode`/`previousNode`; see `known_limitations.md` for filtered traversal gaps |
 | `performance.now()` | ✅ monotonic | Rust `Instant` elapsed milliseconds |
 | `performance.mark(name)` | ✅ entry-shaped | Returns `{name, entryType:'mark', startTime, duration:0}` and stores the same object; no measures |
 | `performance.timing` | ✅ static zero | Navigation Timing object is all zeros; enough for telemetry-only `responseStart`; real navigation entries are not implemented (PERF-3) |
-| `ReadableStream({start,pull,cancel})` | ✅ | `controller.enqueue/close/error`, `getReader()`, `pipeTo()`, `pipeThrough()` |
+| `ReadableStream` / `WritableStream` / `TransformStream` | ? | Controllers, readers/writers, `pipeTo`/`pipeThrough`, ordered writer queues, transform/flush |
 | `TextEncoderStream` | ✅ minimal | `readable` + `writable`, UTF-8 encodes each write |
 | `TextDecoder` | ✅ UTF-8 | `new TextDecoder(encoding).decode(buffer)`; accepts ArrayBuffer/typed arrays/DataView/array-likes/strings; other encodings throw `RangeError` |
 | `TextEncoder` | ✅ UTF-8 | `.encode(str)` → `Uint8Array`; `.encodeInto(str, dest)` |
@@ -283,7 +284,7 @@ Single-threaded, non-blocking Tokio `current_thread` event loop in Rust (`src/li
 | `history` / `location` | ✅ simplified | push/replace update URL/state; `location.href` navigation re-fetched by `run_pipeline_from_url` (5-hop cap); no back/forward/popstate/bfcache |
 | DOM-to-text renderer | ? crude, stylesheet-aware, semantic markers | Walks the live DOM in order; skips script/style/hidden/`display:none`; honors inline and external `<style>`/`<link rel=stylesheet>` rules with descendant/`>`/`+` combinators, specificity, `:first-child`/`:last-child`/`:nth-child`, and `var()` custom properties; headings `#`, lists `- `/`1. `, table rows `cell | cell`, images `[image: alt]`/`[image]`; blank lines between block tags; no layout or input placeholders |
 | HTML element constructors | ✅ prototype identity | Real `EventTarget→Node→Element→HTMLElement→HTMLDivElement/…` chain; parsed and created elements are `instanceof` their matching interfaces; document/window are `HTMLDocument`/`Window` |
-| `fetch(url)` | ✅ concurrent + streaming | Real `Promise`; resolves on headers; `body` is a `ReadableStream`; rejects on network error |
+| `fetch(input, init)` | ? concurrent + streaming | `Request`/`Headers`/method/body; returns a `Response` with status, headers, streaming body; rejects on network error |
 | `response.body.getReader().read()` | ✅ real streaming | Same reader as constructed streams; native fetch source pulls `reqwest::Response::bytes_stream()` |
 | `window` / `self` | ✅ | Alias for `globalThis`; `window.location/history/localStorage` stubs present |
 | `console`, `location`, `navigator`, `history`, storage | ✅ stub | Minimal surface; `console.info/debug` added |
@@ -354,8 +355,8 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 ## Still simplified / NOT implemented
 
 - `reader.read().value` for fetch streams is delivered as a UTF-8 `String` (`String::from_utf8_lossy`) rather than a `Uint8Array` (binary and split multi-byte UTF-8 across chunk boundaries are simplified). Constructed `ReadableStream`/`TextEncoderStream` values are real `Uint8Array`s.
-- `fetch()` request options (POST/headers/body), `response.headers`, `response.json()`, `reader.cancel()`.
-- `XMLHttpRequest`, `setInterval` / `clearInterval`.
+- Cookie persistence/`Set-Cookie`, CORS, redirect policy controls, request-body streaming, and `reader.cancel()` for native streams.
+- `XMLHttpRequest`, Workers, WebSocket, canvas 2D/WebGL.
 - Full CSS selector engine, `innerHTML` parsing, real event bubbling/dispatch, layout/style computation.
 - ES module resolution is implemented in the probe via `install_module_loader`, not inside `run_pipeline`. QuickJS may still reject valid modern syntax: `quickjs_bug_report.md` documents a regex-literal-vs-division lookahead bug (`({m(){if(1)/[0-9a]/}})`); `quickjs_bug_report_v_mode_hyphen.md` documents `/-/v`; `quickjs_bug_report_capture_limit.md` documents 255+ capture groups. Node accepts all three.
 - Upstream status (2026-11-30): no matching quickjs-ng issue or `test262_errors.txt` entry for the three bugs. `test262.fyi` qjs_ng overall is 44,924/53,822 = 83.47% (language 98.16%, built-ins 79.32%, dominated by Intl402), with `language/literals/regexp` 240/240, `built-ins/RegExp` 1,879/1,879, and `built-ins/RegExp/unicodeSets` 114/114. #1886/#1887 are the closest for the first bug but cover a template-literal token, not `)`.
@@ -368,7 +369,7 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 - All deliberately skipped behaviour is tracked in `known_limitations.md` (MutationObserver gaps, current Web API blockers, and structural gaps). Update it when a gap is fixed or a new one is knowingly deferred.
 - `Blob` and `File` are implemented as leaf stubs (`Blob`: `size`/`type`/`text()`/`arrayBuffer()`; `File`: `name`/`lastModified` on top of Blob). `NodeFilter`, `createTreeWalker`, and `createNodeIterator` are implemented; filtered traversal caveats are tracked in `known_limitations.md`.
 - `document.currentScript` returns the executing `<script>` during synchronous execution and `null` afterward. `classList.replace` and `performance.mark` returning an entry with `startTime` are implemented; `performance.timing` is a static zero object (PERF-3).
-- `TransformStream` / `TextDecoderStream` / BYOB readers are not implemented. `TextDecoder` is UTF-8 only and non-streaming; other encodings throw.
+- `TextDecoderStream` / BYOB readers and binary-fidelity fetch bodies are not implemented. `TextDecoder` is UTF-8 only and non-streaming; other encodings throw.
 - `Intl` is intentionally minimal and English-centric, not full ICU. `localStorage`/`sessionStorage`/`document.cookie` are in-memory and per page; cookie `path`/`domain`/`secure`/`samesite` are ignored.
 - WebCrypto scope is ECDSA P-256 + SHA-256 only; `exportKey` is a non-extractable refusal + `NotSupportedError` stub. `crypto.subtle` does not implement RSA/AES/ECDH/HMAC, key import, or raw/JWK export.
 - Event dispatch is bubble-phase only (no capture). Navigation re-fetch is same-process and capped at 5 hops; there is no back/forward history, popstate, or bfcache.
@@ -410,7 +411,7 @@ hn.svelte.dev (SvelteKit), vaadin.com (Web Components), tradingview.com
 
 ```powershell
 cd c:\Users\Anand\Desktop\noc
-cargo test                              # 11 lib + 24 noc bin + 79 integration tests
+cargo test                              # 11 lib + 24 noc bin + 91 integration tests
 cargo run --bin noc -- https://todomvc.com/examples/react/dist/   # interactive TUI
 cargo run --bin noc -- --demo https://todomvc.com/examples/react/dist/  # scripted smoke test
 cargo run --example probe_sites         # regenerate missing_apis.md (default budget)

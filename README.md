@@ -33,8 +33,12 @@ a single Rust binary with a text UI and hard, visible resource limits?
   attributes, dataset, classList, fragments, and template contents.
 - Inline and external scripts, ES modules (static **and** dynamic `import()`,
   including circular graphs), `import.meta.url`, and a bounded module loader.
-- Single-threaded Tokio event loop with real timers, concurrent `fetch()`,
+- Single-threaded Tokio event loop with real `setTimeout`/`setInterval`,
+  concurrent `fetch(input, init)` (method, headers, body, response headers),
   streaming response bodies, and `AbortController`.
+- `Request`/`Response`/`Headers`, `URLSearchParams`, `ReadableStream`/
+  `WritableStream`/`TransformStream`, and basic Shadow DOM
+  (`attachShadow`/`ShadowRoot`/slots).
 - A practical slice of Web APIs: URL, events, crypto (ECDSA P-256/SHA-256),
   storage, location/history, MutationObserver, TreeWalker/NodeIterator,
   Range/Selection, and more.
@@ -47,6 +51,12 @@ a single Rust binary with a text UI and hard, visible resource limits?
   `page unresponsive` errors instead of taking down the TUI.
 - Unhandled promise rejections are logged; navigation drops the old page's
   timers and fetches with its context.
+- `NOC_TRACE_FETCH=1` logs outgoing `fetch` method/URL/status for debugging.
+
+ChatGPT's bundles now execute every module and reach **application-level**
+state/host-bridge failures (`appInfo.getLocaleInfo`, undefined app state)
+rather than missing browser primitives. That is progress, not parity: the
+target SPAs are still not functional end to end.
 
 The full feature matrix and known gaps live in
 [`known_limitations.md`](known_limitations.md). The forward-looking

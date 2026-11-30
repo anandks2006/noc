@@ -1,6 +1,46 @@
 # NOC Spike — Progress Log
 
-## Status: ✅ Session 33 — wrapping, images, live CSS proof, modules, rejections/teardown, time budget (2026-11-30)
+## Status: 🚧 Session 34 — engine compatibility push (ChatGPT blocker chain) (2026-11-30)
+
+---
+
+## Session 34 — 2026-11-30
+
+Started from the concrete ChatGPT failure rather than adding surface area. I
+fetched the failing minified module and read the exact failing call site, then
+fixed each missing API in order.
+
+Fixed (each with an integration test):
+
+- **URLSearchParams** was missing `delete`/`append`/`getAll`/`entries`/`keys`/
+  `values`/`forEach`/`size`/`sort` and iterable/record constructors. This was
+  the original `not a function` at `617936...js:184:3925` (`i.delete(...)`).
+- **Shadow DOM basics**: `Element.prototype.attachShadow`, `ShadowRoot`,
+  `shadowRoot`, `getRootNode`, `Node.*_NODE` constants, basic
+  `assignedNodes`/`assignedElements`. Fixes the scoped-custom-element
+  registry polyfill's `attachShadow.__origAttachShadow` crash.
+- **MessageEvent / ErrorEvent / PromiseRejectionEvent**.
+- **WritableStream / TransformStream** with ordered writer queues and
+  transform/flush support.
+- **Request / Response / Headers**, and `fetch(input, init)` now sends
+  method, headers, and body, and exposes response headers. Added
+  `NOC_TRACE_FETCH=1` request/status logging.
+- **Live `attributes` NamedNodeMap** (Proxy-backed, not a stale snapshot),
+  `relList.supports`, `toggleAttribute`, common element methods
+  (`matches`/`closest`/rects/visibility/animate), and
+  `style.setProperty`/`removeProperty`/`getPropertyValue`.
+- **setInterval / clearInterval** with repeating timers and cancellation.
+
+Current ChatGPT status: the module graph now executes 33 modules / ~21.9 MB
+and the page reaches **application-level** failures instead of basic missing
+browser APIs. Current remaining errors are `getLocaleInfo` (app host bridge),
+`status` of undefined in app state, and occasional stack exhaustion. It is not
+functional yet; these are app-integration/state issues, not leaf stubs.
+
+```text
+cargo test --offline     11 lib + 24 noc bin + 91 integration passed
+cargo clippy --offline --all-targets  clean
+```
 
 ---
 

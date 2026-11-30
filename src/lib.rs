@@ -363,6 +363,7 @@ struct PendingTimer {
     id: usize,
     due: Instant,
     callback: Persistent<Function<'static>>,
+    interval: Option<Duration>,
 }
 
 struct PendingFetch {
@@ -379,7 +380,15 @@ struct PendingRead {
 enum LoopMsg {
     FetchHeaders {
         id: usize,
-        result: Result<(u16, usize, tokio::sync::mpsc::UnboundedSender<usize>), String>,
+        result: Result<
+            (
+                u16,
+                String,
+                usize,
+                tokio::sync::mpsc::UnboundedSender<usize>,
+            ),
+            String,
+        >,
     },
     StreamChunk {
         read_id: usize,
@@ -394,6 +403,8 @@ struct EventLoopState {
     fetches: HashMap<usize, PendingFetch>,
     streams: HashMap<usize, tokio::sync::mpsc::UnboundedSender<usize>>,
     reads: HashMap<usize, PendingRead>,
+    /// Timer ids cleared while their interval callback was executing.
+    cancelled: std::collections::HashSet<usize>,
 }
 
 impl EventLoopState {
@@ -404,6 +415,7 @@ impl EventLoopState {
             fetches: HashMap::new(),
             streams: HashMap::new(),
             reads: HashMap::new(),
+            cancelled: std::collections::HashSet::new(),
         }
     }
 }
@@ -1280,10 +1292,45 @@ function EventTarget() {
 function Node() {}
 Node.prototype = Object.create(EventTarget.prototype);
 Node.prototype.constructor = Node;
+Node.ELEMENT_NODE = 1;
+Node.ATTRIBUTE_NODE = 2;
+Node.TEXT_NODE = 3;
+Node.CDATA_SECTION_NODE = 4;
+Node.ENTITY_REFERENCE_NODE = 5;
+Node.ENTITY_NODE = 6;
+Node.PROCESSING_INSTRUCTION_NODE = 7;
+Node.COMMENT_NODE = 8;
+Node.DOCUMENT_NODE = 9;
+Node.DOCUMENT_TYPE_NODE = 10;
+Node.DOCUMENT_FRAGMENT_NODE = 11;
+Node.NOTATION_NODE = 12;
+Node.DOCUMENT_POSITION_DISCONNECTED = 1;
+Node.DOCUMENT_POSITION_PRECEDING = 2;
+Node.DOCUMENT_POSITION_FOLLOWING = 4;
+Node.DOCUMENT_POSITION_CONTAINS = 8;
+Node.DOCUMENT_POSITION_CONTAINED_BY = 16;
+Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
 function Element() {}
 Element.prototype = Object.create(Node.prototype);
 Element.prototype.constructor = Element;
+Element.prototype.attachShadow = function (init) {
+    if (!init || (init.mode !== 'open' && init.mode !== 'closed')) {
+        throw new TypeError("attachShadow: mode must be 'open' or 'closed'");
+    }
+    if (this._shadow_root) {
+        throw new Error('attachShadow: shadow root already attached');
+    }
+    var root = __make_element__('#fragment', {}, '');
+    Object.setPrototypeOf(root, ShadowRoot.prototype);
+    root.host = this;
+    root.mode = init.mode;
+    root.delegatesFocus = !!init.delegatesFocus;
+    root.slotAssignment = init.slotAssignment || 'named';
+    root._parent = null;
+    this._shadow_root = root;
+    return root;
+};
 
 function HTMLElement() {}
 HTMLElement.prototype = Object.create(Element.prototype);
@@ -1304,6 +1351,10 @@ Comment.prototype.constructor = Comment;
 function DocumentFragment() {}
 DocumentFragment.prototype = Object.create(Node.prototype);
 DocumentFragment.prototype.constructor = DocumentFragment;
+
+function ShadowRoot() {}
+ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+ShadowRoot.prototype.constructor = ShadowRoot;
 
 function Document() {}
 Document.prototype = Object.create(Node.prototype);
@@ -1418,6 +1469,38 @@ function __make_element__(tag, attrs, text) {
         _style_cache: null,
         _style_cache_version: -1,
         _content: null,
+        _shadow_root: null,
+
+        get shadowRoot() {
+            return this._shadow_root && this._shadow_root.mode === 'open'
+                ? this._shadow_root
+                : null;
+        },
+        getRootNode: function (_options) {
+            var node = this;
+            while (node._parent) node = node._parent;
+            return node === __document_element__ ? document : node;
+        },
+        assignedNodes: function (options) {
+            if (this._tag !== 'slot') return [];
+            var root = this.getRootNode();
+            var host = root && root.host;
+            if (!host) return [];
+            var name = this.getAttribute('name') || '';
+            var out = [];
+            for (var i = 0; i < host._children.length; i++) {
+                var child = host._children[i];
+                if (child.nodeType === 1 && child._tag === 'slot') continue;
+                var slotName = child.nodeType === 1 ? (child.getAttribute('slot') || '') : '';
+                if (slotName === name) out.push(child);
+            }
+            return out;
+        },
+        assignedElements: function (options) {
+            return this.assignedNodes(options).filter(function (node) {
+                return node.nodeType === 1;
+            });
+        },
 
         get content() {
             if (this._tag !== 'template') return undefined;
@@ -1433,7 +1516,7 @@ function __make_element__(tag, attrs, text) {
         get style() {
             if (!this._style_proxy) {
                 var owner = this;
-                function syncStyle(target) {
+                function cssTextOf(target) {
                     var css = '';
                     for (var key in target) {
                         if (!Object.prototype.hasOwnProperty.call(target, key)) continue;
@@ -1442,12 +1525,62 @@ function __make_element__(tag, attrs, text) {
                         });
                         css += name + ': ' + String(target[key]) + '; ';
                     }
-                    owner.setAttribute('style', css.trim());
+                    return css.trim();
+                }
+                function syncStyle(target) {
+                    var css = cssTextOf(target);
+                    if (css) owner.setAttribute('style', css);
+                    else owner.removeAttribute('style');
                 }
                 this._style_proxy = new Proxy({}, {
+                    get: function (target, prop) {
+                        if (prop === 'setProperty') {
+                            return function (name, value, _priority) {
+                                target[String(name)] = String(value);
+                                __dom_version__++;
+                                syncStyle(target);
+                            };
+                        }
+                        if (prop === 'removeProperty') {
+                            return function (name) {
+                                var old = target[String(name)];
+                                delete target[String(name)];
+                                __dom_version__++;
+                                syncStyle(target);
+                                return old === undefined ? '' : String(old);
+                            };
+                        }
+                        if (prop === 'getPropertyValue') {
+                            return function (name) {
+                                var value = target[String(name)];
+                                return value === undefined ? '' : String(value);
+                            };
+                        }
+                        if (prop === 'getPropertyPriority') return function () { return ''; };
+                        if (prop === 'item') {
+                            return function (index) {
+                                var keys = Object.keys(target);
+                                return keys[index] === undefined ? '' : keys[index];
+                            };
+                        }
+                        if (prop === 'length') return Object.keys(target).length;
+                        if (prop === 'cssText') return cssTextOf(target);
+                        return target[prop];
+                    },
                     set: function (target, prop, value) {
                         if (prop === 'cssText') {
+                            for (var key in target) {
+                                if (Object.prototype.hasOwnProperty.call(target, key)) delete target[key];
+                            }
+                            var parts = String(value).split(';');
+                            for (var i = 0; i < parts.length; i++) {
+                                var colon = parts[i].indexOf(':');
+                                if (colon < 0) continue;
+                                var name = parts[i].slice(0, colon).trim();
+                                if (name) target[name] = parts[i].slice(colon + 1).trim();
+                            }
                             owner.setAttribute('style', String(value));
+                            __dom_version__++;
                             return true;
                         }
                         target[prop] = value;
@@ -1466,6 +1599,127 @@ function __make_element__(tag, attrs, text) {
             return this._style_proxy;
         },
 
+        get attributes() {
+            var owner = this;
+            function attrAt(index) {
+                var names = Object.keys(owner._attrs);
+                if (index < 0 || index >= names.length) return null;
+                var name = names[index];
+                var value = owner._attrs[name];
+                return {
+                    name: name,
+                    nodeName: name,
+                    nodeValue: value,
+                    value: value,
+                    specified: true
+                };
+            }
+            return new Proxy({}, {
+                get: function (_target, prop) {
+                    if (prop === 'length') return Object.keys(owner._attrs).length;
+                    if (prop === 'item') return function (index) { return attrAt(Number(index)); };
+                    if (prop === 'getNamedItem') {
+                        return function (name) {
+                            name = String(name);
+                            var names = Object.keys(owner._attrs);
+                            return names.indexOf(name) === -1 ? null : attrAt(names.indexOf(name));
+                        };
+                    }
+                    if (typeof prop === 'string' && /^\d+$/.test(prop)) return attrAt(Number(prop));
+                    return undefined;
+                },
+                ownKeys: function () {
+                    var keys = [];
+                    var count = Object.keys(owner._attrs).length;
+                    for (var i = 0; i < count; i++) keys.push(String(i));
+                    return keys;
+                },
+                getOwnPropertyDescriptor: function (_target, prop) {
+                    if (prop === 'length') {
+                        return {
+                            configurable: true,
+                            enumerable: false,
+                            value: Object.keys(owner._attrs).length
+                        };
+                    }
+                    if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                        var value = attrAt(Number(prop));
+                        if (value) return { configurable: true, enumerable: true, value: value };
+                    }
+                    return undefined;
+                }
+            });
+        },
+        getAttributeNames: function () {
+            var out = [];
+            for (var name in this._attrs) {
+                if (Object.prototype.hasOwnProperty.call(this._attrs, name)) out.push(name);
+            }
+            return out;
+        },
+        hasAttributes: function () { return this.getAttributeNames().length > 0; },
+        getAttributeNode: function (name) {
+            name = String(name);
+            return this.hasAttribute(name)
+                ? { name: name, nodeName: name, nodeValue: this.getAttribute(name), value: this.getAttribute(name) }
+                : null;
+        },
+        setAttributeNode: function (attr) {
+            if (!attr) return null;
+            var name = attr.name || attr.nodeName;
+            var old = this.getAttributeNode(name);
+            this.setAttribute(name, attr.value === undefined ? attr.nodeValue : attr.value);
+            return old;
+        },
+        removeAttributeNode: function (attr) {
+            if (!attr) throw new Error('removeAttributeNode: null attribute');
+            var name = attr.name || attr.nodeName;
+            if (!this.hasAttribute(name)) throw new Error('removeAttributeNode: attribute not found');
+            this.removeAttribute(name);
+            return attr;
+        },
+        get relList() {
+            var owner = this;
+            function tokens() {
+                return String(owner.getAttribute('rel') || '').split(/\s+/).filter(Boolean);
+            }
+            return {
+                get length() { return tokens().length; },
+                item: function (index) { return tokens()[index] || null; },
+                contains: function (token) { return tokens().indexOf(String(token)) !== -1; },
+                supports: function (feature) {
+                    var known = [
+                        'preload', 'modulepreload', 'prefetch', 'stylesheet', 'icon',
+                        'manifest', 'dns-prefetch', 'preconnect', 'alternate'
+                    ];
+                    return known.indexOf(String(feature).toLowerCase()) !== -1;
+                },
+                add: function () {
+                    var list = tokens();
+                    for (var i = 0; i < arguments.length; i++) {
+                        var token = String(arguments[i]);
+                        if (list.indexOf(token) === -1) list.push(token);
+                    }
+                    owner.setAttribute('rel', list.join(' '));
+                },
+                remove: function () {
+                    var list = tokens();
+                    for (var i = 0; i < arguments.length; i++) {
+                        var idx = list.indexOf(String(arguments[i]));
+                        if (idx !== -1) list.splice(idx, 1);
+                    }
+                    owner.setAttribute('rel', list.join(' '));
+                },
+                toggle: function (token, force) {
+                    var has = this.contains(token);
+                    var want = force === undefined ? !has : !!force;
+                    if (want && !has) this.add(token);
+                    else if (!want && has) this.remove(token);
+                    return want;
+                },
+                toString: function () { return tokens().join(' '); }
+            };
+        },
         get id() { return this.getAttribute('id') || ''; },
         set id(v) { this.setAttribute('id', v); },
         get className() { return this.getAttribute('class') || ''; },
@@ -1874,6 +2128,70 @@ function __make_element__(tag, attrs, text) {
         },
         querySelector: function (sel) { return __query_selector__(this, sel); },
         querySelectorAll: function (sel) { return __query_selector_all__(this, sel); },
+        matches: function (selector) { return __selector_matches__(this, selector); },
+        webkitMatchesSelector: function (selector) { return __selector_matches__(this, selector); },
+        closest: function (selector) {
+            var node = this;
+            while (node && node.nodeType === 1) {
+                if (__selector_matches__(node, selector)) return node;
+                node = node._parent;
+            }
+            return null;
+        },
+        toggleAttribute: function (name, force) {
+            name = String(name);
+            var has = this.hasAttribute(name);
+            var want = force === undefined ? !has : !!force;
+            if (want && !has) this.setAttribute(name, '');
+            else if (!want && has) this.removeAttribute(name);
+            return want;
+        },
+        get localName() { return this._tag; },
+        get namespaceURI() {
+            return this._tag === '#fragment' ? null : 'http://www.w3.org/1999/xhtml';
+        },
+        get isConnected() {
+            var root = this.getRootNode();
+            return root === document || (root && root.nodeType === 9);
+        },
+        get slot() { return this.getAttribute('slot') || ''; },
+        set slot(value) { this.setAttribute('slot', value); },
+        get assignedSlot() { return null; },
+        get offsetParent() { return null; },
+        get offsetWidth() { return 0; },
+        get offsetHeight() { return 0; },
+        get offsetTop() { return 0; },
+        get offsetLeft() { return 0; },
+        get clientWidth() { return 0; },
+        get clientHeight() { return 0; },
+        get clientTop() { return 0; },
+        get clientLeft() { return 0; },
+        get scrollWidth() { return 0; },
+        get scrollHeight() { return 0; },
+        get scrollTop() { return this._scrollTop || 0; },
+        set scrollTop(value) { this._scrollTop = Number(value) || 0; },
+        get scrollLeft() { return this._scrollLeft || 0; },
+        set scrollLeft(value) { this._scrollLeft = Number(value) || 0; },
+        getBoundingClientRect: function () {
+            return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        },
+        getClientRects: function () { return []; },
+        scrollIntoView: function () {},
+        scrollTo: function () {},
+        scrollBy: function () {},
+        checkVisibility: function () { return true; },
+        animate: function () {
+            return {
+                finished: Promise.resolve(),
+                cancel: function () {},
+                play: function () {},
+                pause: function () {},
+                reverse: function () {},
+                finish: function () {},
+                onfinish: null
+            };
+        },
+        getAnimations: function () { return []; },
         focus: function () {
             if (__active_element__ === this) return;
             var prev = __active_element__;
@@ -2352,6 +2670,49 @@ function KeyboardEvent(type, options) {
 }
 KeyboardEvent.prototype = Object.create(Event.prototype);
 KeyboardEvent.prototype.constructor = KeyboardEvent;
+
+function MessageEvent(type, options) {
+    Event.call(this, type, options);
+    options = options || {};
+    this.data = options.data === undefined ? null : options.data;
+    this.origin = options.origin === undefined ? '' : String(options.origin);
+    this.lastEventId = options.lastEventId === undefined ? '' : String(options.lastEventId);
+    this.source = options.source === undefined ? null : options.source;
+    this.ports = options.ports || [];
+}
+MessageEvent.prototype = Object.create(Event.prototype);
+MessageEvent.prototype.constructor = MessageEvent;
+MessageEvent.prototype.initMessageEvent = function (type, bubbles, cancelable, data, origin, lastEventId, source, ports) {
+    this.type = String(type);
+    this.bubbles = !!bubbles;
+    this.cancelable = !!cancelable;
+    this.data = data === undefined ? null : data;
+    this.origin = origin === undefined ? '' : String(origin);
+    this.lastEventId = lastEventId === undefined ? '' : String(lastEventId);
+    this.source = source === undefined ? null : source;
+    this.ports = ports || [];
+};
+
+function ErrorEvent(type, options) {
+    Event.call(this, type, options);
+    options = options || {};
+    this.message = options.message === undefined ? '' : String(options.message);
+    this.filename = options.filename === undefined ? '' : String(options.filename);
+    this.lineno = options.lineno === undefined ? 0 : Number(options.lineno);
+    this.colno = options.colno === undefined ? 0 : Number(options.colno);
+    this.error = options.error === undefined ? null : options.error;
+}
+ErrorEvent.prototype = Object.create(Event.prototype);
+ErrorEvent.prototype.constructor = ErrorEvent;
+
+function PromiseRejectionEvent(type, options) {
+    Event.call(this, type, options);
+    options = options || {};
+    this.promise = options.promise === undefined ? null : options.promise;
+    this.reason = options.reason;
+}
+PromiseRejectionEvent.prototype = Object.create(Event.prototype);
+PromiseRejectionEvent.prototype.constructor = PromiseRejectionEvent;
 
 function __listener_list__(target, type) {
     if (target === document) {
@@ -3654,12 +4015,25 @@ AbortController.prototype.abort = function (reason) {
     for (var i = 0; i < list.length; i++) list[i].call(signal, { type: 'abort', target: signal });
 };
 
+function __console_format_args__(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+        var arg = args[i];
+        if (arg && typeof arg === 'object' && typeof arg.stack === 'string') {
+            parts.push(String(arg) + '\n' + arg.stack);
+        } else {
+            try { parts.push(String(arg)); }
+            catch (e) { parts.push('<unprintable>'); }
+        }
+    }
+    return parts.join(' ');
+}
 var console = {
-    log:   function() { __console_log__(Array.prototype.slice.call(arguments).join(' ')); },
-    info:  function() { __console_log__('[info] '  + Array.prototype.slice.call(arguments).join(' ')); },
-    debug: function() { __console_log__('[debug] ' + Array.prototype.slice.call(arguments).join(' ')); },
-    error: function() { __console_log__('[error] ' + Array.prototype.slice.call(arguments).join(' ')); },
-    warn:  function() { __console_log__('[warn] '  + Array.prototype.slice.call(arguments).join(' ')); }
+    log:   function() { __console_log__(__console_format_args__(arguments)); },
+    info:  function() { __console_log__('[info] '  + __console_format_args__(arguments)); },
+    debug: function() { __console_log__('[debug] ' + __console_format_args__(arguments)); },
+    error: function() { __console_log__('[error] ' + __console_format_args__(arguments)); },
+    warn:  function() { __console_log__('[warn] '  + __console_format_args__(arguments)); }
 };
 
 // Minimal Performance API:
@@ -3812,6 +4186,51 @@ Intl.NumberFormat.supportedLocalesOf = __supported_locales_of__;
 Intl.DateTimeFormat.supportedLocalesOf = __supported_locales_of__;
 Intl.PluralRules.supportedLocalesOf = __supported_locales_of__;
 
+Intl.Locale = function (locale, options) {
+    if (!(this instanceof Intl.Locale)) return new Intl.Locale(locale, options);
+    options = options || {};
+    var tag = String(locale === undefined ? 'en' : locale).replace(/_/g, '-');
+    var parts = tag.split('-');
+    this.language = parts[0] || 'en';
+    var index = 1;
+    if (parts[index] && parts[index].length === 4) {
+        this.script = parts[index];
+        index++;
+    } else {
+        this.script = undefined;
+    }
+    if (parts[index] && /^([A-Za-z]{2}|\d{3})$/.test(parts[index])) {
+        this.region = parts[index].toUpperCase();
+    } else {
+        this.region = undefined;
+    }
+    this.baseName = this.language
+        + (this.script ? '-' + this.script : '')
+        + (this.region ? '-' + this.region : '');
+    this.calendar = options.calendar;
+    this.caseFirst = options.caseFirst;
+    this.collation = options.collation;
+    this.hourCycle = options.hourCycle;
+    this.numeric = options.numeric;
+    this.numberingSystem = options.numberingSystem;
+    this.timeZone = options.timeZone;
+    this.textInfo = {
+        direction: ['ar', 'he', 'fa', 'ur'].indexOf(this.language) === -1 ? 'ltr' : 'rtl'
+    };
+};
+Intl.Locale.prototype.toString = function () { return this.baseName; };
+Intl.Locale.prototype.maximize = function () { return this; };
+Intl.Locale.prototype.minimize = function () { return this; };
+Intl.Locale.prototype.getTextInfo = function () { return this.textInfo; };
+Intl.Locale.prototype.getCalendars = function () { return [this.calendar || 'gregory']; };
+Intl.Locale.prototype.getCollations = function () { return [this.collation || 'default']; };
+Intl.Locale.prototype.getHourCycles = function () { return [this.hourCycle || 'h12']; };
+Intl.Locale.prototype.getNumberingSystems = function () { return [this.numberingSystem || 'latn']; };
+Intl.Locale.prototype.getTimeZones = function () { return [this.timeZone || 'UTC']; };
+Intl.Locale.prototype.getWeekInfo = function () {
+    return { firstDay: 7, weekend: [6, 7], minimalDays: 1 };
+};
+
 Intl.Collator.prototype._key = function (value) {
     var s = String(value);
     if (this.sensitivity === 'base' || this.sensitivity === 'accent') s = s.toLowerCase();
@@ -3941,7 +4360,7 @@ Intl.PluralRules.prototype.resolvedOptions = function () {
     return { locale: this._locale, type: this.type, minimumIntegerDigits: 1, minimumFractionDigits: 0, maximumFractionDigits: 3 };
 };
 
-// URLSearchParams: minimal application/x-www-form-urlencoded parser.
+// URLSearchParams: application/x-www-form-urlencoded collection.
 function __usp_decode__(s) {
     s = String(s).replace(/\+/g, ' ');
     try { return decodeURIComponent(s); } catch (e) { return s; }
@@ -3957,18 +4376,58 @@ function URLSearchParams(init) {
     if (!(this instanceof URLSearchParams)) return new URLSearchParams(init);
     this._entries = [];
     if (init === undefined || init === null) return;
-    var text = String(init);
-    if (text.charAt(0) === '?') text = text.slice(1);
-    if (!text) return;
-    var parts = text.split('&');
-    for (var i = 0; i < parts.length; i++) {
-        if (!parts[i]) continue;
-        var eq = parts[i].indexOf('=');
-        var key = eq < 0 ? parts[i] : parts[i].slice(0, eq);
-        var val = eq < 0 ? '' : parts[i].slice(eq + 1);
-        this._entries.push([__usp_decode__(key), __usp_decode__(val)]);
+    if (init instanceof URLSearchParams) {
+        for (var i = 0; i < init._entries.length; i++) {
+            this._entries.push([init._entries[i][0], init._entries[i][1]]);
+        }
+        return;
+    }
+    if (typeof init === 'string') {
+        var text = init;
+        if (text.charAt(0) === '?') text = text.slice(1);
+        if (!text) return;
+        var parts = text.split('&');
+        for (var j = 0; j < parts.length; j++) {
+            if (!parts[j]) continue;
+            var eq = parts[j].indexOf('=');
+            var key = eq < 0 ? parts[j] : parts[j].slice(0, eq);
+            var val = eq < 0 ? '' : parts[j].slice(eq + 1);
+            this._entries.push([__usp_decode__(key), __usp_decode__(val)]);
+        }
+        return;
+    }
+    if (typeof init === 'object') {
+        var iterator = (typeof Symbol !== 'undefined' && Symbol.iterator && init[Symbol.iterator]);
+        if (typeof iterator === 'function') {
+            var it = iterator.call(init);
+            var step;
+            while (!(step = it.next()).done) {
+                var pair = step.value;
+                if (!pair || pair.length !== 2) {
+                    throw new TypeError('URLSearchParams: sequence element is not a pair');
+                }
+                this.append(pair[0], pair[1]);
+            }
+            return;
+        }
+        for (var prop in init) {
+            if (Object.prototype.hasOwnProperty.call(init, prop)) {
+                this.append(prop, init[prop]);
+            }
+        }
     }
 }
+URLSearchParams.prototype.append = function (name, value) {
+    this._entries.push([String(name), String(value)]);
+};
+URLSearchParams.prototype.delete = function (name, value) {
+    name = String(name);
+    var hasValue = arguments.length > 1;
+    var wanted = hasValue ? String(value) : null;
+    this._entries = this._entries.filter(function (entry) {
+        return !(entry[0] === name && (!hasValue || entry[1] === wanted));
+    });
+};
 URLSearchParams.prototype.get = function (name) {
     name = String(name);
     for (var i = 0; i < this._entries.length; i++) {
@@ -3976,10 +4435,20 @@ URLSearchParams.prototype.get = function (name) {
     }
     return null;
 };
-URLSearchParams.prototype.has = function (name) {
+URLSearchParams.prototype.getAll = function (name) {
     name = String(name);
+    var out = [];
     for (var i = 0; i < this._entries.length; i++) {
-        if (this._entries[i][0] === name) return true;
+        if (this._entries[i][0] === name) out.push(this._entries[i][1]);
+    }
+    return out;
+};
+URLSearchParams.prototype.has = function (name, value) {
+    name = String(name);
+    var hasValue = arguments.length > 1;
+    var wanted = hasValue ? String(value) : null;
+    for (var i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === name && (!hasValue || this._entries[i][1] === wanted)) return true;
     }
     return false;
 };
@@ -3999,6 +4468,43 @@ URLSearchParams.prototype.set = function (name, value) {
     if (!replaced) kept.push([name, value]);
     this._entries = kept;
 };
+URLSearchParams.prototype.sort = function () {
+    var indexed = this._entries.map(function (entry, index) { return { entry: entry, index: index }; });
+    indexed.sort(function (a, b) {
+        if (a.entry[0] < b.entry[0]) return -1;
+        if (a.entry[0] > b.entry[0]) return 1;
+        return a.index - b.index;
+    });
+    this._entries = indexed.map(function (item) { return item.entry; });
+};
+URLSearchParams.prototype.forEach = function (callback, thisArg) {
+    for (var i = 0; i < this._entries.length; i++) {
+        callback.call(thisArg, this._entries[i][1], this._entries[i][0], this);
+    }
+};
+URLSearchParams.prototype.entries = function () {
+    var pairs = [];
+    for (var i = 0; i < this._entries.length; i++) {
+        pairs.push([this._entries[i][0], this._entries[i][1]]);
+    }
+    return pairs[Symbol.iterator]();
+};
+URLSearchParams.prototype.keys = function () {
+    var keys = [];
+    for (var i = 0; i < this._entries.length; i++) keys.push(this._entries[i][0]);
+    return keys[Symbol.iterator]();
+};
+URLSearchParams.prototype.values = function () {
+    var values = [];
+    for (var i = 0; i < this._entries.length; i++) values.push(this._entries[i][1]);
+    return values[Symbol.iterator]();
+};
+if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+    URLSearchParams.prototype[Symbol.iterator] = URLSearchParams.prototype.entries;
+}
+Object.defineProperty(URLSearchParams.prototype, 'size', {
+    get: function () { return this._entries.length; }
+});
 URLSearchParams.prototype.toString = function () {
     var out = [];
     for (var i = 0; i < this._entries.length; i++) {
@@ -4196,6 +4702,135 @@ function __make_reader__(stream) {
         releaseLock: function () {},
         get closed() { return Promise.resolve(); }
     };
+}
+
+function WritableStream(underlyingSink, _strategy) {
+    if (!(this instanceof WritableStream)) return new WritableStream(underlyingSink, _strategy);
+    this._sink = underlyingSink || {};
+    this._writer = null;
+    this._closed = false;
+    this._errored = null;
+    var self = this;
+    this._ready = Promise.resolve();
+    if (typeof this._sink.start === 'function') {
+        try {
+            this._ready = Promise.resolve(this._sink.start({
+                error: function (e) { self._errored = e; }
+            }));
+        } catch (e) {
+            this._errored = e;
+            this._ready = Promise.reject(e);
+        }
+        this._ready.catch(function () {});
+    }
+}
+WritableStream.prototype.getWriter = function () {
+    if (!this._writer) this._writer = __make_writer__(this);
+    return this._writer;
+};
+WritableStream.prototype.abort = function (reason) {
+    this._closed = true;
+    if (typeof this._sink.abort === 'function') {
+        try { return Promise.resolve(this._sink.abort(reason)); } catch (e) { return Promise.reject(e); }
+    }
+    return Promise.resolve();
+};
+
+function __make_writer__(stream) {
+    var chain = stream._ready;
+    function enqueue(fn) {
+        var result = chain.then(fn);
+        chain = result.catch(function () {});
+        return result;
+    }
+    return {
+        write: function (chunk) {
+            return enqueue(function () {
+                if (stream._errored) throw stream._errored;
+                if (stream._closed) throw new TypeError('WritableStream is closed');
+                if (typeof stream._sink.write === 'function') return stream._sink.write(chunk);
+                return undefined;
+            });
+        },
+        close: function () {
+            return enqueue(function () {
+                if (stream._closed) return;
+                stream._closed = true;
+                if (typeof stream._sink.close === 'function') return stream._sink.close();
+                return undefined;
+            });
+        },
+        abort: function (reason) {
+            return enqueue(function () { return stream.abort(reason); });
+        },
+        releaseLock: function () {},
+        get closed() { return Promise.resolve(); },
+        get ready() { return chain; },
+        get desiredSize() { return 1; }
+    };
+}
+
+function TransformStream(transformer, writableStrategy, readableStrategy) {
+    if (!(this instanceof TransformStream)) {
+        return new TransformStream(transformer, writableStrategy, readableStrategy);
+    }
+    transformer = transformer || {};
+    var readableController = null;
+    var readable = new ReadableStream({
+        start: function (controller) {
+            readableController = controller;
+            if (typeof transformer.start === 'function') {
+                try { return transformer.start(controller); }
+                catch (e) { controller.error(e); }
+            }
+        }
+    }, readableStrategy);
+    this.readable = readable;
+    this.writable = new WritableStream({
+        write: function (chunk) {
+            return new Promise(function (resolve, reject) {
+                try {
+                    if (!readableController) {
+                        reject(new Error('TransformStream is not started'));
+                        return;
+                    }
+                    if (typeof transformer.transform === 'function') {
+                        var result = transformer.transform(chunk, readableController);
+                        if (result && typeof result.then === 'function') result.then(resolve, reject);
+                        else resolve();
+                    } else {
+                        readableController.enqueue(chunk);
+                        resolve();
+                    }
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        },
+        close: function () {
+            return new Promise(function (resolve, reject) {
+                try {
+                    if (typeof transformer.flush === 'function') {
+                        var result = transformer.flush(readableController);
+                        if (result && typeof result.then === 'function') {
+                            result.then(function () { readableController.close(); resolve(); }, reject);
+                        } else {
+                            readableController.close();
+                            resolve();
+                        }
+                    } else {
+                        readableController.close();
+                        resolve();
+                    }
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        },
+        abort: function (reason) {
+            if (readableController) readableController.error(reason);
+        }
+    }, writableStrategy);
 }
 
 function __encode_utf8__(input) {
@@ -4864,8 +5499,13 @@ fn pump_events(
         let Some(event) = event else { break };
         match event {
             LoopEvent::Timer(idx) => {
-                let timer = event_loop.borrow_mut().timers.remove(idx);
-                match timer.callback.restore(ctx) {
+                let PendingTimer {
+                    id: timer_id,
+                    callback,
+                    interval,
+                    ..
+                } = event_loop.borrow_mut().timers.remove(idx);
+                match callback.clone().restore(ctx) {
                     Ok(func) => {
                         let (result, tripped) =
                             call_with_budget(|| func.call::<_, rquickjs::Value>(()));
@@ -4873,21 +5513,40 @@ fn pump_events(
                             return Err(page_unresponsive_error("timer callback"));
                         }
                         if let Err(e) = result {
-                            eprintln!("[noc-spike] timer #{} error: {}", timer.id, e);
+                            eprintln!(
+                                "[noc-spike] timer #{} error: {}",
+                                timer_id,
+                                qjs_error_string(ctx, e)
+                            );
                         }
                     }
-                    Err(e) => eprintln!("[noc-spike] timer #{} restore error: {}", timer.id, e),
+                    Err(e) => eprintln!("[noc-spike] timer #{} restore error: {}", timer_id, e),
+                }
+                if let Some(interval) = interval {
+                    let mut state = event_loop.borrow_mut();
+                    if !state.cancelled.remove(&timer_id) {
+                        state.timers.push(PendingTimer {
+                            id: timer_id,
+                            due: Instant::now() + interval,
+                            callback,
+                            interval: Some(interval),
+                        });
+                    }
                 }
             }
             LoopEvent::Msg(LoopMsg::FetchHeaders { id, result }) => {
                 let pending = event_loop.borrow_mut().fetches.remove(&id);
                 if let Some(pending) = pending {
                     match result {
-                        Ok((status, stream_id, cmd_tx)) => {
+                        Ok((status, headers_json, stream_id, cmd_tx)) => {
                             event_loop.borrow_mut().streams.insert(stream_id, cmd_tx);
                             if let Ok(func) = pending.on_resolve.restore(ctx) {
                                 let (result, tripped) = call_with_budget(|| {
-                                    func.call::<_, rquickjs::Value>((status, stream_id))
+                                    func.call::<_, rquickjs::Value>((
+                                        status,
+                                        headers_json,
+                                        stream_id,
+                                    ))
                                 });
                                 if tripped {
                                     return Err(page_unresponsive_error("fetch callback"));
@@ -5184,6 +5843,7 @@ fn run_pipeline_inner_ext(
                                 id,
                                 due,
                                 callback: persistent_cb,
+                                interval: None,
                             });
                             id
                         },
@@ -5191,14 +5851,58 @@ fn run_pipeline_inner_ext(
                 )?;
             }
 
-            // Bridge: clearTimeout(id) → removes pending timer before it fires
+            // Bridge: setInterval(fn, ms) → repeating timer
+            {
+                let el_state = Rc::clone(&event_loop);
+                globals.set(
+                    "setInterval",
+                    Function::new(
+                        ctx.clone(),
+                        move |callback: Function<'_>, delay_ms: Opt<f64>| {
+                            let ms = delay_ms.0.unwrap_or(0.0).max(0.0) as u64;
+                            let interval = Duration::from_millis(ms.max(1));
+                            let due = Instant::now() + interval;
+                            let cb_ctx = callback.ctx().clone();
+                            let persistent_cb = Persistent::save(&cb_ctx, callback);
+
+                            let mut state = el_state.borrow_mut();
+                            let id = state.next_id;
+                            state.next_id += 1;
+                            state.timers.push(PendingTimer {
+                                id,
+                                due,
+                                callback: persistent_cb,
+                                interval: Some(interval),
+                            });
+                            id
+                        },
+                    )?,
+                )?;
+            }
+
+            // Bridge: clearTimeout/clearInterval(id) → removes pending timer
             {
                 let el_state = Rc::clone(&event_loop);
                 globals.set(
                     "clearTimeout",
                     Function::new(ctx.clone(), move |id: Opt<usize>| {
                         if let Some(target_id) = id.0 {
-                            el_state.borrow_mut().timers.retain(|t| t.id != target_id);
+                            let mut state = el_state.borrow_mut();
+                            state.timers.retain(|t| t.id != target_id);
+                            state.cancelled.insert(target_id);
+                        }
+                    })?,
+                )?;
+            }
+            {
+                let el_state = Rc::clone(&event_loop);
+                globals.set(
+                    "clearInterval",
+                    Function::new(ctx.clone(), move |id: Opt<usize>| {
+                        if let Some(target_id) = id.0 {
+                            let mut state = el_state.borrow_mut();
+                            state.timers.retain(|t| t.id != target_id);
+                            state.cancelled.insert(target_id);
                         }
                     })?,
                 )?;
@@ -5217,11 +5921,22 @@ fn run_pipeline_inner_ext(
                     "__native_fetch__",
                     Function::new(
                         ctx.clone(),
-                        move |url: String, on_resolve: Function<'_>, on_reject: Function<'_>| {
+                        move |url: String,
+                              method: String,
+                              headers_json: String,
+                              body: Option<String>,
+                              on_resolve: Function<'_>,
+                              on_reject: Function<'_>| {
                             let resolve_ctx = on_resolve.ctx().clone();
                             let reject_ctx = on_reject.ctx().clone();
                             let p_resolve = Persistent::save(&resolve_ctx, on_resolve);
                             let p_reject = Persistent::save(&reject_ctx, on_reject);
+                            let method = reqwest::Method::from_bytes(method.as_bytes())
+                                .unwrap_or(reqwest::Method::GET);
+                            let method_label = method.to_string();
+                            let url_label = url.clone();
+                            let headers: HashMap<String, String> =
+                                serde_json::from_str(&headers_json).unwrap_or_default();
 
                             let mut state = el_state.borrow_mut();
                             let id = state.next_id;
@@ -5240,9 +5955,35 @@ fn run_pipeline_inner_ext(
                             let tx = tx.clone();
                             let stream_handle = handle.clone();
                             handle.spawn(async move {
-                                match client.get(&url).send().await {
+                                let mut request = client.request(method, &url);
+                                for (name, value) in headers {
+                                    request = request.header(name, value);
+                                }
+                                if let Some(body) = body {
+                                    request = request.body(body);
+                                }
+                                match request.send().await {
                                     Ok(resp) => {
                                         let status = resp.status().as_u16();
+                                        if std::env::var_os("NOC_TRACE_FETCH").is_some() {
+                                            eprintln!(
+                                                "[fetch] {} {} -> {}",
+                                                method_label, url_label, status
+                                            );
+                                        }
+                                        let headers_json = serde_json::to_string(
+                                            &resp
+                                                .headers()
+                                                .iter()
+                                                .map(|(name, value)| {
+                                                    (
+                                                        name.as_str().to_string(),
+                                                        value.to_str().unwrap_or("").to_string(),
+                                                    )
+                                                })
+                                                .collect::<HashMap<_, _>>(),
+                                        )
+                                        .unwrap_or_else(|_| "{}".to_string());
                                         let (cmd_tx, mut cmd_rx) =
                                             tokio::sync::mpsc::unbounded_channel::<usize>();
                                         let chunk_tx = tx.clone();
@@ -5266,10 +6007,16 @@ fn run_pipeline_inner_ext(
                                         });
                                         let _ = tx.send(LoopMsg::FetchHeaders {
                                             id,
-                                            result: Ok((status, stream_id, cmd_tx)),
+                                            result: Ok((status, headers_json, stream_id, cmd_tx)),
                                         });
                                     }
                                     Err(e) => {
+                                        if std::env::var_os("NOC_TRACE_FETCH").is_some() {
+                                            eprintln!(
+                                                "[fetch] {} {} -> error: {}",
+                                                method_label, url_label, e
+                                            );
+                                        }
                                         let _ = tx.send(LoopMsg::FetchHeaders {
                                             id,
                                             result: Err(e.to_string()),
@@ -5324,31 +6071,230 @@ fn run_pipeline_inner_ext(
 
             // ── 4. Bootstrap: shared DOM mock hydrated with the parsed page ──────
             let fetch_shim = r#"
-function fetch(url) {
+function Headers(init) {
+    if (!(this instanceof Headers)) return new Headers(init);
+    this._map = {};
+    if (!init) return;
+    if (init instanceof Headers) {
+        init.forEach(function (value, name) { this.append(name, value); }, this);
+        return;
+    }
+    if (typeof init === 'object' && typeof init[Symbol.iterator] === 'function') {
+        var it = init[Symbol.iterator]();
+        var step;
+        while (!(step = it.next()).done) this.append(step.value[0], step.value[1]);
+        return;
+    }
+    if (typeof init === 'object') {
+        for (var name in init) {
+            if (Object.prototype.hasOwnProperty.call(init, name)) this.append(name, init[name]);
+        }
+    }
+}
+Headers.prototype.append = function (name, value) {
+    name = String(name).toLowerCase();
+    value = String(value);
+    if (Object.prototype.hasOwnProperty.call(this._map, name)) {
+        this._map[name] += ', ' + value;
+    } else {
+        this._map[name] = value;
+    }
+};
+Headers.prototype.set = function (name, value) { this._map[String(name).toLowerCase()] = String(value); };
+Headers.prototype.get = function (name) {
+    name = String(name).toLowerCase();
+    return Object.prototype.hasOwnProperty.call(this._map, name) ? this._map[name] : null;
+};
+Headers.prototype.has = function (name) {
+    return Object.prototype.hasOwnProperty.call(this._map, String(name).toLowerCase());
+};
+Headers.prototype.delete = function (name) { delete this._map[String(name).toLowerCase()]; };
+Headers.prototype.forEach = function (callback, thisArg) {
+    for (var name in this._map) {
+        if (Object.prototype.hasOwnProperty.call(this._map, name)) callback.call(thisArg, this._map[name], name, this);
+    }
+};
+Headers.prototype.entries = function () {
+    var pairs = [];
+    for (var name in this._map) {
+        if (Object.prototype.hasOwnProperty.call(this._map, name)) pairs.push([name, this._map[name]]);
+    }
+    return pairs[Symbol.iterator]();
+};
+Headers.prototype.keys = function () {
+    var keys = [];
+    for (var name in this._map) if (Object.prototype.hasOwnProperty.call(this._map, name)) keys.push(name);
+    return keys[Symbol.iterator]();
+};
+Headers.prototype.values = function () {
+    var values = [];
+    for (var name in this._map) if (Object.prototype.hasOwnProperty.call(this._map, name)) values.push(this._map[name]);
+    return values[Symbol.iterator]();
+};
+Headers.prototype[Symbol.iterator] = Headers.prototype.entries;
+
+function Request(input, init) {
+    if (!(this instanceof Request)) return new Request(input, init);
+    init = init || {};
+    if (input instanceof Request) {
+        this.url = input.url;
+        this.method = init.method ? String(init.method).toUpperCase() : input.method;
+        this.headers = new Headers(init.headers === undefined ? input.headers : init.headers);
+        this.body = init.body === undefined ? input.body : init.body;
+        this.credentials = init.credentials || input.credentials;
+        this.mode = init.mode || input.mode;
+        this.cache = init.cache || input.cache;
+        this.redirect = init.redirect || input.redirect;
+        this.referrer = init.referrer || input.referrer;
+        this.signal = init.signal || input.signal;
+    } else {
+        this.url = new URL(String(input), location.href).href;
+        this.method = String(init.method || 'GET').toUpperCase();
+        this.headers = new Headers(init.headers);
+        this.body = init.body === undefined ? null : init.body;
+        this.credentials = init.credentials || 'same-origin';
+        this.mode = init.mode || 'cors';
+        this.cache = init.cache || 'default';
+        this.redirect = init.redirect || 'follow';
+        this.referrer = init.referrer || 'about:client';
+        this.signal = init.signal || null;
+    }
+}
+Request.prototype.clone = function () { return new Request(this); };
+
+function Response(body, init) {
+    if (!(this instanceof Response)) return new Response(body, init);
+    init = init || {};
+    this.status = init.status === undefined ? 200 : Number(init.status);
+    this.statusText = init.statusText === undefined ? '' : String(init.statusText);
+    this.ok = this.status >= 200 && this.status < 300;
+    this.headers = new Headers(init.headers);
+    this.url = init.url || '';
+    this.redirected = !!init.redirected;
+    this.type = init.type || 'default';
+    this.bodyUsed = false;
+    this._bodyText = null;
+    this._bodyBytes = null;
+    this._textPromise = null;
+    this.body = null;
+    if (body !== undefined && body !== null) {
+        if (typeof body === 'string') {
+            this._bodyText = body;
+        } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
+            this._bodyBytes = body._bytes;
+        } else if (typeof ArrayBuffer !== 'undefined' && body instanceof ArrayBuffer) {
+            this._bodyBytes = new Uint8Array(body);
+        } else if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(body)) {
+            this._bodyBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        } else {
+            this._bodyText = String(body);
+        }
+        var self = this;
+        this.body = new ReadableStream({
+            start: function (controller) {
+                if (self._bodyText !== null) controller.enqueue(self._bodyText);
+                else if (self._bodyBytes !== null) controller.enqueue(new TextDecoder('utf-8').decode(self._bodyBytes));
+                controller.close();
+            }
+        });
+    }
+}
+Response.prototype.clone = function () {
+    var copy = new Response(null, {
+        status: this.status,
+        statusText: this.statusText,
+        headers: this.headers,
+        url: this.url,
+        redirected: this.redirected,
+        type: this.type
+    });
+    copy._bodyText = this._bodyText;
+    copy._bodyBytes = this._bodyBytes;
+    if (this._bodyText !== null || this._bodyBytes !== null) {
+        var source = this;
+        copy.body = new ReadableStream({
+            start: function (controller) {
+                if (source._bodyText !== null) controller.enqueue(source._bodyText);
+                else controller.enqueue(new TextDecoder('utf-8').decode(source._bodyBytes));
+                controller.close();
+            }
+        });
+    } else {
+        copy.body = this.body;
+    }
+    return copy;
+};
+Response.prototype.text = function () {
+    var self = this;
+    if (this._bodyText !== null) {
+        this.bodyUsed = true;
+        return Promise.resolve(this._bodyText);
+    }
+    if (!this.body) return Promise.resolve('');
+    if (this._textPromise) return this._textPromise;
+    var reader = this.body.getReader();
+    var chunks = [];
+    function pump() {
+        return reader.read().then(function (res) {
+            if (res.done) {
+                self.bodyUsed = true;
+                self._bodyText = chunks.join('');
+                return self._bodyText;
+            }
+            chunks.push(res.value);
+            return pump();
+        });
+    }
+    this._textPromise = pump();
+    return this._textPromise;
+};
+Response.prototype.json = function () {
+    return this.text().then(function (text) { return JSON.parse(text); });
+};
+Response.prototype.arrayBuffer = function () {
+    return this.text().then(function (text) { return new TextEncoder().encode(text).buffer; });
+};
+Response.prototype.blob = function () {
+    return this.text().then(function (text) { return new Blob([text]); });
+};
+
+function __response_from_native__(status, headersJson, streamId) {
+    var response = new Response(null, {
+        status: status,
+        headers: JSON.parse(headersJson || '{}')
+    });
+    response.body = __readable_stream_from_native__(streamId);
+    return response;
+}
+
+function fetch(input, init) {
+    var request = input instanceof Request ? input : new Request(input, init);
+    var headers = {};
+    request.headers.forEach(function (value, name) {
+        if (name !== 'cookie' && name !== 'host') headers[name] = value;
+    });
+    var body = null;
+    if (request.body !== null && request.body !== undefined
+        && request.method !== 'GET' && request.method !== 'HEAD') {
+        if (typeof request.body === 'string') {
+            body = request.body;
+        } else if (typeof URLSearchParams !== 'undefined' && request.body instanceof URLSearchParams) {
+            headers['content-type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+            body = request.body.toString();
+        } else if (typeof Blob !== 'undefined' && request.body instanceof Blob) {
+            body = new TextDecoder('utf-8').decode(request.body._bytes);
+        } else {
+            body = String(request.body);
+        }
+    }
     return new Promise(function(resolve, reject) {
         __native_fetch__(
-            String(url),
-            function(status, streamId) {
-                var body = __readable_stream_from_native__(streamId);
-                resolve({
-                    ok: status >= 200 && status < 300,
-                    status: status,
-                    body: body,
-                    text: function() {
-                        var reader = body.getReader();
-                        var chunks = [];
-                        function pump() {
-                            return reader.read().then(function(res) {
-                                if (res.done) {
-                                    return chunks.join("");
-                                }
-                                chunks.push(res.value);
-                                return pump();
-                            });
-                        }
-                        return pump();
-                    }
-                });
+            request.url,
+            request.method,
+            JSON.stringify(headers),
+            body,
+            function(status, headersJson, streamId) {
+                resolve(__response_from_native__(status, headersJson, streamId));
             },
             function(errMsg) {
                 reject(new Error(errMsg));
@@ -5480,6 +6426,7 @@ function fetch(url) {
         state.fetches.clear();
         state.reads.clear();
         state.streams.clear();
+        state.cancelled.clear();
     }
 
     let navigation_target = navigation.borrow().clone();
