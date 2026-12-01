@@ -47,11 +47,11 @@ layout are ready.
 
 ## Phase 3 note
 
-A first QuickJS binding module was written but removed from compilation. It
-demonstrated the required shape (identity cache, node wrappers, core methods),
-but its accessor wiring was not clean enough to keep. The next attempt should
-use handle-based native functions with JavaScript-defined accessors, or a
-class-based rquickjs binding, before attempting a live-engine switchover.
+Phase 3 was attempted with an experimental QuickJS binding module, but it was
+removed from compilation rather than shipping partially working code. The
+rquickjs accessor and identity-caching APIs need a cleaner handle-based binding
+spike before the live engine can be switched. The Rust DOM core and CSS/layout
+engines remain independently testable and ready for that work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently
