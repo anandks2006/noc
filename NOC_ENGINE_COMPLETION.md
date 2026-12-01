@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 41)
+Last updated: 2026-12-01 (session 42)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -35,13 +35,13 @@ engine and visual/reader modes.
 
 | Subsystem | Estimate | Status | Notes |
 |---|---:|---|---|
-| Networking | 60% | Partial | HTTP(S), redirects, CORS, cookies, SameSite approximation, abort, WebSocket. Dynamic `<script>` loads bypass the fetch CORS model. No HTTP cache semantics/download manager. |
+| Networking | 70% | Partial | HTTP(S), redirects, CORS, cookies, SameSite approximation, abort, WebSocket, on-disk HTTP cache with validators. No download manager or full HTTP cache semantics for every request path. |
 | HTML parsing / document construction | 70% | Partial | html5ever bootstrap, runtime `innerHTML` fragments, clone/import, templates, runtime script execution. JS DOM is authoritative after bootstrap. |
 | JavaScript runtime | 65% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget. Workers missing; bytecode cache blocked by rquickjs API. |
-| DOM | 65% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, custom elements, basic Shadow DOM, events. Incomplete capture/phase fidelity, slots, full selectors. |
+| DOM | 70% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM. Incomplete slots/shadow-aware selectors, some IDL attributes. |
 | CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
 | Shared layout engine | 0% | Planned | No mode-independent layout tree/geometry. Text mode wraps JS-rendered text directly. |
-| Browser state | 50% | Partial | Navigation/hash/history, cookies, storage quotas, process-session persistence. No disk profile, cache API, IndexedDB/service workers. |
+| Browser state | 60% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies and `localStorage`, process-session state. No disk HTTP profile beyond cache, IndexedDB, Cache API, service workers, bfcache, multi-tab. |
 | Security | 55% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy. No AppContainer, namespaces, or Landlock. |
 | Resource management | 45% | Partial | Heap/time/module/request limits, worker kill, source cache. No cache eviction policy, idle worker eviction, downloads, media. |
 | Text mode | 65% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown. |
@@ -88,6 +88,32 @@ Measured after these changes (dev `opt-level=2`): about.google executes all six
 scripts with no script errors, reaches DOMContentLoaded in ~4.4–6.7 s and load
 in ~8.2 s; ChatGPT reaches load in ~11.9 s with no JavaScript errors but no
 visible app text. Both figures remain network/CPU dependent.
+
+## Session 42 changes (persistence, HTTP cache, event phases)
+
+- **Disk HTTP cache.** Cacheable text responses (documents, scripts, modules,
+  stylesheets) are stored under `NOC_PROFILE_DIR`/`http-cache` (or
+  `NOC_HTTP_CACHE_DIR`). Entries honour `Cache-Control: no-store`, `Vary:
+  Cookie/Authorization`, and `Set-Cookie`; stale entries revalidate with
+  `ETag`/`Last-Modified` and a `304` reuses the body. Bounded by
+  `NOC_HTTP_CACHE_MB` (default 128). `NOC_HTTP_CACHE=0` disables it.
+- **Persistent profile.** Persistent cookies round-trip through
+  `cookies.json`; `localStorage` round-trips through `local-storage.json`.
+  The TUI sets a default profile directory (`%LOCALAPPDATA%\noc\profile` /
+  `$XDG_DATA_HOME/noc/profile`); library users/tests stay in-memory unless
+  `NOC_PROFILE_DIR` is set. `NOC_NO_PROFILE=1` disables the TUI default.
+  Session cookies remain session-only, as browsers specify.
+- **Event phases.** `addEventListener(..., {capture:true})` is now stored and
+  dispatched in capture → target → bubble order with `eventPhase` 1/2/3,
+  `stopPropagation`, `stopImmediatePropagation`, and `cancelBubble`.
+  Non-bubbling events still run capture and target.
+- **Not done.** The JS `fetch()` path still bypasses the disk cache; there is
+  no download manager, IndexedDB, Cache API, service worker, bfcache, Worker,
+  layout engine, visual/reader mode, or AppContainer/Landlock.
+
+Tests added: cookie and `localStorage` profile round-trips, HTTP cache
+header/cacheability rules, a real conditional-request 304 test, and event
+capture/target/bubble ordering.
 
 ## Subsystem A - Networking
 
@@ -307,7 +333,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  22 lib + 24 noc bin + 117 integration + 4 worker passed
+  26 lib + 24 noc bin + 118 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean

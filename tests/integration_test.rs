@@ -3924,3 +3924,36 @@ fn test_runtime_external_script_executes_without_cors() {
         "runtime external script did not execute: {output}"
     );
 }
+
+#[test]
+fn test_event_capture_target_and_bubble_order() {
+    let html = r#"<html><body>
+        <div id="outer"><button id="inner">x</button></div>
+        <div id="out">pending</div>
+        <script>
+            var outer = document.getElementById('outer');
+            var inner = document.getElementById('inner');
+            var out = document.getElementById('out');
+            var order = [];
+            outer.addEventListener('click', function (e) {
+                order.push('outer-capture:' + e.eventPhase);
+            }, true);
+            inner.addEventListener('click', function (e) {
+                order.push('target:' + e.eventPhase);
+            });
+            outer.addEventListener('click', function (e) {
+                order.push('outer-bubble:' + e.eventPhase);
+            });
+            document.body.addEventListener('click', function (e) {
+                order.push('body-bubble:' + e.eventPhase);
+            });
+            inner.dispatchEvent(new Event('click', { bubbles: true }));
+            out.textContent = order.join('|');
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.contains("outer-capture:1|target:2|outer-bubble:3|body-bubble:3"),
+        "event phase order was wrong: {output}"
+    );
+}

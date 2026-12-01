@@ -1,6 +1,47 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 41 — real-site browser compatibility: reflected DOM, runtime scripts, host shim (2026-12-01)
+## Status: 🚧 Session 42 — persistent profile, HTTP cache, real event phases (2026-12-01)
+
+---
+
+## Session 42 — 2026-12-01
+
+Started closing the persistence/state and event-fidelity gaps from the honest
+status table.
+
+- **On-disk HTTP cache.** Blocking text GETs for documents, scripts, modules,
+  and stylesheets now use `NOC_PROFILE_DIR/http-cache` (or
+  `NOC_HTTP_CACHE_DIR`). Cacheability honours `Cache-Control: no-store`,
+  `Vary: Cookie/Authorization`, and `Set-Cookie`; stale entries revalidate with
+  `ETag`/`Last-Modified`, and `304` reuses the body. Bounded by
+  `NOC_HTTP_CACHE_MB` (default 128); `NOC_HTTP_CACHE=0` disables.
+- **Persistent profile.** Persistent cookies save/load through
+  `cookies.json`; `localStorage` saves/loads through `local-storage.json`.
+  The TUI now creates a default profile directory
+  (`%LOCALAPPDATA%\noc\profile`, `$XDG_DATA_HOME/noc/profile`, or a temp
+  fallback) unless `NOC_NO_PROFILE=1`; library/tests stay in-memory unless
+  `NOC_PROFILE_DIR` is set. Session cookies remain session-only.
+- **Real event phases.** `addEventListener` now records `capture`; dispatch
+  runs window→parent capture, target, then bubble with `eventPhase` 1/2/3,
+  `stopPropagation`/`stopImmediatePropagation`, and `cancelBubble`.
+  Non-bubbling events still run capture and target.
+- **Tests.** Added cookie and `localStorage` profile round-trips, HTTP cache
+  cacheability/header tests, a real 200→conditional 304 server test, and an
+  event capture/target/bubble ordering test.
+
+Still not done from the table: Worker, IndexedDB/Cache API/service
+workers/bfcache, download manager, full CSS/box model, shared layout, visual
+and reader modes, AppContainer/namespaces/Landlock. See
+`NOC_ENGINE_COMPLETION.md`.
+
+Verification:
+
+```text
+cargo test --offline -j 1
+  26 lib + 24 noc bin + 118 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
 
 ---
 

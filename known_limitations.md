@@ -40,7 +40,7 @@ Tracked gaps:
 | IX-8 | Form serialization covers urlencoded, multipart, and text/plain enctypes. Still missing: file inputs, image submit coordinates, and full submitter/formaction overrides |
 | IX-9 | Focus is keyboard-only; there is no mouse/terminal pointer hit-testing |
 | IX-10 | Interactive initial settle is capped at 2 s and each post-command pump at 30 ms; timers more than 100 ms away on load (30 ms after commands) stay pending (a responsiveness bound, not a separate engine) |
-| IX-11 | `b` back repaints a bounded in-memory page cache and then refetches/re-executes the page; external module/script **sources** are reused from the bounded in-memory `ModuleSourceCache` (`NOC_MODULE_CACHE_MB`, default 64), but there is no HTTP cache, disk persistence, bfcache, or forward history, so a heavy page can still take seconds to re-execute |
+| IX-11 | `b` back repaints a bounded in-memory page cache and then refetches/re-executes the page. External module/script **sources** are reused from the bounded in-memory `ModuleSourceCache` (`NOC_MODULE_CACHE_MB`, default 64), and cacheable text responses use the on-disk HTTP cache with validators, but there is no bfcache or forward history, so a heavy page can still take seconds to re-execute |
 | IX-12 | `UiEvent::Preview` paints static text before slow modules settle; preview elements are not interactive and activation/focus/back keys are ignored until the final `Loaded` snapshot |
 | IX-13 | The Back cache holds at most 6 entries / 4 MiB each / 12 MiB total; larger pages show the normal loading screen on Back instead of being cached |
 | IX-14 | Background re-render is coalesced to 80 ms and triggers only on `__dom_version__` changes (tree/attribute/`.style` writes). Layout/paint-only changes and mutations that never touch the mock DOM are not detected. After `Loaded`, updates are sent as ordered line `TextPatch`es plus element lists only when they changed; a full text scan still computes each diff, and patches are JSON over IPC. Element indices are positional, so a re-render that reorders controls can shift what a focused control refers to |
@@ -113,8 +113,8 @@ Still missing:
 | ISO-2 | No OS sandbox beyond a Job Object/rlimits (no AppContainer, seccomp, or filesystem namespace) |
 | ISO-3 | IPC is JSON frames; after `Loaded`, text updates are line patches, but element lists and full snapshots are still copied whole and there is no binary protocol |
 | CO-1 | `SameSite` context is not modelled for cross-site subresource requests; CORS is not enforced |
-| CO-2 | `HttpOnly` is hidden from `document.cookie`, but server cookies are not isolated per profile or persisted across process restarts |
-| ST-1 | Storage and cookies are lost when NOC exits; there is no profile/disk lifecycle |
+| CO-2 | `HttpOnly` is hidden from `document.cookie`; persistent cookies are restored from `NOC_PROFILE_DIR/cookies.json`, but there is only one profile and no per-profile isolation |
+| ST-1 | Persistent cookies and `localStorage` survive restarts when `NOC_PROFILE_DIR` is enabled; there is no IndexedDB, Cache API, service worker, or full history/session profile |
 
 ## Interaction and networking (session 37)
 
@@ -236,8 +236,9 @@ blocker is the desktop host bridge, not the time budget.
   fails at `appInfo.getLocaleInfo is not a function` and renders the app's
   "hit a snag" screen — an app-level host bridge, not a performance budget
   failure.
-- **Limits:** prefetch adds bandwidth for modules that may never run; the
-  source cache is process-local and ignores HTTP cache headers.
+- **Limits:** prefetch adds bandwidth for modules that may never run. The
+  process-local source cache is separate from the on-disk HTTP cache, which
+  honours HTTP validators but does not cache the JS `fetch()` path.
 - **DOM:** data-only nodes + prototype accessors reduce per-node allocation but
   do not change the JS-authoritative DOM architecture.
 - **Snapshots:** line patches reduce per-update payload after `Loaded`, but the
@@ -270,6 +271,23 @@ declared-but-unevaluated module, and QuickJS rejects writing evaluated modules.
 - **Initial-load timer budget.** Timers/microtasks before `load` use
   `NOC_LOAD_SCRIPT_BUDGET_MS`. This prevents startup work from tripping the 3 s
   interactive budget, at the cost of a potentially long initial load.
+
+### Session 42 storage/cache/event notes
+
+- **HTTP cache scope.** Only blocking text GETs (documents, static/dynamic
+  scripts, modules, stylesheets) use the disk cache. The JS `fetch()` path
+  keeps its streaming/CORS implementation and does not read or write it.
+- **HTTP cache correctness.** `no-store`, `Vary: Cookie/Authorization`, and
+  responses with `Set-Cookie` are not stored. Entries without `max-age` or a
+  validator are not cached. The cache is single-profile.
+- **Profile defaults.** The TUI creates `%LOCALAPPDATA%\noc\profile` (Windows)
+  or `$XDG_DATA_HOME/noc/profile` (Unix) unless `NOC_NO_PROFILE=1`. Library
+  callers and tests remain in-memory unless `NOC_PROFILE_DIR` is set.
+- **Event phases are real, but shadow retargeting is not.** Capture/target/
+  bubble order, `eventPhase`, and stop flags are implemented. Events crossing
+  shadow boundaries are not retargeted to the host.
+- **No download manager.** There is no `Content-Disposition` download flow,
+  progress UI, or file-save policy.
 
 ## Other currently known gaps
 

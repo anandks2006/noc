@@ -400,16 +400,276 @@ pub fn describe_pipeline_error(err: &anyhow::Error) -> String {
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
+// ─── Profile and HTTP cache ──────────────────────────────────────────────────
+//
+// Persistence is opt-in through `NOC_PROFILE_DIR` (the TUI sets a default
+// profile path unless `NOC_NO_PROFILE` is set). Library users/tests keep the
+// previous in-memory behavior unless they opt in.
+
+fn profile_root() -> Option<std::path::PathBuf> {
+    let value = std::env::var_os("NOC_PROFILE_DIR")?;
+    if value.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(value);
+    std::fs::create_dir_all(&path).ok()?;
+    Some(path)
+}
+
+fn http_cache_dir() -> Option<std::path::PathBuf> {
+    if std::env::var("NOC_HTTP_CACHE").ok().as_deref() == Some("0") {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("NOC_HTTP_CACHE_DIR") {
+        let path = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&path).ok()?;
+        return Some(path);
+    }
+    let path = profile_root()?.join("http-cache");
+    std::fs::create_dir_all(&path).ok()?;
+    Some(path)
+}
+
+fn http_cache_max_bytes() -> u64 {
+    std::env::var("NOC_HTTP_CACHE_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(128)
+        .saturating_mul(1024 * 1024)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cache_key(url: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct HttpCacheMeta {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    max_age: u64,
+    stored_unix: u64,
+}
+
+struct HttpCache {
+    dir: Option<std::path::PathBuf>,
+    max_bytes: u64,
+}
+
+impl HttpCache {
+    fn new() -> Self {
+        Self {
+            dir: http_cache_dir(),
+            max_bytes: http_cache_max_bytes(),
+        }
+    }
+
+    fn read(&self, key: &str) -> Option<(HttpCacheMeta, String)> {
+        let dir = self.dir.as_ref()?;
+        let meta = std::fs::read_to_string(dir.join(format!("{key}.meta"))).ok()?;
+        let meta: HttpCacheMeta = serde_json::from_str(&meta).ok()?;
+        let body = std::fs::read_to_string(dir.join(format!("{key}.body"))).ok()?;
+        Some((meta, body))
+    }
+
+    fn write(&self, key: &str, meta: &HttpCacheMeta, body: &str) {
+        let Some(dir) = self.dir.as_ref() else {
+            return;
+        };
+        if body.len() as u64 > self.max_bytes / 4 {
+            return;
+        }
+        let _ = std::fs::write(dir.join(format!("{key}.body")), body.as_bytes());
+        if let Ok(meta_json) = serde_json::to_string(meta) {
+            let _ = std::fs::write(dir.join(format!("{key}.meta")), meta_json);
+        }
+        self.prune();
+    }
+
+    fn prune(&self) {
+        let Some(dir) = self.dir.as_ref() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("body") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let size = meta.len();
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            total = total.saturating_add(size);
+            files.push((modified, size, path));
+        }
+        if total <= self.max_bytes {
+            return;
+        }
+        files.sort_by_key(|(modified, _, _)| *modified);
+        for (_, size, path) in files {
+            let meta_path = path.with_extension("meta");
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(meta_path);
+            total = total.saturating_sub(size);
+            if total <= self.max_bytes {
+                break;
+            }
+        }
+    }
+}
+
+fn http_cache() -> &'static std::sync::Mutex<HttpCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HttpCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HttpCache::new()))
+}
+
+fn cache_control_directives(headers: &reqwest::header::HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in headers.get_all(reqwest::header::CACHE_CONTROL) {
+        if let Ok(text) = value.to_str() {
+            for part in text.split(',') {
+                let part = part.trim().to_ascii_lowercase();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cache_control_max_age(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    for directive in cache_control_directives(headers) {
+        if let Some(value) = directive.strip_prefix("max-age=") {
+            if let Ok(seconds) = value.trim().parse::<u64>() {
+                return Some(seconds);
+            }
+        }
+    }
+    None
+}
+
+fn response_is_cacheable(headers: &reqwest::header::HeaderMap) -> bool {
+    let directives = cache_control_directives(headers);
+    if directives.iter().any(|d| d == "no-store") {
+        return false;
+    }
+    if headers.get(reqwest::header::SET_COOKIE).is_some() {
+        return false;
+    }
+    if let Some(vary) = headers.get(reqwest::header::VARY).and_then(|v| v.to_str().ok()) {
+        let vary = vary.to_ascii_lowercase();
+        if vary.contains('*')
+            || vary.contains("cookie")
+            || vary.contains("authorization")
+        {
+            return false;
+        }
+    }
+    let has_validator = headers.get(reqwest::header::ETAG).is_some()
+        || headers.get(reqwest::header::LAST_MODIFIED).is_some();
+    has_validator || cache_control_max_age(headers).unwrap_or(0) > 0
+}
+
+/// Fetch text over HTTP with a small on-disk cache.
+///
+/// The cache honours `Cache-Control: no-store`, `Vary` and `Set-Cookie`, and
+/// revalidates with `ETag`/`Last-Modified` when a response is stale. It is
+/// intentionally limited to cacheable GET text resources; the JS `fetch()`
+/// path keeps its own streaming/CORS semantics.
+fn http_get_text_cached(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> anyhow::Result<String> {
+    http_get_text_cached_in(client, url, http_cache())
+}
+
+fn http_get_text_cached_in(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    cache: &std::sync::Mutex<HttpCache>,
+) -> anyhow::Result<String> {
+    let key = cache_key(url);
+    let cached = cache.lock().ok().and_then(|cache| cache.read(&key));
+    if let Some((meta, body)) = &cached {
+        if meta.max_age > 0 && unix_now() < meta.stored_unix.saturating_add(meta.max_age) {
+            return Ok(body.clone());
+        }
+    }
+
+    let mut request = client.get(url);
+    if let Some((meta, _)) = &cached {
+        if let Some(etag) = &meta.etag {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(last_modified) = &meta.last_modified {
+            request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
+        }
+    }
+    let response = request.send()?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some((mut meta, body)) = cached {
+            meta.stored_unix = unix_now();
+            if let Some(max_age) = cache_control_max_age(response.headers()) {
+                meta.max_age = max_age;
+            }
+            if let Ok(cache) = cache.lock() {
+                cache.write(&key, &meta, &body);
+            }
+            return Ok(body);
+        }
+        anyhow::bail!("304 without a cached body for {url}");
+    }
+    let status = response.status();
+    if !status.is_success() {
+        anyhow::bail!("HTTP {} for {}", status.as_u16(), url);
+    }
+    let headers = response.headers().clone();
+    let body = response.text()?;
+    if response_is_cacheable(&headers) {
+        let meta = HttpCacheMeta {
+            etag: headers
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            last_modified: headers
+                .get(reqwest::header::LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            max_age: cache_control_max_age(&headers).unwrap_or(0),
+            stored_unix: unix_now(),
+        };
+        if let Ok(cache) = cache.lock() {
+            cache.write(&key, &meta, &body);
+        }
+    }
+    Ok(body)
+}
+
 /// Fetch a stylesheet body (http/https, or a local `file://` path).
 fn fetch_css_text(url: &str) -> anyhow::Result<String> {
     if let Some(path) = url.strip_prefix("file://") {
         return Ok(std::fs::read_to_string(path)?);
     }
-    let resp = shared_blocking_client().get(url).send()?;
-    if !resp.status().is_success() {
-        anyhow::bail!("HTTP {} for {}", resp.status().as_u16(), url);
-    }
-    Ok(resp.text()?)
+    http_get_text_cached(shared_blocking_client(), url)
 }
 
 /// Process-wide RFC 6265 cookie storage shared by document requests, external
@@ -424,6 +684,47 @@ struct NocCookieStore {
 }
 
 impl NocCookieStore {
+    fn profile_path() -> Option<std::path::PathBuf> {
+        profile_root().map(|dir| dir.join("cookies.json"))
+    }
+
+    #[allow(deprecated)]
+    fn load_from(&self, path: &std::path::Path) {
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        if let Ok(loaded) =
+            cookie_store::CookieStore::load_json(std::io::BufReader::new(file))
+        {
+            if let Ok(mut store) = self.inner.lock() {
+                *store = loaded;
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    fn save_to(&self, path: &std::path::Path) {
+        let Ok(store) = self.inner.lock() else {
+            return;
+        };
+        if let Ok(file) = std::fs::File::create(path) {
+            let mut writer = std::io::BufWriter::new(file);
+            let _ = store.save_json(&mut writer);
+        }
+    }
+
+    fn load_persisted(&self) {
+        if let Some(path) = Self::profile_path() {
+            self.load_from(&path);
+        }
+    }
+
+    fn save_persisted(&self) {
+        if let Some(path) = Self::profile_path() {
+            self.save_to(&path);
+        }
+    }
+
     fn add_cookie_str(&self, value: &str, url: &url::Url) {
         let Ok(cookie) = cookie_store::RawCookie::parse(value.to_string()) else {
             eprintln!("[noc-spike] ignored unparsable cookie: {value}");
@@ -432,6 +733,7 @@ impl NocCookieStore {
         if let Ok(mut store) = self.inner.lock() {
             store.store_response_cookies(std::iter::once(cookie.into_owned()), url);
         }
+        self.save_persisted();
     }
 
     /// The `document.cookie` value for `url`: matching, unexpired cookies minus
@@ -507,6 +809,7 @@ impl reqwest::cookie::CookieStore for NocCookieStore {
         if let Ok(mut store) = self.inner.lock() {
             store.store_response_cookies(parsed.into_iter(), url);
         }
+        self.save_persisted();
     }
 
     fn cookies(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
@@ -521,7 +824,11 @@ impl reqwest::cookie::CookieStore for NocCookieStore {
 fn cookie_jar() -> &'static std::sync::Arc<NocCookieStore> {
     static JAR: std::sync::OnceLock<std::sync::Arc<NocCookieStore>> =
         std::sync::OnceLock::new();
-    JAR.get_or_init(|| std::sync::Arc::new(NocCookieStore::default()))
+    JAR.get_or_init(|| {
+        let store = NocCookieStore::default();
+        store.load_persisted();
+        std::sync::Arc::new(store)
+    })
 }
 
 /// Bounded, origin-scoped `localStorage` backing store.
@@ -607,6 +914,62 @@ impl StorageStore {
             .map(|(_, key)| key.clone())
             .collect()
     }
+
+    fn storage_path() -> Option<std::path::PathBuf> {
+        profile_root().map(|dir| dir.join("local-storage.json"))
+    }
+
+    fn load_from(&mut self, path: &std::path::Path) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(entries) = serde_json::from_str::<Vec<StoredEntry>>(&text) else {
+            return;
+        };
+        for entry in entries {
+            self.set(&entry.origin, &entry.key, entry.value);
+        }
+    }
+
+    fn save_to(&self, path: &std::path::Path) {
+        let entries: Vec<StoredEntry> = self
+            .entries
+            .iter()
+            .map(|((origin, key), value)| StoredEntry {
+                origin: origin.clone(),
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        if let Ok(json) = serde_json::to_string(&entries) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    fn load_persisted(&mut self) {
+        if let Some(path) = Self::storage_path() {
+            self.load_from(&path);
+        }
+    }
+
+    fn save_persisted(&self) {
+        if let Some(path) = Self::storage_path() {
+            self.save_to(&path);
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredEntry {
+    origin: String,
+    key: String,
+    value: String,
+}
+
+fn persist_local_storage() {
+    if let Ok(store) = local_storage().lock() {
+        store.save_persisted();
+    }
 }
 
 fn storage_limits() -> (usize, usize, usize) {
@@ -633,7 +996,11 @@ fn storage_limits() -> (usize, usize, usize) {
 fn local_storage() -> &'static std::sync::Mutex<StorageStore> {
     static STORE: std::sync::OnceLock<std::sync::Mutex<StorageStore>> =
         std::sync::OnceLock::new();
-    STORE.get_or_init(|| std::sync::Mutex::new(StorageStore::default()))
+    STORE.get_or_init(|| {
+        let mut store = StorageStore::default();
+        store.load_persisted();
+        std::sync::Mutex::new(store)
+    })
 }
 
 fn storage_origin(base_url: Option<&str>) -> String {
@@ -1510,18 +1877,9 @@ impl Loader for HttpModuleLoader {
             }
 
             let fetch_started = Instant::now();
-            let response =
-                self.client.get(name).send().map_err(|e| {
-                    QjsError::new_loading_message(name, format!("fetch error: {e}"))
-                })?;
-            let status = response.status().as_u16();
-            if status >= 400 {
-                return Err(QjsError::new_loading_message(
-                    name,
-                    format!("HTTP {status}"),
-                ));
-            }
-            let body = response.text().unwrap_or_default();
+            let body = http_get_text_cached(&self.client, name).map_err(|e| {
+                QjsError::new_loading_message(name, format!("fetch error: {e}"))
+            })?;
             module_cache_put(name, &body);
             // Blocking host I/O inside eval must not consume the JS budget.
             extend_script_budget(fetch_started.elapsed());
@@ -1740,18 +2098,8 @@ fn fetch_module_batch(
             handles.push(scope.spawn(move || {
                 let mut out = Vec::with_capacity(chunk.len());
                 for (url, depth) in chunk {
-                    let result = client
-                        .get(&url)
-                        .send()
-                        .map_err(|e| e.to_string())
-                        .and_then(|response| {
-                            let status = response.status().as_u16();
-                            if status >= 400 {
-                                Err(format!("HTTP {status}"))
-                            } else {
-                                response.text().map_err(|e| e.to_string())
-                            }
-                        });
+                    let result = http_get_text_cached(&client, &url)
+                        .map_err(|e| e.to_string());
                     out.push((url, depth, result));
                 }
                 out
@@ -4455,9 +4803,20 @@ function Event(type, options) {
     this.defaultPrevented = false;
     this.target = null;
     this.currentTarget = null;
+    this.eventPhase = 0;
     this._stop = false;
     this._stopImmediate = false;
 }
+Object.defineProperty(Event.prototype, 'cancelBubble', {
+    configurable: true,
+    get: function () { return this._stop; },
+    set: function (value) { if (value) this._stop = true; }
+});
+Object.defineProperty(Event.prototype, 'returnValue', {
+    configurable: true,
+    get: function () { return !this.defaultPrevented; },
+    set: function (value) { if (!value) this.preventDefault(); }
+});
 Event.prototype.preventDefault = function () {
     if (this.cancelable) this.defaultPrevented = true;
 };
@@ -4583,25 +4942,34 @@ function __add_listener__(target, type, fn, options) {
     if (!fn) return;
     type = String(type);
     var list = __listener_list__(target, type);
+    var capture = options === true || !!(options && options.capture);
     for (var i = 0; i < list.length; i++) {
-        if (list[i].fn === fn) return;
+        if (list[i].fn === fn && list[i].capture === capture) return;
     }
-    list.push({ fn: fn, once: !!(options && options.once) });
+    list.push({
+        fn: fn,
+        once: !!(options && options.once),
+        capture: capture,
+        passive: !!(options && options.passive)
+    });
 }
 
-function __remove_listener__(target, type, fn) {
+function __remove_listener__(target, type, fn, options) {
     type = String(type);
     var list = __listener_list__(target, type);
+    var capture = options === true || !!(options && options.capture);
     for (var i = list.length - 1; i >= 0; i--) {
-        if (list[i].fn === fn) list.splice(i, 1);
+        if (list[i].fn === fn && list[i].capture === capture) list.splice(i, 1);
     }
 }
 
-function __call_listeners__(target, event) {
+function __call_listeners__(target, event, phase) {
     var list = __listener_list__(target, event.type).slice();
     for (var i = 0; i < list.length; i++) {
         var entry = list[i];
-        if (entry.once) __remove_listener__(target, event.type, entry.fn);
+        if (phase === 'capture' && !entry.capture) continue;
+        if (phase === 'bubble' && entry.capture) continue;
+        if (entry.once) __remove_listener__(target, event.type, entry.fn, entry);
         try {
             if (typeof entry.fn === 'function') entry.fn.call(target, event);
             else if (entry.fn && typeof entry.fn.handleEvent === 'function') entry.fn.handleEvent(event);
@@ -4614,6 +4982,8 @@ function __call_listeners__(target, event) {
 
 function __dispatch_event__(target, event) {
     if (!event || !event.type) return true;
+    event._stop = false;
+    event._stopImmediate = false;
     if (event.target === null || event.target === undefined) event.target = target;
     var path = [];
     var node = target;
@@ -4629,17 +4999,43 @@ function __dispatch_event__(target, event) {
         }
     }
     event._path = path;
-    for (var i = 0; i < path.length; i++) {
-        event.currentTarget = path[i];
-        if (typeof __noc_event_trace__ !== 'undefined') {            var __tlist = __listener_list__(path[i], event.type);
-            __console_log__('[event] ' + event.type + ' -> ' + (path[i]._tag || path[i].nodeName || '?')
+    // Capture phase: window -> ... -> parent. The target is handled once.
+    for (var ci = path.length - 1; ci >= 1; ci--) {
+        event.currentTarget = path[ci];
+        event.eventPhase = ci === 0 ? 2 : 1;
+        if (typeof __noc_event_trace__ !== 'undefined') {
+            var __clist = __listener_list__(path[ci], event.type);
+            __console_log__('[event capture] ' + event.type + ' -> ' + (path[ci]._tag || path[ci].nodeName || '?')
+                + ' (' + __clist.length + ' listeners)');
+        }
+        __call_listeners__(path[ci], event, 'capture');
+        if (event._stop) break;
+    }
+    if (!event._stop) {
+        event.currentTarget = target;
+        event.eventPhase = 2;
+        if (typeof __noc_event_trace__ !== 'undefined') {
+            var __tlist = __listener_list__(target, event.type);
+            __console_log__('[event] ' + event.type + ' -> ' + (target._tag || target.nodeName || '?')
                 + ' (' + __tlist.length + ' listeners)');
         }
-        __call_listeners__(path[i], event);
-        if (event._stop) break;
-        if (!event.bubbles && i === 0) break;
+        __call_listeners__(target, event, 'target');
+    }
+    if (!event._stop && event.bubbles) {
+        for (var bi = 1; bi < path.length; bi++) {
+            event.currentTarget = path[bi];
+            event.eventPhase = 3;
+            if (typeof __noc_event_trace__ !== 'undefined') {
+                var __blist = __listener_list__(path[bi], event.type);
+                __console_log__('[event bubble] ' + event.type + ' -> ' + (path[bi]._tag || path[bi].nodeName || '?')
+                    + ' (' + __blist.length + ' listeners)');
+            }
+            __call_listeners__(path[bi], event, 'bubble');
+            if (event._stop) break;
+        }
     }
     event.currentTarget = null;
+    event.eventPhase = 0;
     return !event.defaultPrevented;
 }
 
@@ -7781,7 +8177,7 @@ fn execute_script_tags(
             let fetched = if let Some(cached) = module_cache_get(&full) {
                 Ok(cached)
             } else {
-                client.get(&full).send().and_then(|r| r.text())
+                http_get_text_cached(client, &full).map_err(|e| e.to_string())
             };
             match fetched {
                 Ok(body) => {
@@ -8363,10 +8759,14 @@ fn run_pipeline_inner_ext(
                 globals.set(
                     "__storage_set__",
                     Function::new(ctx.clone(), move |key: String, value: String| -> bool {
-                        local_storage()
+                        let ok = local_storage()
                             .lock()
                             .map(|mut store| store.set(&set_origin, &key, value))
-                            .unwrap_or(false)
+                            .unwrap_or(false);
+                        if ok {
+                            persist_local_storage();
+                        }
+                        ok
                     })?,
                 )?;
                 let remove_origin = origin.clone();
@@ -8376,6 +8776,7 @@ fn run_pipeline_inner_ext(
                         if let Ok(mut store) = local_storage().lock() {
                             store.remove(&remove_origin, &key);
                         }
+                        persist_local_storage();
                     })?,
                 )?;
                 let clear_origin = origin.clone();
@@ -8385,6 +8786,7 @@ fn run_pipeline_inner_ext(
                         if let Ok(mut store) = local_storage().lock() {
                             store.clear(&clear_origin);
                         }
+                        persist_local_storage();
                     })?,
                 )?;
                 let keys_origin = origin.clone();
@@ -8543,13 +8945,8 @@ fn run_pipeline_inner_ext(
                                 if let Some(cached) = module_cache_get(&url) {
                                     Ok(cached)
                                 } else {
-                                    match client.get(&url).send() {
-                                        Ok(r) if r.status().is_success() => {
-                                            r.text().map_err(|e| e.to_string())
-                                        }
-                                        Ok(r) => Err(format!("HTTP {}", r.status())),
-                                        Err(e) => Err(e.to_string()),
-                                    }
+                                    http_get_text_cached(&client, &url)
+                                        .map_err(|e| e.to_string())
                                 };
                             match result {
                                 Ok(body) => {
@@ -9900,7 +10297,7 @@ fn run_from_url(url: &str, rendered: bool) -> anyhow::Result<String> {
             let path = current.trim_start_matches("file://");
             std::fs::read_to_string(path)?
         } else {
-            client.get(&current).send()?.text()?
+            http_get_text_cached(client, &current)?
         };
         let (text, render, navigation) = run_pipeline_inner(&html, Some(&current))?;
         last_text = if rendered { render } else { text };
@@ -10076,6 +10473,27 @@ mod cookie_tests {
             .expect("header")
             .contains("ss=strict"));
     }
+
+    #[test]
+    fn persistent_cookies_roundtrip_through_a_profile_file() {
+        let path = std::env::temp_dir().join(format!(
+            "noc-cookie-profile-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let url = Url::parse("https://example.com/app").expect("url");
+        let store = NocCookieStore::default();
+        store.add_cookie_str("saved=1; Path=/; Max-Age=3600", &url);
+        store.save_to(&path);
+        assert!(path.exists());
+
+        let restored = NocCookieStore::default();
+        restored.load_from(&path);
+        assert!(restored.document_cookie(&url).contains("saved=1"));
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -10125,5 +10543,118 @@ mod storage_tests {
             }
         }
         assert_eq!(accepted, 5, "per-origin quota was not enforced");
+    }
+
+    #[test]
+    fn local_storage_roundtrips_through_a_profile_file() {
+        let path = std::env::temp_dir().join(format!(
+            "noc-storage-profile-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut store = StorageStore::default();
+        assert!(store.set("https://example.com", "theme", "dark".to_string()));
+        store.save_to(&path);
+        assert!(path.exists());
+
+        let mut restored = StorageStore::default();
+        restored.load_from(&path);
+        assert_eq!(
+            restored.get("https://example.com", "theme").map(String::as_str),
+            Some("dark")
+        );
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod http_cache_tests {
+    use super::{cache_control_max_age, response_is_cacheable};
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn cache_control_and_vary_are_honoured() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cache-control", HeaderValue::from_static("public, max-age=60"));
+        assert_eq!(cache_control_max_age(&headers), Some(60));
+        assert!(response_is_cacheable(&headers));
+
+        let mut no_store = HeaderMap::new();
+        no_store.insert("cache-control", HeaderValue::from_static("no-store"));
+        assert!(!response_is_cacheable(&no_store));
+
+        let mut vary_cookie = HeaderMap::new();
+        vary_cookie.insert("vary", HeaderValue::from_static("Cookie"));
+        vary_cookie.insert("etag", HeaderValue::from_static("\"abc\""));
+        assert!(!response_is_cacheable(&vary_cookie));
+    }
+
+    #[test]
+    fn stale_entry_is_revalidated_with_etag() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let saw_conditional = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_conditional);
+        let server = std::thread::spawn(move || {
+            for request_index in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut data = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&data);
+                if request_index == 1 {
+                    assert!(
+                        request.to_ascii_lowercase().contains("if-none-match: \"v1\""),
+                        "second request was not conditional: {request}"
+                    );
+                    flag.store(true, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nCache-Control: max-age=0\r\nConnection: close\r\nContent-Length: 11\r\n\r\ncached-body",
+                    );
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "noc-http-cache-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("cache dir");
+        let cache = std::sync::Mutex::new(super::HttpCache {
+            dir: Some(dir.clone()),
+            max_bytes: 1024 * 1024,
+        });
+        let client = reqwest::blocking::Client::new();
+        let url = format!("http://{address}/asset.js");
+        let first = super::http_get_text_cached_in(&client, &url, &cache).expect("first");
+        let second = super::http_get_text_cached_in(&client, &url, &cache).expect("second");
+        assert_eq!(first, "cached-body");
+        assert_eq!(second, "cached-body");
+        server.join().expect("server");
+        assert!(saw_conditional.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

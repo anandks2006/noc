@@ -73,13 +73,17 @@ a single Rust binary with a text UI and hard, visible resource limits?
   `page unresponsive` errors instead of taking down the TUI.
 - Parallel static-import prefetch (`NOC_MODULE_PREFETCH_THREADS`, default 8)
   and a bounded process-wide module/script source cache
-  (`NOC_MODULE_CACHE_MB`, default 64). The cache is session-local; it is not an
-  HTTP cache and does not persist.
-- Data-only DOM nodes with methods/getters installed once on prototypes,
-  reflected URL/attribute properties (`script.src`, `a.href`, `form.action`,
+  (`NOC_MODULE_CACHE_MB`, default 64).
+- On-disk HTTP cache with `ETag`/`Last-Modified` revalidation,
+  `Cache-Control`/`Vary`/`Set-Cookie` handling (`NOC_HTTP_CACHE_MB`, default
+  128), and a persistent profile for cookies and `localStorage` (the TUI uses
+  `%LOCALAPPDATA%\noc\profile` / `$XDG_DATA_HOME/noc/profile` by default;
+  `NOC_NO_PROFILE=1` disables it).
+- Full event capture/target/bubble ordering with `eventPhase`, plus data-only
+  DOM nodes with methods/getters installed once on prototypes, reflected
+  URL/attribute properties (`script.src`, `a.href`, `form.action`,
   `document.baseURI`), `DOMParser`, `IntersectionObserver`/`ResizeObserver`,
-  and incremental line-patch snapshots (`UiEvent::Patched`) after the initial
-  load.
+  and incremental line-patch snapshots (`UiEvent::Patched`).
 - Runtime-inserted scripts execute: inline synchronously, classic external
   scripts through a no-CORS script loader, module scripts through dynamic
   `import()`. This unblocks webpack/rspack chunk loading and third-party tags.
@@ -178,6 +182,11 @@ for text selection or press `y` to copy the visible viewport.
 | `NOC_MODULE_PREFETCH` | enabled | Set `0` to disable parallel static-import prefetch |
 | `NOC_MODULE_PREFETCH_THREADS` | `8` | Prefetch worker threads |
 | `NOC_MODULE_CACHE_MB` | `64` | Process-wide module/script source-cache cap; `0` disables |
+| `NOC_PROFILE_DIR` | TUI default profile | Persistent profile directory (cookies, `localStorage`, HTTP cache) |
+| `NOC_NO_PROFILE` | unset | Set `1` to disable the TUI's default profile directory |
+| `NOC_HTTP_CACHE` | enabled | Set `0` to disable the on-disk HTTP cache |
+| `NOC_HTTP_CACHE_DIR` | `<profile>/http-cache` | Override the HTTP cache directory |
+| `NOC_HTTP_CACHE_MB` | `128` | On-disk HTTP cache size cap |
 | `NOC_PROBE_FULL_STACK` | unset | Set `1` for full probe stack traces |
 
 ## Tests

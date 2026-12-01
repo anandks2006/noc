@@ -205,6 +205,16 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   fallback supplies `{locale, language}` for the Codex-shaped bundle's missing
   browser-host method. It removes the rejection, but ChatGPT still renders no
   visible text and is not functional.
+- **Event phases.** `addEventListener(..., {capture:true})` is stored and
+  dispatched in capture → target → bubble order with `eventPhase` 1/2/3 and
+  stop flags. Shadow-boundary retargeting is still absent.
+- **Persistent profile and HTTP cache.** Blocking text GETs use an on-disk
+  cache under `NOC_PROFILE_DIR/http-cache` (or `NOC_HTTP_CACHE_DIR`) with
+  `ETag`/`Last-Modified` revalidation and `Cache-Control`/`Vary`/`Set-Cookie`
+  gates. Persistent cookies and `localStorage` round-trip through the profile.
+  The TUI creates a default profile unless `NOC_NO_PROFILE=1`; library users
+  stay in-memory unless `NOC_PROFILE_DIR` is set. The JS `fetch()` path does
+  not use the disk cache.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.

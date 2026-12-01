@@ -1961,7 +1961,34 @@ fn maybe_panic_test() {
     }
 }
 
+fn ensure_default_profile() {
+    if std::env::var_os("NOC_PROFILE_DIR").is_some()
+        || std::env::var_os("NOC_NO_PROFILE").is_some()
+    {
+        return;
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| {
+                    std::path::PathBuf::from(home).join(".local").join("share")
+                })
+            })
+    };
+    let dir = base
+        .unwrap_or_else(std::env::temp_dir)
+        .join("noc")
+        .join("profile");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        std::env::set_var("NOC_PROFILE_DIR", dir);
+    }
+}
+
 fn main() -> Result<()> {
+    ensure_default_profile();
     #[cfg(debug_assertions)]
     maybe_panic_test();
     let mut args = std::env::args().skip(1);
