@@ -1,6 +1,76 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 43 — dedicated Workers, Cache API, IndexedDB basics (2026-12-01)
+## Status: 🚧 Session 45 — Rust DOM Phase 1–2 complete; Phase 3 bindings deferred (2026-12-01)
+
+---
+
+## Session 45 — 2026-12-01
+
+Continued the shared DOM/layout rewrite.
+
+- **Phase 1 (Rust DOM core)** and **Phase 2 (html5ever conversion)** are
+  complete and tested (`src/dom/`, 19 tests).
+- **Phase 3 (QuickJS bindings)** was started as an experimental module, but a
+  full binding set needs accessor/getter support and identity caching that are
+  cleaner to implement after a small binding spike. The experimental module
+  was removed from compilation rather than shipping partially working code.
+  The next binding approach should expose Rust nodes through handle-based native
+  functions and JS-defined accessors, or use a class-based rquickjs binding.
+- **No live-engine migration occurred.** The JavaScript mock DOM remains the
+  live document; the Rust core is additive and independently testable.
+- **Phase 5 (CSS) and Phase 6 (layout)** are not started. The PRD order puts
+  bindings before CSS, so the next milestone should be Phase 3 bindings.
+
+Verification:
+
+```text
+cargo test --offline -j 1
+  45 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
+
+---
+
+## Session 44 — 2026-12-01
+
+Started the shared DOM/layout rewrite with the PRD's first milestone: the
+Rust-authoritative DOM core, not a layout prototype.
+
+- **`src/dom/arena.rs`:** generational arena with slot reuse; stale ids cannot
+  resolve to reused nodes.
+- **`src/dom/node.rs`:** `NodeId { index, generation, document }`, Document,
+  DocumentType, Element, Text, Comment, DocumentFragment, ShadowRoot; ordered
+  bounded attributes; shadow-root host/mode metadata.
+- **`src/dom/document.rs`:** traversal, append/insert/remove/replace, fragment
+  insertion, cycle prevention, document child restrictions, text content,
+  attribute normalization/limits, shallow/deep clone, cross-document import,
+  `compareDocumentPosition`, mutation revision, node/depth/children/attribute/
+  text limits.
+- **`src/dom/parse.rs`:** `html5ever` → Rust `Document` conversion preserving
+  structure, attributes, text, comments, doctype, template contents, malformed
+  recovery, and limits.
+- **`docs/adr/0002-rust-dom-core.md`:** architecture decision and migration
+  boundary. The live engine still uses the JavaScript mock DOM; the Rust core
+  is additive until QuickJS bindings land. This is a deliberate temporary
+  two-representation state, not a completed migration.
+
+Tests: 19 new `dom::` tests (arena reuse/stale ids, tree mutation/traversal,
+cycles, document children, clone/import, text content, attributes/limits,
+revision, document position, shadow roots, parser structure/malformed/limits).
+
+Not done: QuickJS DOM bindings, live-engine switchover, Rust-core event/
+MutationObserver/custom-element/Shadow DOM integration, CSS engine, layout,
+text-renderer migration, visual/reader modes.
+
+Verification:
+
+```text
+cargo test --offline -j 1
+  45 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
 
 ---
 

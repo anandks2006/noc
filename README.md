@@ -214,6 +214,9 @@ complete, filters, in-page history, and delete.
 ```text
 src/lib.rs                 shared engine: fetch, parse, DOM mock, event loop,
                            modules, resource limits
+src/dom/                   new Rust-authoritative DOM core (arena, tree ops,
+                           html5ever conversion); not yet live
+src/worker.rs              dedicated classic Web Worker runtime/thread
 src/interactive.rs         live page session, snapshots, commands, driver
 src/bin/noc.rs             ratatui TUI: layout, wrapping, input, mouse, search,
                            yank, history

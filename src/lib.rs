@@ -68,6 +68,7 @@ use rquickjs::{
     Context, Ctx, Error as QjsError, Function, Module, Persistent, Result as QjsResult, Runtime,
 };
 
+pub mod dom;
 pub mod interactive;
 mod worker;
 

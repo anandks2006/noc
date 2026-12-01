@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 43)
+Last updated: 2026-12-01 (session 45)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -19,6 +19,8 @@ missing. Estimates are deliberately conservative and are not release claims.
 |---|---|
 | `src/lib.rs` | Parse pipeline, QuickJS runtime, DOM/CSS mock, networking, module loader/prefetch, storage, crypto, workers' host bridges |
 | `src/interactive.rs` | Live page session, snapshots, commands, IPC frames, worker entry point |
+| `src/worker.rs` | Dedicated classic Web Worker runtime/thread |
+| `src/dom/` | New Rust-authoritative DOM core: arena, node model, tree ops, html5ever conversion |
 | `src/bin/noc.rs` | TUI supervisor, rendering/input, page-worker process, Windows/Linux confinement |
 | `tests/integration_test.rs` | Engine/network/session integration tests |
 | `tests/real_site_test.rs` | Ignored React/Svelte TodoMVC acceptance tests |
@@ -39,6 +41,7 @@ engine and visual/reader modes.
 | HTML parsing / document construction | 70% | Partial | html5ever bootstrap, runtime `innerHTML` fragments, clone/import, templates, runtime script execution. JS DOM is authoritative after bootstrap. |
 | JavaScript runtime | 75% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget, dedicated classic Workers. No SharedWorker/module workers; bytecode cache blocked by rquickjs API. |
 | DOM | 70% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM. Incomplete slots/shadow-aware selectors, some IDL attributes. |
+| Rust DOM core (new) | 25% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion. Not yet bound to QuickJS or used by the live engine. |
 | CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
 | Shared layout engine | 0% | Planned | No mode-independent layout tree/geometry. Text mode wraps JS-rendered text directly. |
 | Browser state | 70% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, basic IndexedDB object stores and Cache API. No service workers, bfcache, multi-tab, or full IDB schema/version semantics. |
@@ -139,6 +142,52 @@ capture/target/bubble ordering.
 - **Tests.** Worker round-trip and worker-timer integration tests; Cache API
   put/match/delete; IndexedDB object-store round-trip. Existing React/Svelte
   and worker-IPC suites still pass.
+
+## Session 44 changes (Rust DOM core, Phase 1–2)
+
+The shared DOM/layout rewrite started with the milestone the PRD specifies:
+the Rust DOM core, not a layout prototype.
+
+- **Generational arena** (`src/dom/arena.rs`): O(1) insert/get/remove, slot
+  reuse with generation bumps, stale-id rejection tests.
+- **Node model** (`src/dom/node.rs`): `NodeId { index, generation, document }`,
+  Document/DocumentType/Element/Text/Comment/DocumentFragment/ShadowRoot,
+  ordered bounded attributes, shadow-root host/mode.
+- **Document** (`src/dom/document.rs`): parent/child/sibling traversal,
+  append/insert/remove/replace, fragment insertion, cycle prevention,
+  document child restrictions, text content, attribute normalization and
+  limits, shallow/deep clone, cross-document import, `compareDocumentPosition`,
+  mutation revision, configurable node/depth/children/attribute/text limits.
+- **HTML integration** (`src/dom/parse.rs`): `html5ever` → Rust `Document`
+  conversion preserving structure, attributes, text, comments, doctype,
+  template contents, malformed-HTML recovery, and parser limits.
+- **Architecture decision**: `docs/adr/0002-rust-dom-core.md`. The existing
+  live engine still uses the JavaScript mock DOM; the Rust core is additive
+  until the Phase 3 QuickJS bindings land. This is explicitly a temporary
+  two-representation state, not a completed migration.
+
+Tests added: arena reuse/stale ids, tree mutation and traversal, cycle and
+document-child validation, clone/import, text content, attribute normalization
+and limits, revision changes, document position, shadow roots, and HTML parser
+structure/malformed/limit cases. `cargo test --lib dom::` currently runs 19
+tests.
+
+Not done: QuickJS DOM wrappers/bindings, live-engine switchover, event/
+MutationObserver/custom-element/Shadow DOM integration in the Rust core, CSS
+style computation, layout, text-renderer migration, visual/reader modes.
+
+## Session 45 changes (Rust DOM core remains additive)
+
+- **Phase 1–2 remain the completed milestone.** Rust DOM core and html5ever
+  conversion are implemented and tested.
+- **Phase 3 was attempted and deferred.** An experimental QuickJS binding
+  module was written but removed from compilation because accessor/getter
+  wiring and identity caching need a cleaner binding spike. The next attempt
+  should use handle-based native functions with JS-defined accessors or a
+  class-based rquickjs binding.
+- **No live-engine migration.** The JavaScript mock DOM remains authoritative
+  in the running browser; the Rust core is not yet exposed to page scripts.
+- **ADR 0002 updated** to record this boundary.
 
 ## Subsystem A - Networking
 
@@ -358,7 +407,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  26 lib + 24 noc bin + 122 integration + 4 worker passed
+  45 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
