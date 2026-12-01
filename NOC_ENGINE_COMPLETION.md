@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 46)
+Last updated: 2026-12-01 (session 47)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -44,7 +44,7 @@ engine and visual/reader modes.
 | Rust DOM core (new) | 25% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion. Not yet bound to QuickJS or used by the live engine. |
 | Rust CSS style engine (new) | 20% | Partial | Parser, selectors via Rust DOM, cascade/specificity, inheritance, initial values, inline styles, media queries. No full property set, layout consumption, or live-engine integration. |
 | CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
-| Shared layout engine | 0% | Planned | No mode-independent layout tree/geometry. Text mode wraps JS-rendered text directly. |
+| Shared layout engine | 10% | Partial | New Rust layout tree with block/inline text wrapping, basic box model, geometry, invalidation, and a text-line consumer. No flexbox/grid/positioning/fragmentation or live-engine integration. |
 | Browser state | 70% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, basic IndexedDB object stores and Cache API. No service workers, bfcache, multi-tab, or full IDB schema/version semantics. |
 | Security | 55% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy. No AppContainer, namespaces, or Landlock. |
 | Resource management | 45% | Partial | Heap/time/module/request limits, worker kill, source cache. No cache eviction policy, idle worker eviction, downloads, media. |
@@ -201,6 +201,18 @@ style computation, layout, text-renderer migration, visual/reader modes.
   inheritance, and `!important` over inline.
 - Not done: full property set, layout consumption, live-engine integration,
   pseudo-elements, and full cascade/inheritance semantics.
+
+## Session 47 changes (Rust shared layout engine, Phase 6)
+
+- **`src/dom/layout.rs`:** mode-independent layout tree with block/inline text
+  wrapping, basic box model (margin/padding/border), specified width/height,
+  display:none handling, geometry, and revision-based invalidation.
+- `LayoutTree::to_text_lines()` provides a first Text Mode consumer. Visual and
+  Reader modes are not implemented, but both can now consume the same geometry.
+- Tests: block stacking/wrapping, display:none, invalidation, and geometry
+  assertions.
+- Not done: flexbox/grid, advanced positioning, fragmentation, real text
+  measurement, renderer integration, incremental layout.
 
 ## Subsystem A - Networking
 
@@ -420,7 +432,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  50 lib + 24 noc bin + 122 integration + 4 worker passed
+  54 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean

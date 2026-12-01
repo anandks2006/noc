@@ -231,6 +231,12 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   media queries over the Rust DOM. `compute_style`/`compute_styles` are
   mode-independent. Full property set, pseudo-elements, and layout consumption
   are not implemented.
+- **Rust shared layout engine (Phase 6).** `src/dom/layout.rs` builds a
+  mode-independent layout tree with block/inline text wrapping, basic box
+  model, geometry, display:none, and revision invalidation.
+  `LayoutTree::to_text_lines()` is a first Text Mode consumer. Flexbox/grid,
+  advanced positioning, fragmentation, real text measurement, and renderer
+  integration are not implemented.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.

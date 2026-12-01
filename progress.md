@@ -1,6 +1,25 @@
 # NOC Spike — Progress Log
 
-## Status: Session 46 - Rust CSS style engine (Phase 5) (2026-12-01)
+## Status: Session 47 - Rust shared layout engine (Phase 6) (2026-12-01)
+
+---
+
+## Session 47 - 2026-12-01
+
+Continued the shared DOM/layout rewrite with Phase 6 layout.
+
+- **src/dom/layout.rs:** mode-independent layout tree with block/inline text wrapping, basic box model (margin/padding/border), specified width/height, display:none handling, geometry, and revision-based invalidation.
+- `LayoutTree::to_text_lines()` provides a first Text Mode consumer. Visual and Reader modes are not implemented, but both can now consume the same geometry.
+- Tests: block stacking/wrapping, display:none, invalidation, and geometry assertions.
+- Not done: flexbox/grid, advanced positioning, fragmentation, real text measurement, renderer integration, incremental layout.
+
+Verification:
+`text
+cargo test --offline -j 1
+  54 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+`
 
 ---
 
@@ -2473,6 +2492,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 - **Session 3**: Real wall-clock `setTimeout`/`clearTimeout` with `Instant` (`6 passed, 0 failed`).
 - **Session 2**: Refactored to `src/lib.rs` + `src/main.rs`; `createElement`/`appendChild`/`querySelector` (`4 passed, 0 failed`).
 - **Session 1**: Initial `noc-spike` proof of concept (`static.html` and `dynamic.html`).
+
+
 
 
 

@@ -355,7 +355,6 @@ const INHERITED_PROPERTIES: &[&str] = &[
 ];
 
 const INITIAL_VALUES: &[(&str, &str)] = &[
-    ("display", "inline"),
     ("visibility", "visible"),
     ("position", "static"),
     ("overflow", "visible"),
@@ -449,6 +448,25 @@ fn compute_node_style(
     for (property, value) in &specified_important {
         computed.set(property, value);
     }
+    // Default display depends on the element type, matching browser UA sheets.
+    if !computed.contains("display") {
+        let default_display = document
+            .node(node)
+            .ok()
+            .and_then(|node| match node.kind() {
+                crate::dom::node::NodeKind::Element(element) => Some(element.tag_name.as_str()),
+                _ => None,
+            })
+            .map(|tag| match tag {
+                "div" | "p" | "html" | "body" | "section" | "article" | "main"
+                | "header" | "footer" | "nav" | "ul" | "ol" | "li" | "h1" | "h2"
+                | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" | "table"
+                | "tr" | "td" | "th" | "form" | "fieldset" | "hr" => "block",
+                _ => "inline",
+            })
+            .unwrap_or("inline");
+        computed.set("display", default_display);
+    }
     // Initial values for properties that are neither inherited nor specified.
     for (property, value) in INITIAL_VALUES {
         if !computed.contains(property) {
@@ -519,7 +537,7 @@ mod tests {
         );
         let style = compute_style(&document, &stylesheet, div, (1024, 768));
         assert_eq!(style.get("color"), Some("green"));
-        assert_eq!(style.get("display"), Some("inline"));
+        assert_eq!(style.get("display"), Some("block"));
     }
 
     #[test]

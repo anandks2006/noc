@@ -17,11 +17,13 @@
 pub mod arena;
 pub mod css;
 pub mod document;
+pub mod layout;
 pub mod node;
 pub mod parse;
 
 pub use css::{ComputedStyle, CssRule, MediaCondition, Stylesheet, compute_style, compute_styles, parse_stylesheet};
 pub use document::{DomError, Document, Limits};
+pub use layout::{Edges, LayoutNode, LayoutTree, layout_document};
 pub use node::{
     Attribute, Attributes, DocumentTypeData, ElementData, NodeId, NodeKind, ShadowRootData,
     ShadowRootMode,
