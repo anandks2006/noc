@@ -1,6 +1,44 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 42 — persistent profile, HTTP cache, real event phases (2026-12-01)
+## Status: 🚧 Session 43 — dedicated Workers, Cache API, IndexedDB basics (2026-12-01)
+
+---
+
+## Session 43 — 2026-12-01
+
+Implemented the next state/runtime milestone from the honest status table.
+
+- **Dedicated Web Workers:** `new Worker(url)` runs a classic script in its own
+  QuickJS runtime on a 64 MiB-stack thread. Page↔worker messaging is JSON
+  `postMessage`/`onmessage`/`addEventListener`; `terminate`, `close`,
+  `importScripts`, timers, `fetch`, and a minimal `Response` are present.
+  Worker messages feed the page event loop; page teardown stops only that
+  page's workers (important because integration tests run in parallel).
+- **Cache API basics:** `caches.open/has/delete/keys/match` and
+  `Cache.put/add/addAll/match/matchAll/delete/keys`, with status/body/headers
+  persisted through `localStorage`.
+- **IndexedDB basics:** `indexedDB.open/deleteDatabase/databases`,
+  `onupgradeneeded`, object stores, transactions, and
+  `put/add/get/getAll/delete/clear/count` with `keyPath`/numeric
+  `autoIncrement`, persisted through `localStorage`.
+- **Tests:** worker round-trip, worker timer, Cache API put/match/delete, and
+  IndexedDB object-store round-trip. Existing React/Svelte and worker-IPC
+  suites still pass.
+
+Honest limitations: JSON-only structured clone, no module/shared/service
+workers or transferables; Cache API is exact-URL; IndexedDB lacks indexes,
+cursors, key ranges, binary values, and accurate transaction completion.
+Shared layout/visual/reader, CSS box model/cascade, AppContainer/Landlock,
+downloads, and bfcache remain unimplemented.
+
+Verification:
+
+```text
+cargo test --offline -j 1
+  26 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+```
 
 ---
 

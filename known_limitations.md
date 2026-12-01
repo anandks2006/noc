@@ -289,6 +289,26 @@ declared-but-unevaluated module, and QuickJS rejects writing evaluated modules.
 - **No download manager.** There is no `Content-Disposition` download flow,
   progress UI, or file-save policy.
 
+### Session 43 Worker / Cache / IndexedDB notes
+
+- **Workers are classic-only and JSON-cloned.** `new Worker(url)` starts a
+  separate QuickJS runtime/thread; `postMessage` uses
+  `JSON.stringify`/`JSON.parse`. There are no transferables, Blob URLs,
+  module workers, `SharedWorker`, nested workers, or service workers. Worker
+  `fetch` is a blocking Rust bridge with a minimal `Response`; worker errors
+  are surfaced as an `error` event on the page-side Worker object.
+- **Cache API is exact-URL and localStorage-backed.** `cache.match` does not
+  implement Vary, request methods, ranges, or query normalization. Large
+  bodies can hit the localStorage quota.
+- **IndexedDB is a basic object-store subset.** It supports `open`,
+  `onupgradeneeded`, `createObjectStore`, `transaction`, and
+  `put/add/get/getAll/delete/clear/count` with `keyPath`/numeric
+  `autoIncrement`. It does not support indexes, cursors, key ranges, binary
+  values, schema migrations inside a versionchange transaction, or accurate
+  transaction completion. Persistence uses `localStorage`.
+- **Page teardown terminates only that page's workers.** This avoids
+  cross-test/cross-page interference; worker ids remain process-global.
+
 ## Other currently known gaps
 
 These were observed during the session-20/21 rechecks and are not fixed in this

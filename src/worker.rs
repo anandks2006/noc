@@ -1,0 +1,513 @@
+//! Dedicated Web Workers.
+//!
+//! A worker runs a classic script in its own QuickJS runtime on a dedicated
+//! thread. Messages use a JSON structured-clone subset; `SharedWorker`, module
+//! workers, and nested workers are not implemented.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use rquickjs::{Context, Ctx, Error as QjsError, Function, Persistent, Result as QjsResult};
+
+use crate::{
+    http_get_text_cached, js_string_literal, new_js_runtime, qjs_error_string,
+    LoopMsg, PIPELINE_THREAD_STACK_SIZE,
+};
+
+pub(crate) const WORKER_BOOTSTRAP: &str = r##"
+var self = globalThis;
+var __worker_listeners__ = {};
+
+function __worker_add__(type, fn, options) {
+    if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
+    type = String(type);
+    if (!__worker_listeners__[type]) __worker_listeners__[type] = [];
+    var list = __worker_listeners__[type];
+    for (var i = 0; i < list.length; i++) if (list[i].fn === fn) return;
+    list.push({ fn: fn, once: !!(options && options.once) });
+}
+function __worker_remove__(type, fn) {
+    var list = __worker_listeners__[String(type)];
+    if (!list) return;
+    for (var i = list.length - 1; i >= 0; i--) if (list[i].fn === fn) list.splice(i, 1);
+}
+function addEventListener(type, fn, options) { __worker_add__(type, fn, options); }
+function removeEventListener(type, fn) { __worker_remove__(type, fn); }
+function postMessage(value) {
+    var json;
+    try { json = JSON.stringify(value); }
+    catch (e) { throw new Error('DataCloneError: ' + e); }
+    if (json === undefined) throw new Error('DataCloneError: value is not cloneable');
+    __native_worker_send__(json);
+}
+function close() { __native_worker_close__(); }
+function importScripts() {
+    for (var i = 0; i < arguments.length; i++) {
+        var code = __native_worker_load__(String(arguments[i]));
+        (0, eval)(code);
+    }
+}
+function __dispatch_worker_message__(json) {
+    var data;
+    try { data = JSON.parse(json); } catch (e) { data = json; }
+    var event = { type: 'message', data: data, target: self, currentTarget: self };
+    var list = (__worker_listeners__['message'] || []).slice();
+    for (var i = 0; i < list.length; i++) {
+        var entry = list[i];
+        if (entry.once) __worker_remove__('message', entry.fn);
+        try {
+            if (typeof entry.fn === 'function') entry.fn.call(self, event);
+            else entry.fn.handleEvent(event);
+        } catch (e) { __native_worker_log__('[worker listener error] ' + e + '\n' + (e && e.stack ? e.stack : '')); }
+    }
+    if (typeof self.onmessage === 'function') {
+        try { self.onmessage.call(self, event); }
+        catch (e) { __native_worker_log__('[worker onmessage error] ' + e + '\n' + (e && e.stack ? e.stack : '')); }
+    }
+}
+function Response(body, status, ok) {
+    this._body = body === undefined ? '' : String(body);
+    this.status = status === undefined ? 200 : Number(status);
+    this.ok = ok === undefined ? (this.status >= 200 && this.status < 300) : !!ok;
+    this.statusText = '';
+    this.headers = { get: function () { return null; }, has: function () { return false; } };
+}
+Response.prototype.text = function () { return Promise.resolve(this._body); };
+Response.prototype.json = function () { return Promise.resolve(JSON.parse(this._body)); };
+Response.prototype.arrayBuffer = function () {
+    var out = new Uint8Array(this._body.length);
+    for (var i = 0; i < this._body.length; i++) out[i] = this._body.charCodeAt(i) & 0xff;
+    return Promise.resolve(out.buffer);
+};
+function fetch(input, init) {
+    init = init || {};
+    var url = String(input);
+    var method = init.method === undefined ? 'GET' : String(init.method);
+    var body = init.body === undefined || init.body === null ? '' : String(init.body);
+    var raw = __native_worker_fetch__(url, method, body);
+    var parsed;
+    try { parsed = JSON.parse(raw); } catch (e) { return Promise.reject(new Error(raw)); }
+    if (parsed.error) return Promise.reject(new Error(parsed.error));
+    return Promise.resolve(new Response(parsed.body, parsed.status, parsed.ok));
+}
+function setTimeout(callback, delay) {
+    return __native_worker_set_timeout__(callback, delay === undefined || delay === null ? 0 : delay);
+}
+function setInterval(callback, delay) {
+    return __native_worker_set_interval__(callback, delay === undefined || delay === null ? 0 : delay);
+}
+function clearTimeout(id) { __native_worker_clear_timer__(id); }
+function clearInterval(id) { __native_worker_clear_timer__(id); }
+var console = {
+    log: function () { __native_worker_log__(Array.prototype.join.call(arguments, ' ')); },
+    info: function () { __native_worker_log__(Array.prototype.join.call(arguments, ' ')); },
+    warn: function () { __native_worker_log__('[warn] ' + Array.prototype.join.call(arguments, ' ')); },
+    error: function () { __native_worker_log__('[error] ' + Array.prototype.join.call(arguments, ' ')); }
+};
+"##;
+
+enum WorkerCommand {
+    Post(String),
+    Terminate,
+}
+
+struct WorkerHandle {
+    tx: Sender<WorkerCommand>,
+}
+
+fn registry() -> &'static Mutex<HashMap<usize, WorkerHandle>> {
+    static WORKERS: OnceLock<Mutex<HashMap<usize, WorkerHandle>>> = OnceLock::new();
+    WORKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn next_worker_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn spawn_worker(
+    id: usize,
+    url: String,
+    loop_tx: tokio::sync::mpsc::UnboundedSender<LoopMsg>,
+) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<WorkerCommand>();
+    if let Ok(mut workers) = registry().lock() {
+        workers.insert(id, WorkerHandle { tx });
+    } else {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name(format!("noc-worker-{id}"))
+        .stack_size(PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || run_worker(id, url, rx, loop_tx))
+        .is_ok()
+}
+
+pub(crate) fn post_worker(id: usize, json: String) -> bool {
+    let Ok(workers) = registry().lock() else {
+        return false;
+    };
+    workers
+        .get(&id)
+        .map(|worker| worker.tx.send(WorkerCommand::Post(json)).is_ok())
+        .unwrap_or(false)
+}
+
+pub(crate) fn terminate_worker(id: usize) -> bool {
+    let Ok(mut workers) = registry().lock() else {
+        return false;
+    };
+    workers
+        .remove(&id)
+        .map(|worker| worker.tx.send(WorkerCommand::Terminate).is_ok())
+        .unwrap_or(false)
+}
+
+struct WorkerTimer {
+    id: usize,
+    due: Instant,
+    callback: Persistent<Function<'static>>,
+    interval: Option<Duration>,
+}
+
+fn run_worker(
+    id: usize,
+    url: String,
+    rx: Receiver<WorkerCommand>,
+    loop_tx: tokio::sync::mpsc::UnboundedSender<LoopMsg>,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rt = new_js_runtime()?;
+        let ctx = Context::full(&rt)?;
+        ctx.with(|ctx| worker_context(id, &url, &ctx, &rx, &loop_tx))
+    }));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let _ = loop_tx.send(LoopMsg::WorkerError {
+                id,
+                message: format!("{e:#}"),
+            });
+        }
+        Err(_) => {
+            let _ = loop_tx.send(LoopMsg::WorkerError {
+                id,
+                message: "worker thread panicked".to_string(),
+            });
+        }
+    }
+    let _ = loop_tx.send(LoopMsg::WorkerClosed { id });
+}
+
+fn worker_context(
+    id: usize,
+    url: &str,
+    ctx: &Ctx<'_>,
+    rx: &Receiver<WorkerCommand>,
+    loop_tx: &tokio::sync::mpsc::UnboundedSender<LoopMsg>,
+) -> anyhow::Result<()> {
+    let client = crate::shared_blocking_client().clone();
+    let timers: Rc<RefCell<Vec<WorkerTimer>>> = Rc::new(RefCell::new(Vec::new()));
+    let next_timer: Rc<Cell<usize>> = Rc::new(Cell::new(1));
+    let cancelled: Rc<RefCell<HashSet<usize>>> = Rc::new(RefCell::new(HashSet::new()));
+    let closed = Rc::new(Cell::new(false));
+    let globals = ctx.globals();
+
+    {
+        let tx = loop_tx.clone();
+        globals.set(
+            "__native_worker_send__",
+            Function::new(ctx.clone(), move |json: String| {
+                if std::env::var_os("NOC_TRACE_WORKERS").is_some() {
+                    eprintln!("[noc-worker-{id}] send {}", json);
+                }
+                let _ = tx.send(LoopMsg::WorkerMessage { id, json });
+            })?,
+        )?;
+    }
+    {
+        let client = client.clone();
+        let base_url = url.to_string();
+        globals.set(
+            "__native_worker_load__",
+            Function::new(ctx.clone(), move |target: String| -> QjsResult<String> {
+                let target = resolve_worker_url(&base_url, &target);
+                http_get_text_cached(&client, &target)
+                    .map_err(|e| QjsError::new_loading_message(&target, e.to_string()))
+            })?,
+        )?;
+    }
+    {
+        let client = client.clone();
+        globals.set(
+            "__native_worker_fetch__",
+            Function::new(
+                ctx.clone(),
+                move |target: String, method: String, body: String| -> String {
+                    let method = reqwest::Method::from_bytes(method.as_bytes())
+                        .unwrap_or(reqwest::Method::GET);
+                    let mut request = client.request(method, &target);
+                    if !body.is_empty() {
+                        request = request.body(body);
+                    }
+                    match request.send() {
+                        Ok(response) => {
+                            let status = response.status().as_u16();
+                            let ok = response.status().is_success();
+                            let text = response.text().unwrap_or_default();
+                            serde_json::json!({
+                                "ok": ok,
+                                "status": status,
+                                "body": text
+                            })
+                            .to_string()
+                        }
+                        Err(e) => serde_json::json!({
+                            "ok": false,
+                            "status": 0,
+                            "error": e.to_string()
+                        })
+                        .to_string(),
+                    }
+                },
+            )?,
+        )?;
+    }
+    {
+        let timers = Rc::clone(&timers);
+        let next = Rc::clone(&next_timer);
+        globals.set(
+            "__native_worker_set_timeout__",
+            Function::new(
+                ctx.clone(),
+                move |callback: Function<'_>, delay: rquickjs::Value<'_>| -> usize {
+                    let ms = delay
+                        .as_number()
+                        .unwrap_or(0.0).clamp(0.0, 60_000.0) as u64;
+                    let cb_ctx = callback.ctx().clone();
+                    let persistent = Persistent::save(&cb_ctx, callback);
+                    let timer_id = next.get();
+                    next.set(timer_id + 1);
+                    timers.borrow_mut().push(WorkerTimer {
+                        id: timer_id,
+                        due: Instant::now() + Duration::from_millis(ms),
+                        callback: persistent,
+                        interval: None,
+                    });
+                    timer_id
+                },
+            )?,
+        )?;
+    }
+    {
+        let timers = Rc::clone(&timers);
+        let next = Rc::clone(&next_timer);
+        globals.set(
+            "__native_worker_set_interval__",
+            Function::new(
+                ctx.clone(),
+                move |callback: Function<'_>, delay: rquickjs::Value<'_>| -> usize {
+                    let ms = delay
+                        .as_number()
+                        .unwrap_or(0.0).clamp(0.0, 60_000.0) as u64;
+                    let interval = Duration::from_millis(ms.max(1));
+                    let cb_ctx = callback.ctx().clone();
+                    let persistent = Persistent::save(&cb_ctx, callback);
+                    let timer_id = next.get();
+                    next.set(timer_id + 1);
+                    timers.borrow_mut().push(WorkerTimer {
+                        id: timer_id,
+                        due: Instant::now() + interval,
+                        callback: persistent,
+                        interval: Some(interval),
+                    });
+                    timer_id
+                },
+            )?,
+        )?;
+    }
+    {
+        let timers = Rc::clone(&timers);
+        let cancelled = Rc::clone(&cancelled);
+        globals.set(
+            "__native_worker_clear_timer__",
+            Function::new(ctx.clone(), move |timer_id: rquickjs::Value<'_>| {
+                if let Some(timer_id) = timer_id.as_number().map(|n| n.max(0.0) as usize) {
+                    timers.borrow_mut().retain(|timer| timer.id != timer_id);
+                    cancelled.borrow_mut().insert(timer_id);
+                }
+            })?,
+        )?;
+    }
+    {
+        let closed = Rc::clone(&closed);
+        globals.set(
+            "__native_worker_close__",
+            Function::new(ctx.clone(), move || closed.set(true))?,
+        )?;
+    }
+    globals.set(
+        "__native_worker_log__",
+        Function::new(ctx.clone(), move |message: String| {
+            eprintln!("[noc-worker-{id}] {message}");
+        })?,
+    )?;
+
+    ctx.eval::<(), _>(WORKER_BOOTSTRAP)?;
+
+    let source = if let Some(path) = url.strip_prefix("file://") {
+        std::fs::read_to_string(path)?
+    } else {
+        http_get_text_cached(&client, url)?
+    };
+    if let Err(error) = ctx.eval::<(), _>(source) {
+        let _ = loop_tx.send(LoopMsg::WorkerError {
+            id,
+            message: qjs_error_string(ctx, error),
+        });
+        worker_cleanup(ctx, &timers);
+        return Ok(());
+    }
+
+    'worker_loop: loop {
+        if closed.get() {
+            break;
+        }
+        if let Err(e) = ctx.drain_jobs() {
+            let _ = loop_tx.send(LoopMsg::WorkerError {
+                id,
+                message: format!("{e}"),
+            });
+            break;
+        }
+
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(WorkerCommand::Post(json)) => {
+                    dispatch_message(ctx, id, loop_tx, &json);
+                }
+                Ok(WorkerCommand::Terminate) => break 'worker_loop,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            break;
+        }
+
+        let next_due = {
+            let timers = timers.borrow();
+            timers
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, timer)| (timer.due, timer.id))
+                .map(|(index, timer)| (index, timer.due))
+        };
+        if let Some((index, due)) = next_due {
+            if due <= Instant::now() {
+                let timer = timers.borrow_mut().remove(index);
+                if let Ok(callback) = timer.callback.clone().restore(ctx) {
+                    if std::env::var_os("NOC_TRACE_WORKERS").is_some() {
+                        eprintln!("[noc-worker-{id}] fire timer #{}", timer.id);
+                    }
+                    if let Err(e) = callback.call::<_, rquickjs::Value>(()) {
+                        let _ = loop_tx.send(LoopMsg::WorkerError {
+                            id,
+                            message: qjs_error_string(ctx, e),
+                        });
+                    }
+                }
+                if let Some(interval) = timer.interval {
+                    let was_cancelled = cancelled.borrow_mut().remove(&timer.id);
+                    if !was_cancelled {
+                        timers.borrow_mut().push(WorkerTimer {
+                            id: timer.id,
+                            due: Instant::now() + interval,
+                            callback: timer.callback,
+                            interval: Some(interval),
+                        });
+                    }
+                }
+                continue;
+            }
+            let wait = due.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(WorkerCommand::Post(json)) => {
+                    dispatch_message(ctx, id, loop_tx, &json);
+                }
+                Ok(WorkerCommand::Terminate) => break 'worker_loop,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(WorkerCommand::Post(json)) => {
+                    dispatch_message(ctx, id, loop_tx, &json);
+                }
+                Ok(WorkerCommand::Terminate) => break 'worker_loop,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    worker_cleanup(ctx, &timers);
+    Ok(())
+}
+
+fn worker_cleanup(ctx: &Ctx<'_>, timers: &Rc<RefCell<Vec<WorkerTimer>>>) {
+    timers.borrow_mut().clear();
+    // Drop the native closures and any function references they hold before
+    // the runtime is torn down; QuickJS asserts if a Persistent survives it.
+    let _ = ctx.eval::<(), _>(
+        "try { \
+            delete globalThis.__native_worker_send__; \
+            delete globalThis.__native_worker_load__; \
+            delete globalThis.__native_worker_fetch__; \
+            delete globalThis.__native_worker_set_timeout__; \
+            delete globalThis.__native_worker_set_interval__; \
+            delete globalThis.__native_worker_clear_timer__; \
+            delete globalThis.__native_worker_close__; \
+            delete globalThis.__native_worker_log__; \
+            delete globalThis.__worker_listeners__; \
+            globalThis.onmessage = null; \
+            globalThis.self = undefined; \
+        } catch (e) {}",
+    );
+}
+
+fn dispatch_message(
+    ctx: &Ctx<'_>,
+    id: usize,
+    loop_tx: &tokio::sync::mpsc::UnboundedSender<LoopMsg>,
+    json: &str,
+) {
+    let code = format!("__dispatch_worker_message__({})", js_string_literal(json));
+    if let Err(e) = ctx.eval::<(), _>(code) {
+        let _ = loop_tx.send(LoopMsg::WorkerError {
+            id,
+            message: qjs_error_string(ctx, e),
+        });
+    }
+}
+
+fn resolve_worker_url(base: &str, target: &str) -> String {
+    if target.starts_with("http://")
+        || target.starts_with("https://")
+        || target.starts_with("file://")
+    {
+        return target.to_string();
+    }
+    url::Url::parse(base)
+        .and_then(|base| base.join(target))
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| target.to_string())
+}

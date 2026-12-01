@@ -3957,3 +3957,102 @@ fn test_event_capture_target_and_bubble_order() {
         "event phase order was wrong: {output}"
     );
 }
+
+#[test]
+fn test_worker_roundtrip_and_terminate() {
+    let worker_js = "self.onmessage = function (event) { postMessage({ echo: event.data.value + 1 }); };";
+    let url = spawn_delayed_mock_server(0, worker_js);
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            var worker = new Worker('__URL__');
+            worker.onmessage = function (event) {
+                document.getElementById('out').textContent = 'got:' + event.data.echo;
+                worker.terminate();
+            };
+            worker.postMessage({ value: 41 });
+        </script>
+        </body></html>"#
+        .replace("__URL__", &url);
+    let output = run_pipeline(&html).expect("pipeline failed");
+    assert!(
+        output.contains("got:42"),
+        "worker message round-trip failed: {output}"
+    );
+}
+
+#[test]
+fn test_worker_timer_posts_message() {
+    let worker_js = "setTimeout(function () { postMessage('timer-fired'); }, 10);";
+    let url = spawn_delayed_mock_server(0, worker_js);
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            var worker = new Worker('__URL__');
+            worker.onmessage = function (event) {
+                document.getElementById('out').textContent = event.data;
+                worker.terminate();
+            };
+        </script>
+        </body></html>"#
+        .replace("__URL__", &url);
+    let output = run_pipeline(&html).expect("pipeline failed");
+    assert!(
+        output.contains("timer-fired"),
+        "worker timer message failed: {output}"
+    );
+}
+
+#[test]
+fn test_cache_api_put_match_and_delete() {
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            var name = 'test-cache-' + (new Date().getTime());
+            caches.open(name).then(function (cache) {
+                return cache.put('/asset.txt', new Response('cached-body', { status: 200 }))
+                    .then(function () { return cache.match('/asset.txt'); })
+                    .then(function (response) { return response.text(); })
+                    .then(function (text) {
+                        return cache.delete('/asset.txt').then(function () {
+                            return cache.match('/asset.txt');
+                        }).then(function (missing) {
+                            document.getElementById('out').textContent =
+                                'cache:' + text + '|missing:' + (missing === undefined);
+                        });
+                    });
+            });
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.contains("cache:cached-body|missing:true"),
+        "Cache API behavior was wrong: {output}"
+    );
+}
+
+#[test]
+fn test_indexed_db_object_store_roundtrip() {
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            var name = 'idb-test-' + (new Date().getTime());
+            var request = indexedDB.open(name, 1);
+            request.onupgradeneeded = function () {
+                request.result.createObjectStore('items', { keyPath: 'id' });
+            };
+            request.onsuccess = function () {
+                var db = request.result;
+                var tx = db.transaction('items', 'readwrite');
+                var store = tx.objectStore('items');
+                store.put({ id: 1, value: 'hello' }).onsuccess = function () {
+                    store.get(1).onsuccess = function (event) {
+                        document.getElementById('out').textContent =
+                            'idb:' + event.target.result.value;
+                    };
+                };
+            };
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.contains("idb:hello"),
+        "IndexedDB round-trip failed: {output}"
+    );
+}

@@ -69,6 +69,7 @@ use rquickjs::{
 };
 
 pub mod interactive;
+mod worker;
 
 /// OS thread stack used for the whole pipeline. QuickJS executes deep
 /// synchronous module-initialisation chains (for example rspack's
@@ -1087,7 +1088,7 @@ type FetchResult = Result<
     String,
 >;
 
-enum LoopMsg {
+pub(crate) enum LoopMsg {
     FetchHeaders {
         id: usize,
         result: FetchResult,
@@ -1101,6 +1102,17 @@ enum LoopMsg {
         id: usize,
         json: String,
     },
+    WorkerMessage {
+        id: usize,
+        json: String,
+    },
+    WorkerError {
+        id: usize,
+        message: String,
+    },
+    WorkerClosed {
+        id: usize,
+    },
 }
 
 struct EventLoopState {
@@ -1110,6 +1122,7 @@ struct EventLoopState {
     streams: HashMap<usize, tokio::sync::mpsc::UnboundedSender<usize>>,
     reads: HashMap<usize, PendingRead>,
     websockets: HashMap<usize, PendingWebSocket>,
+    workers: std::collections::HashSet<usize>,
     /// Timer ids cleared while their interval callback was executing.
     cancelled: std::collections::HashSet<usize>,
 }
@@ -1123,6 +1136,7 @@ impl EventLoopState {
             streams: HashMap::new(),
             reads: HashMap::new(),
             websockets: HashMap::new(),
+            workers: std::collections::HashSet::new(),
             cancelled: std::collections::HashSet::new(),
         }
     }
@@ -4596,6 +4610,77 @@ function DOMParser() {
 DOMParser.prototype.parseFromString = function (markup, _type) {
     return __make_parsed_document__(markup);
 };
+
+// ── Dedicated Web Workers (classic scripts, JSON messages) ──────────────────
+var __workers__ = {};
+function Worker(url, options) {
+    if (!(this instanceof Worker)) return new Worker(url, options);
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    this._listeners = {};
+    this._closed = false;
+    this._id = __native_worker_create__(
+        __resolve_document_url__(String(url)),
+        !!(options && options.type === 'module')
+    );
+    __workers__[this._id] = this;
+}
+Worker.prototype.postMessage = function (value) {
+    if (this._closed) return;
+    var json;
+    try { json = JSON.stringify(value); }
+    catch (e) { throw new Error('DataCloneError: ' + e); }
+    if (json === undefined) throw new Error('DataCloneError: value is not cloneable');
+    __native_worker_post__(this._id, json);
+};
+Worker.prototype.terminate = function () {
+    if (this._closed) return;
+    this._closed = true;
+    __native_worker_terminate__(this._id);
+    delete __workers__[this._id];
+};
+Worker.prototype.addEventListener = function (type, fn, options) {
+    __add_listener__(this, type, fn, options);
+};
+Worker.prototype.removeEventListener = function (type, fn, options) {
+    __remove_listener__(this, type, fn, options);
+};
+function __noc_worker_deliver__(id, json) {
+    var worker = __workers__[id];
+    if (!worker) return;
+    var data;
+    try { data = JSON.parse(json); } catch (e) { data = json; }
+    var event = { type: 'message', data: data, target: worker, currentTarget: worker };
+    __call_listeners__(worker, event, 'target');
+    if (typeof worker.onmessage === 'function') {
+        try { worker.onmessage.call(worker, event); }
+        catch (e) { if (typeof __console_log__ === 'function') __console_log__('[worker message error] ' + e); }
+    }
+}
+function __noc_worker_error__(id, message) {
+    var worker = __workers__[id];
+    if (!worker) return;
+    var event = {
+        type: 'error', message: String(message), target: worker,
+        currentTarget: worker, preventDefault: function () {}
+    };
+    __call_listeners__(worker, event, 'target');
+    if (typeof worker.onerror === 'function') {
+        try { worker.onerror.call(worker, event); }
+        catch (e) { if (typeof __console_log__ === 'function') __console_log__('[worker error handler] ' + e); }
+    }
+}
+function __noc_worker_closed__(id) {
+    var worker = __workers__[id];
+    if (!worker) return;
+    worker._closed = true;
+    var event = { type: 'close', target: worker, currentTarget: worker };
+    __call_listeners__(worker, event, 'target');
+    if (typeof worker.onclose === 'function') {
+        try { worker.onclose.call(worker, event); } catch (e) {}
+    }
+}
 
 function __get_element_by_id__(id) {
     id = String(id);
@@ -8328,11 +8413,17 @@ fn pump_events(
         }
         let (has_io, next_timer_info) = {
             let state = event_loop.borrow();
-            if state.timers.is_empty() && state.fetches.is_empty() && state.reads.is_empty() {
+            if state.timers.is_empty()
+                && state.fetches.is_empty()
+                && state.reads.is_empty()
+                && state.workers.is_empty()
+            {
                 break;
             }
             (
-                !state.fetches.is_empty() || !state.reads.is_empty(),
+                !state.fetches.is_empty()
+                    || !state.reads.is_empty()
+                    || !state.workers.is_empty(),
                 state
                     .timers
                     .iter()
@@ -8535,6 +8626,33 @@ fn pump_events(
                 if json.contains("\"type\":\"close\"") || json.contains("\"type\":\"error\"") {
                     event_loop.borrow_mut().websockets.remove(&id);
                 }
+            }
+            LoopEvent::Msg(LoopMsg::WorkerMessage { id, json }) => {
+                if std::env::var_os("NOC_TRACE_WORKERS").is_some() {
+                    eprintln!("[noc-spike] worker #{id} deliver {json}");
+                }
+                let code = format!(
+                    "__noc_worker_deliver__({}, {})",
+                    id,
+                    js_string_literal(&json)
+                );
+                if let Err(e) = eval_void_with_budget(ctx, &code) {
+                    eprintln!("[noc-spike] worker #{id} delivery error: {e}");
+                }
+            }
+            LoopEvent::Msg(LoopMsg::WorkerError { id, message }) => {
+                let code = format!(
+                    "__noc_worker_error__({}, {})",
+                    id,
+                    js_string_literal(&message)
+                );
+                let _ = eval_void_with_budget(ctx, &code);
+            }
+            LoopEvent::Msg(LoopMsg::WorkerClosed { id }) => {
+                event_loop.borrow_mut().workers.remove(&id);
+                let _ = crate::worker::terminate_worker(id);
+                let code = format!("__noc_worker_closed__({id})");
+                let _ = eval_void_with_budget(ctx, &code);
             }
         }
         if let Err(e) = drain_jobs_with_budget(ctx) {
@@ -8963,6 +9081,48 @@ fn run_pipeline_inner_ext(
                             }
                         },
                     )?,
+                )?;
+            }
+
+            // Bridge: dedicated Web Workers. The page-side Worker object is
+            // registered by the DOM template; these bridges only manage the
+            // thread/channel and event-loop bookkeeping.
+            {
+                let el_state = Rc::clone(&event_loop);
+                let loop_tx = loop_tx.clone();
+                globals.set(
+                    "__native_worker_create__",
+                    Function::new(
+                        ctx.clone(),
+                        move |url: String, _module: bool| -> usize {
+                            let id = crate::worker::next_worker_id();
+                            el_state.borrow_mut().workers.insert(id);
+                            if !crate::worker::spawn_worker(id, url, loop_tx.clone()) {
+                                el_state.borrow_mut().workers.remove(&id);
+                                let _ = loop_tx.send(crate::LoopMsg::WorkerError {
+                                    id,
+                                    message: "failed to spawn worker thread".to_string(),
+                                });
+                            }
+                            id
+                        },
+                    )?,
+                )?;
+            }
+            globals.set(
+                "__native_worker_post__",
+                Function::new(ctx.clone(), move |id: usize, json: String| {
+                    let _ = crate::worker::post_worker(id, json);
+                })?,
+            )?;
+            {
+                let el_state = Rc::clone(&event_loop);
+                globals.set(
+                    "__native_worker_terminate__",
+                    Function::new(ctx.clone(), move |id: usize| {
+                        let _ = crate::worker::terminate_worker(id);
+                        el_state.borrow_mut().workers.remove(&id);
+                    })?,
                 )?;
             }
 
@@ -9601,6 +9761,418 @@ Response.prototype.arrayBuffer = function () {
 };
 Response.prototype.blob = function () {
     return this.text().then(function (text) { return new Blob([text]); });
+};
+
+// ── Cache API (per-origin, persisted through localStorage) ──────────────────
+var __caches__ = {};
+function __cache_url__(input) {
+    if (input && typeof input === 'object') {
+        if (input.url) return __resolve_document_url__(String(input.url));
+        if (input.href) return String(input.href);
+    }
+    return __resolve_document_url__(String(input));
+}
+function __cache_storage_key__(name) { return '__noc_cache__:' + name; }
+function Cache(name) {
+    this._name = String(name);
+    this._entries = {};
+    try {
+        var raw = localStorage.getItem(__cache_storage_key__(this._name));
+        if (raw) this._entries = JSON.parse(raw) || {};
+    } catch (e) { this._entries = {}; }
+}
+Cache.prototype._save = function () {
+    try {
+        localStorage.setItem(__cache_storage_key__(this._name), JSON.stringify(this._entries));
+    } catch (e) {}
+};
+Cache.prototype.put = function (request, response) {
+    var self = this;
+    var url = __cache_url__(request);
+    return Promise.resolve(response).then(function (res) {
+        if (!res) throw new TypeError('Cache.put: no response');
+        var bodyPromise = res.clone ? res.clone().text() : res.text();
+        return Promise.resolve(bodyPromise).then(function (body) {
+            var headers = {};
+            if (res.headers && res.headers._map) headers = res.headers._map;
+            self._entries[url] = {
+                status: res.status === undefined ? 200 : Number(res.status),
+                statusText: res.statusText || '',
+                headers: headers,
+                body: body === undefined ? '' : String(body)
+            };
+            self._save();
+        });
+    });
+};
+Cache.prototype.add = function (request) {
+    return fetch(request).then(function (response) { return this.put(request, response); }.bind(this));
+};
+Cache.prototype.addAll = function (requests) {
+    var self = this;
+    return Promise.all(requests.map(function (request) { return self.add(request); }));
+};
+Cache.prototype.match = function (request) {
+    var url = __cache_url__(request);
+    var entry = this._entries[url];
+    if (!entry) return Promise.resolve(undefined);
+    return Promise.resolve(new Response(entry.body, {
+        status: entry.status,
+        statusText: entry.statusText,
+        headers: new Headers(entry.headers)
+    }));
+};
+Cache.prototype.matchAll = function (request) {
+    if (request === undefined) {
+        var self = this;
+        return Promise.all(Object.keys(this._entries).map(function (url) {
+            return self.match(url);
+        }));
+    }
+    return this.match(request).then(function (response) {
+        return response === undefined ? [] : [response];
+    });
+};
+Cache.prototype.delete = function (request) {
+    var url = __cache_url__(request);
+    var existed = Object.prototype.hasOwnProperty.call(this._entries, url);
+    delete this._entries[url];
+    this._save();
+    return Promise.resolve(existed);
+};
+Cache.prototype.keys = function () {
+    return Promise.all(Object.keys(this._entries).map(function (url) {
+        return { url: url, method: 'GET', headers: new Headers() };
+    }));
+};
+var caches = {
+    _open: {},
+    open: function (name) {
+        name = String(name);
+        if (!this._open[name]) this._open[name] = new Cache(name);
+        return Promise.resolve(this._open[name]);
+    },
+    has: function (name) {
+        name = String(name);
+        return Promise.resolve(!!localStorage.getItem(__cache_storage_key__(name)));
+    },
+    delete: function (name) {
+        name = String(name);
+        var existed = !!localStorage.getItem(__cache_storage_key__(name));
+        localStorage.removeItem(__cache_storage_key__(name));
+        delete this._open[name];
+        return Promise.resolve(existed);
+    },
+    keys: function () {
+        var names = [];
+        for (var i = 0; i < localStorage.length; i++) {
+            var key = localStorage.key(i);
+            if (key && key.indexOf('__noc_cache__:') === 0) {
+                names.push(key.slice('__noc_cache__:'.length));
+            }
+        }
+        return Promise.resolve(names);
+    },
+    match: function (request) {
+        var self = this;
+        return this.keys().then(function (names) {
+            var index = 0;
+            function next() {
+                if (index >= names.length) return undefined;
+                var cache = self._open[names[index++]] || new Cache(names[index - 1]);
+                return cache.match(request).then(function (response) {
+                    return response === undefined ? next() : response;
+                });
+            }
+            return next();
+        });
+    }
+};
+
+// ── IndexedDB (basic object-store subset, persisted in localStorage) ────────
+function __idb_clone__(value) {
+    if (value === undefined) return undefined;
+    return JSON.parse(JSON.stringify(value));
+}
+function __idb_save__(db) {
+    try {
+        localStorage.setItem('__noc_idb__:' + db.name, JSON.stringify({
+            version: db.version,
+            stores: db._stores
+        }));
+    } catch (e) {}
+}
+function __idb_event__(type, target) {
+    return {
+        type: type, target: target, currentTarget: target,
+        preventDefault: function () {}
+    };
+}
+function __idb_dispatch__(request, type) {
+    var event = __idb_event__(type, request);
+    var handler = request['on' + type];
+    if (typeof handler === 'function') {
+        try { handler.call(request, event); }
+        catch (e) { if (typeof __console_log__ === 'function') __console_log__('[idb handler error] ' + e); }
+    }
+    var listeners = (request._listeners && request._listeners[type]) || [];
+    for (var i = 0; i < listeners.length; i++) {
+        try { listeners[i].call(request, event); }
+        catch (e) { if (typeof __console_log__ === 'function') __console_log__('[idb listener error] ' + e); }
+    }
+}
+function IDBRequest() {
+    this.result = undefined;
+    this.error = null;
+    this.readyState = 'pending';
+    this.onsuccess = null;
+    this.onerror = null;
+    this._listeners = {};
+}
+IDBRequest.prototype.addEventListener = function (type, fn) {
+    type = String(type);
+    if (!this._listeners[type]) this._listeners[type] = [];
+    this._listeners[type].push(fn);
+};
+IDBRequest.prototype.removeEventListener = function (type, fn) {
+    var list = this._listeners[String(type)];
+    if (!list) return;
+    var idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+};
+IDBRequest.prototype._succeed = function (value) {
+    this.result = value;
+    this.readyState = 'done';
+    __idb_dispatch__(this, 'success');
+};
+IDBRequest.prototype._fail = function (error) {
+    this.error = error;
+    this.readyState = 'done';
+    __idb_dispatch__(this, 'error');
+};
+function IDBOpenDBRequest() {
+    IDBRequest.call(this);
+    this.onupgradeneeded = null;
+    this.onblocked = null;
+}
+IDBOpenDBRequest.prototype = Object.create(IDBRequest.prototype);
+IDBOpenDBRequest.prototype.constructor = IDBOpenDBRequest;
+
+function IDBDatabase(name, version) {
+    this.name = String(name);
+    this.version = version || 1;
+    this._stores = {};
+    this.onversionchange = null;
+    this.onclose = null;
+}
+IDBDatabase.prototype.objectStoreNames = function () {
+    var names = Object.keys(this._stores);
+    names.contains = function (name) { return this.indexOf(String(name)) !== -1; };
+    return names;
+};
+Object.defineProperty(IDBDatabase.prototype, 'objectStoreNames', {
+    configurable: true,
+    get: function () {
+        var names = Object.keys(this._stores);
+        names.contains = function (name) { return this.indexOf(String(name)) !== -1; };
+        return names;
+    }
+});
+IDBDatabase.prototype.createObjectStore = function (name, options) {
+    name = String(name);
+    options = options || {};
+    if (!this._stores[name]) {
+        this._stores[name] = {
+            keyPath: options.keyPath === undefined ? null : options.keyPath,
+            autoIncrement: !!options.autoIncrement,
+            records: {}
+        };
+    }
+    __idb_save__(this);
+    return new IDBObjectStore(this, name);
+};
+IDBDatabase.prototype.deleteObjectStore = function (name) {
+    delete this._stores[String(name)];
+    __idb_save__(this);
+};
+IDBDatabase.prototype.transaction = function (names, mode) {
+    return new IDBTransaction(this, names, mode || 'readonly');
+};
+IDBDatabase.prototype.close = function () {
+    if (typeof this.onclose === 'function') this.onclose(__idb_event__('close', this));
+};
+
+function IDBTransaction(db, names, mode) {
+    this.db = db;
+    this.mode = mode;
+    this._names = typeof names === 'string' ? [names] : (names || []);
+    this.oncomplete = null;
+    this.onerror = null;
+    this.onabort = null;
+    var self = this;
+    setTimeout(function () {
+        if (typeof self.oncomplete === 'function') self.oncomplete(__idb_event__('complete', self));
+    }, 5);
+}
+IDBTransaction.prototype.objectStore = function (name) {
+    return new IDBObjectStore(this.db, String(name));
+};
+IDBTransaction.prototype.abort = function () {
+    if (typeof this.onabort === 'function') this.onabort(__idb_event__('abort', this));
+};
+
+function IDBObjectStore(db, name) {
+    this.db = db;
+    this.name = String(name);
+    var meta = db._stores[this.name] || { keyPath: null, autoIncrement: false, records: {} };
+    this.keyPath = meta.keyPath;
+    this.autoIncrement = !!meta.autoIncrement;
+    this.indexNames = [];
+}
+IDBObjectStore.prototype._meta = function () {
+    if (!this.db._stores[this.name]) {
+        this.db._stores[this.name] = { keyPath: this.keyPath, autoIncrement: this.autoIncrement, records: {} };
+    }
+    return this.db._stores[this.name];
+};
+IDBObjectStore.prototype._request = function (fn) {
+    var request = new IDBRequest();
+    try {
+        setTimeout(function () {
+            try { request._succeed(fn()); }
+            catch (e) { request._fail(e); }
+        }, 0);
+    } catch (e) { request._fail(e); }
+    return request;
+};
+IDBObjectStore.prototype.put = function (value, key) {
+    var self = this;
+    return this._request(function () {
+        var meta = self._meta();
+        var recordKey = key;
+        if (meta.keyPath !== null && value && typeof value === 'object') recordKey = value[meta.keyPath];
+        if ((recordKey === undefined || recordKey === null) && meta.autoIncrement) {
+            recordKey = Object.keys(meta.records).length + 1;
+        }
+        if (recordKey === undefined || recordKey === null) throw new Error('DataError: no key');
+        meta.records[String(recordKey)] = __idb_clone__(value);
+        __idb_save__(self.db);
+        return recordKey;
+    });
+};
+IDBObjectStore.prototype.add = function (value, key) {
+    var self = this;
+    return this._request(function () {
+        var meta = self._meta();
+        var recordKey = key;
+        if (meta.keyPath !== null && value && typeof value === 'object') recordKey = value[meta.keyPath];
+        if ((recordKey === undefined || recordKey === null) && meta.autoIncrement) {
+            recordKey = Object.keys(meta.records).length + 1;
+        }
+        if (recordKey === undefined || recordKey === null) throw new Error('DataError: no key');
+        if (Object.prototype.hasOwnProperty.call(meta.records, String(recordKey))) {
+            throw new Error('ConstraintError: key already exists');
+        }
+        meta.records[String(recordKey)] = __idb_clone__(value);
+        __idb_save__(self.db);
+        return recordKey;
+    });
+};
+IDBObjectStore.prototype.get = function (key) {
+    var self = this;
+    return this._request(function () {
+        return __idb_clone__(self._meta().records[String(key)]);
+    });
+};
+IDBObjectStore.prototype.getAll = function () {
+    var self = this;
+    return this._request(function () {
+        var meta = self._meta();
+        return Object.keys(meta.records).map(function (key) {
+            return __idb_clone__(meta.records[key]);
+        });
+    });
+};
+IDBObjectStore.prototype.delete = function (key) {
+    var self = this;
+    return this._request(function () {
+        delete self._meta().records[String(key)];
+        __idb_save__(self.db);
+    });
+};
+IDBObjectStore.prototype.clear = function () {
+    var self = this;
+    return this._request(function () {
+        self._meta().records = {};
+        __idb_save__(self.db);
+    });
+};
+IDBObjectStore.prototype.count = function () {
+    var self = this;
+    return this._request(function () {
+        return Object.keys(self._meta().records).length;
+    });
+};
+
+var indexedDB = {
+    open: function (name, version) {
+        name = String(name);
+        var request = new IDBOpenDBRequest();
+        setTimeout(function () {
+            try {
+                var raw = localStorage.getItem('__noc_idb__:' + name);
+                var stored = raw ? JSON.parse(raw) : null;
+                var db = new IDBDatabase(name, version || (stored && stored.version) || 1);
+                if (stored) {
+                    db._stores = stored.stores || {};
+                    db.version = stored.version || db.version;
+                }
+                var upgrade = !stored || (version && Number(version) > db.version);
+                if (upgrade) {
+                    var oldVersion = stored ? (stored.version || 0) : 0;
+                    if (version && Number(version) > db.version) db.version = Number(version);
+                    request.result = db;
+                    var event = __idb_event__('upgradeneeded', request);
+                    event.oldVersion = oldVersion;
+                    event.newVersion = db.version;
+                    var handler = request.onupgradeneeded;
+                    if (typeof handler === 'function') handler.call(request, event);
+                    var listeners = request._listeners.upgradeneeded || [];
+                    for (var i = 0; i < listeners.length; i++) listeners[i].call(request, event);
+                    __idb_save__(db);
+                }
+                request.result = db;
+                request._succeed(db);
+            } catch (e) {
+                request._fail(e);
+            }
+        }, 0);
+        return request;
+    },
+    deleteDatabase: function (name) {
+        name = String(name);
+        var request = new IDBRequest();
+        setTimeout(function () {
+            try {
+                localStorage.removeItem('__noc_idb__:' + name);
+                request._succeed(undefined);
+            } catch (e) { request._fail(e); }
+        }, 0);
+        return request;
+    },
+    databases: function () {
+        var out = [];
+        for (var i = 0; i < localStorage.length; i++) {
+            var key = localStorage.key(i);
+            if (key && key.indexOf('__noc_idb__:') === 0) {
+                try {
+                    var data = JSON.parse(localStorage.getItem(key));
+                    out.push({ name: key.slice('__noc_idb__:'.length), version: data.version || 1 });
+                } catch (e) {}
+            }
+        }
+        return Promise.resolve(out);
+    }
 };
 
 var __noc_pending_modules__ = [];
@@ -10249,12 +10821,21 @@ WebSocket.prototype.close = function (code, reason) {
     // would keep their `Persistent` callbacks alive past context teardown
     // (QuickJS asserts if the GC object list is non-empty) and across page
     // navigations. Release them explicitly while the context is still alive.
+    // Worker threads are independent runtimes; stop only this page's workers
+    // before the page runtime and its event-loop sender disappear.
+    {
+        let ids: Vec<usize> = event_loop.borrow().workers.iter().copied().collect();
+        for id in ids {
+            let _ = crate::worker::terminate_worker(id);
+        }
+    }
     {
         let mut state = event_loop.borrow_mut();
         state.timers.clear();
         state.fetches.clear();
         state.reads.clear();
         state.streams.clear();
+        state.workers.clear();
         state.websockets.clear();
         state.cancelled.clear();
     }

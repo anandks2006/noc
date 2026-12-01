@@ -84,6 +84,10 @@ a single Rust binary with a text UI and hard, visible resource limits?
   URL/attribute properties (`script.src`, `a.href`, `form.action`,
   `document.baseURI`), `DOMParser`, `IntersectionObserver`/`ResizeObserver`,
   and incremental line-patch snapshots (`UiEvent::Patched`).
+- Dedicated classic Web Workers (`new Worker`, `postMessage`, `onmessage`,
+  `terminate`, worker timers/fetch/`importScripts`) with JSON structured
+  clone, plus a basic `Cache API` and `IndexedDB` object-store subset
+  persisted through the profile/localStorage.
 - Runtime-inserted scripts execute: inline synchronously, classic external
   scripts through a no-CORS script loader, module scripts through dynamic
   `import()`. This unblocks webpack/rspack chunk loading and third-party tags.

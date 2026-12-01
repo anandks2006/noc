@@ -215,6 +215,17 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   The TUI creates a default profile unless `NOC_NO_PROFILE=1`; library users
   stay in-memory unless `NOC_PROFILE_DIR` is set. The JS `fetch()` path does
   not use the disk cache.
+- **Dedicated Workers.** `new Worker(url)` starts a classic QuickJS runtime on
+  its own thread; `postMessage`/`onmessage`/`addEventListener` use JSON,
+  `terminate`/`close`/`importScripts`/timers/`fetch` are available, and page
+  teardown stops only that page's workers. Module/SharedWorker/service workers
+  and transferables are absent.
+- **Cache API and IndexedDB basics.** `caches.*` and a `Cache` with
+  `put/add/match/delete/keys` are backed by `localStorage`; `indexedDB.open`,
+  `onupgradeneeded`, object stores, transactions, and
+  `put/add/get/getAll/delete/clear/count` support `keyPath`/numeric
+  `autoIncrement`. No indexes, cursors, key ranges, binary values, service
+  workers, or full IDB transaction semantics.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.

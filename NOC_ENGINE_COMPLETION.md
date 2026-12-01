@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 42)
+Last updated: 2026-12-01 (session 43)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -37,11 +37,11 @@ engine and visual/reader modes.
 |---|---:|---|---|
 | Networking | 70% | Partial | HTTP(S), redirects, CORS, cookies, SameSite approximation, abort, WebSocket, on-disk HTTP cache with validators. No download manager or full HTTP cache semantics for every request path. |
 | HTML parsing / document construction | 70% | Partial | html5ever bootstrap, runtime `innerHTML` fragments, clone/import, templates, runtime script execution. JS DOM is authoritative after bootstrap. |
-| JavaScript runtime | 65% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget. Workers missing; bytecode cache blocked by rquickjs API. |
+| JavaScript runtime | 75% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget, dedicated classic Workers. No SharedWorker/module workers; bytecode cache blocked by rquickjs API. |
 | DOM | 70% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM. Incomplete slots/shadow-aware selectors, some IDL attributes. |
 | CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
 | Shared layout engine | 0% | Planned | No mode-independent layout tree/geometry. Text mode wraps JS-rendered text directly. |
-| Browser state | 60% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies and `localStorage`, process-session state. No disk HTTP profile beyond cache, IndexedDB, Cache API, service workers, bfcache, multi-tab. |
+| Browser state | 70% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, basic IndexedDB object stores and Cache API. No service workers, bfcache, multi-tab, or full IDB schema/version semantics. |
 | Security | 55% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy. No AppContainer, namespaces, or Landlock. |
 | Resource management | 45% | Partial | Heap/time/module/request limits, worker kill, source cache. No cache eviction policy, idle worker eviction, downloads, media. |
 | Text mode | 65% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown. |
@@ -114,6 +114,31 @@ visible app text. Both figures remain network/CPU dependent.
 Tests added: cookie and `localStorage` profile round-trips, HTTP cache
 header/cacheability rules, a real conditional-request 304 test, and event
 capture/target/bubble ordering.
+
+## Session 43 changes (Worker, Cache API, IndexedDB basics)
+
+- **Dedicated Web Workers.** `new Worker(url)` runs a classic script in its own
+  QuickJS runtime on a dedicated 64 MiB-stack thread. The page and worker
+  exchange JSON messages through `postMessage`/`onmessage`/`addEventListener`;
+  `terminate`, `close`, `importScripts`, timers, `fetch`, and a minimal
+  `Response` are available. Worker messages are integrated into the page event
+  loop, and page teardown stops only that page's workers.
+  Limitations: structured clone is JSON (no transferables), module workers,
+  `SharedWorker`, nested workers, and Blob URLs are not implemented.
+- **Cache API basics.** `caches.open/has/delete/keys/match` and
+  `Cache.put/add/addAll/match/matchAll/delete/keys` are implemented. Entries
+  store status/body/headers and are persisted through `localStorage`; the
+  cache is origin-scoped. Request matching is exact-URL only.
+- **IndexedDB basics.** `indexedDB.open/deleteDatabase/databases`,
+  `onupgradeneeded`, `createObjectStore`/`deleteObjectStore`, transactions,
+  and object-store `put/add/get/getAll/delete/clear/count` are implemented
+  with `keyPath` and numeric `autoIncrement`. Records are JSON-cloned and
+  persisted through `localStorage`.
+  Limitations: no indexes, cursors, key ranges, schema upgrade transactions,
+  or binary values; transaction completion is approximate.
+- **Tests.** Worker round-trip and worker-timer integration tests; Cache API
+  put/match/delete; IndexedDB object-store round-trip. Existing React/Svelte
+  and worker-IPC suites still pass.
 
 ## Subsystem A - Networking
 
@@ -333,7 +358,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  26 lib + 24 noc bin + 118 integration + 4 worker passed
+  26 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
