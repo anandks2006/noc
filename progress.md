@@ -1,6 +1,25 @@
 # NOC Spike — Progress Log
 
-## Status: 🚧 Session 45 — Rust DOM Phase 1–2 complete; Phase 3 bindings deferred (2026-12-01)
+## Status: Session 46 - Rust CSS style engine (Phase 5) (2026-12-01)
+
+---
+
+## Session 46 - 2026-12-01
+
+Continued the shared DOM/layout rewrite with Phase 5 CSS style computation.
+
+- **src/dom/css.rs:** stylesheet parser with comments, declarations, !important, @media blocks, media conditions, specificity heuristic, inline styles, and computed style computation over the Rust DOM.
+- Computed styles include inheritance, initial values, cascade ordering, and media-query gating. compute_style/compute_styles are mode-independent.
+- Tests: rule parsing, cascade/specificity, inline style, media queries, inheritance, and !important over inline.
+- Not done: full property set, layout consumption, live-engine integration, pseudo-elements, and full cascade/inheritance semantics.
+
+Verification:
+`text
+cargo test --offline -j 1
+  50 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+`
 
 ---
 
@@ -2454,3 +2473,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 - **Session 3**: Real wall-clock `setTimeout`/`clearTimeout` with `Instant` (`6 passed, 0 failed`).
 - **Session 2**: Refactored to `src/lib.rs` + `src/main.rs`; `createElement`/`appendChild`/`querySelector` (`4 passed, 0 failed`).
 - **Session 1**: Initial `noc-spike` proof of concept (`static.html` and `dynamic.html`).
+
+
+
+
+

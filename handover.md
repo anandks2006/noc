@@ -226,6 +226,11 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   `put/add/get/getAll/delete/clear/count` support `keyPath`/numeric
   `autoIncrement`. No indexes, cursors, key ranges, binary values, service
   workers, or full IDB transaction semantics.
+- **Rust CSS style engine (Phase 5).** `src/dom/css.rs` parses stylesheets,
+  applies cascade/specificity, inheritance, initial values, inline styles, and
+  media queries over the Rust DOM. `compute_style`/`compute_styles` are
+  mode-independent. Full property set, pseudo-elements, and layout consumption
+  are not implemented.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.

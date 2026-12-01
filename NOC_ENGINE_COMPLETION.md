@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 45)
+Last updated: 2026-12-01 (session 46)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -42,6 +42,7 @@ engine and visual/reader modes.
 | JavaScript runtime | 75% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget, dedicated classic Workers. No SharedWorker/module workers; bytecode cache blocked by rquickjs API. |
 | DOM | 70% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM. Incomplete slots/shadow-aware selectors, some IDL attributes. |
 | Rust DOM core (new) | 25% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion. Not yet bound to QuickJS or used by the live engine. |
+| Rust CSS style engine (new) | 20% | Partial | Parser, selectors via Rust DOM, cascade/specificity, inheritance, initial values, inline styles, media queries. No full property set, layout consumption, or live-engine integration. |
 | CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
 | Shared layout engine | 0% | Planned | No mode-independent layout tree/geometry. Text mode wraps JS-rendered text directly. |
 | Browser state | 70% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, basic IndexedDB object stores and Cache API. No service workers, bfcache, multi-tab, or full IDB schema/version semantics. |
@@ -188,6 +189,18 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - **No live-engine migration.** The JavaScript mock DOM remains authoritative
   in the running browser; the Rust core is not yet exposed to page scripts.
 - **ADR 0002 updated** to record this boundary.
+
+## Session 46 changes (Rust CSS style engine, Phase 5)
+
+- **`src/dom/css.rs`:** stylesheet parser with comments, declarations, `!important`,
+  `@media` blocks, media conditions, specificity heuristic, inline styles, and
+  computed style computation over the Rust DOM.
+- Computed styles include inheritance, initial values, cascade ordering, and
+  media-query gating. `compute_style`/`compute_styles` are mode-independent.
+- Tests: rule parsing, cascade/specificity, inline style, media queries,
+  inheritance, and `!important` over inline.
+- Not done: full property set, layout consumption, live-engine integration,
+  pseudo-elements, and full cascade/inheritance semantics.
 
 ## Subsystem A - Networking
 
@@ -407,7 +420,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  45 lib + 24 noc bin + 122 integration + 4 worker passed
+  50 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean

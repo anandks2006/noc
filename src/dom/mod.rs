@@ -15,10 +15,12 @@
 //! Visual/reader modes and the shared layout tree are not part of this module.
 
 pub mod arena;
+pub mod css;
 pub mod document;
 pub mod node;
 pub mod parse;
 
+pub use css::{ComputedStyle, CssRule, MediaCondition, Stylesheet, compute_style, compute_styles, parse_stylesheet};
 pub use document::{DomError, Document, Limits};
 pub use node::{
     Attribute, Attributes, DocumentTypeData, ElementData, NodeId, NodeKind, ShadowRootData,
