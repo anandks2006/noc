@@ -1,6 +1,17 @@
 # NOC Spike - Progress Log
 
-## Status: Session 57 - IDB indexes/cursors, CSS Grid subset, closed-shadow path/CSS (2026-12-19)
+## Status: Session 58 - slotchange, IDB rollback, repeat/minmax grid, :host/::part (2026-12-19)
+
+---
+
+## Session 58 - 2026-12-19
+
+- **slotchange:** `Document::all_slot_nodes` + JS assignment snapshot scheduling dispatches `slotchange` when slot distribution changes after DOM/attribute mutations; integration test verifies assignment-change event.
+- **IDB rollback:** readwrite `IDBTransaction` snapshots stores and restores on `abort()` / request errors; failed version upgrades restore previous persisted DB. Integration test covers put-then-abort.
+- **Grid syntax:** `grid-template-columns` expands `repeat(N, ...)` and `minmax(min,max)` for px/`fr`/auto tracks; geometry test added.
+- **Shadow CSS selectors:** basic `:host`, `:host(...)`, and `::part(...)` matching; shadow projection test asserts host and part styles.
+- **Verification:** 88 lib + 27 bin + 127 integration + 5 worker pass; clippy and fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open:** service workers, true bfcache/multi-tab, OS AppContainer/Landlock confinement, graphical Servo/pixel Visual mode, full CSS Grid areas/spans, full shadow CSS scoping/constructable stylesheets, physical e-ink transport.
 
 ---
 

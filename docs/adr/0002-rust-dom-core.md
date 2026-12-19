@@ -85,11 +85,12 @@ UTF-8 incrementally and deflate incrementally.
 **Session 57 update:** closed-shadow `composedPath()` filtering and shadow-root
 style computation (with host inheritance) are implemented; CSS Grid basic
 px/`fr`/auto tracks + gaps and row-major auto placement landed; IndexedDB now
-has indexes/cursors/range and unique queries. Remaining convergence gaps: JS
-still supplies `ElementInfo` metadata, advanced CSS Grid/flex semantics, shadow
-CSS scoping/`::part`, graphical pixel rendering, browser-state projects
-(service workers/bfcache/full IDB transaction semantics), and OS confinement
-remain follow-up work.
+has indexes/cursors/range and unique queries. **Session 58 update:** slotchange
+scheduling, IDB transaction/upgrade rollback, grid `repeat`/`minmax` tracks,
+and basic `:host`/`::part` matching landed. Remaining convergence gaps: JS
+still supplies `ElementInfo` metadata, full CSS Grid areas/spans, full shadow
+CSS scoping, graphical pixel rendering, browser-state projects (service
+workers/bfcache), and OS confinement remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently

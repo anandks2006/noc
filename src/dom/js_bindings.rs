@@ -777,7 +777,44 @@ pub fn install_dom_bindings_with_css(
             return true;
         }
 
+        var __slot_snapshots__ = {};
+        var __slotchange_scheduled__ = false;
+        function __refresh_slotchanges__() {
+            if (typeof __rust_all_slots__ !== 'function' || typeof __rust_slot_assigned_nodes__ !== 'function') return;
+            var handles = __rust_all_slots__();
+            var seen = {};
+            for (var i = 0; i < handles.length; i++) {
+                var handle = handles[i];
+                seen[handle] = true;
+                var assigned = __rust_slot_assigned_nodes__(handle, false);
+                var signature = assigned.join(',');
+                var previous = __slot_snapshots__[handle];
+                __slot_snapshots__[handle] = signature;
+                if (previous !== undefined && previous !== signature) {
+                    var slot = __wrap__(handle);
+                    var event = new Event('slotchange', { bubbles: true, composed: false });
+                    slot.dispatchEvent(event);
+                }
+            }
+            var keys = Object.keys(__slot_snapshots__);
+            for (var k = 0; k < keys.length; k++) {
+                if (!seen[keys[k]]) delete __slot_snapshots__[keys[k]];
+            }
+        }
+        function __schedule_slotchanges__() {
+            if (__slotchange_scheduled__) return;
+            if (typeof setTimeout !== 'function') {
+                __refresh_slotchanges__();
+                return;
+            }
+            __slotchange_scheduled__ = true;
+            setTimeout(function () {
+                __slotchange_scheduled__ = false;
+                __refresh_slotchanges__();
+            }, 0);
+        }
         function __queue_mutation__(target, record) {
+            if (typeof __rust_all_slots__ === 'function') __schedule_slotchanges__();
             for (var i = 0; i < __mutation_observers__.length; i++) {
                 var observer = __mutation_observers__[i];
                 var matched = false;
@@ -3396,6 +3433,19 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
             }
             path.reverse();
             path
+        }
+    });
+
+    native!("__rust_all_slots__", {
+        let registry = registry.clone();
+        move || -> Vec<f64> {
+            registry
+                .document
+                .borrow()
+                .all_slot_nodes()
+                .into_iter()
+                .map(|slot| registry.handle_for(slot) as f64)
+                .collect()
         }
     });
 

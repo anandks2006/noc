@@ -730,13 +730,16 @@ mod tests {
             .unwrap();
         let slot = document.create_element("slot").unwrap();
         let span = document.create_element("span").unwrap();
+        document.set_attribute(span, "part", "label").unwrap();
         document.set_text_content(span, "shadow-text").unwrap();
         let light = document.create_element("b").unwrap();
         document.set_text_content(light, "light-text").unwrap();
         document.append_child(root, slot).unwrap();
         document.append_child(root, span).unwrap();
         document.append_child(host, light).unwrap();
-        let stylesheet = parse_stylesheet("span { color: #123456; }");
+        let stylesheet = parse_stylesheet(
+            "span { font-weight: bold; } :host { display: block; } ::part(label) { color: #00ff00; }",
+        );
         let projection = project_text(&document, &stylesheet, (1200, 800));
         assert!(
             projection.text.contains("light-text"),
@@ -749,7 +752,10 @@ mod tests {
             projection.text
         );
         let computed = crate::dom::compute_style(&document, &stylesheet, span, (1200, 800));
-        assert_eq!(computed.get("color"), Some("#123456"));
+        assert_eq!(computed.get("color"), Some("#00ff00"));
+        assert_eq!(computed.get("font-weight"), Some("bold"));
+        let host_style = crate::dom::compute_style(&document, &stylesheet, host, (1200, 800));
+        assert_eq!(host_style.get("display"), Some("block"));
     }
 
     #[test]

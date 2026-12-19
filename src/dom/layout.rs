@@ -911,13 +911,102 @@ fn intrinsic_outer_width(node: &LayoutNode) -> i32 {
         + node.margin.horizontal()
 }
 
+fn split_top_level_whitespace(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    for ch in value.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = (depth - 1).max(0);
+                current.push(ch);
+            }
+            ch if ch.is_whitespace() && depth == 0 => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn split_top_level_comma(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                parts.push(value[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(value[start..].trim());
+    parts
+}
+
+fn expand_grid_track_token(token: &str) -> Vec<String> {
+    let token = token.trim().to_ascii_lowercase();
+    if let Some(inner) = token
+        .strip_prefix("repeat(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let parts = split_top_level_comma(inner);
+        if parts.len() == 2 {
+            if let Ok(count) = parts[0].trim().parse::<usize>() {
+                let repeated = split_top_level_whitespace(parts[1])
+                    .into_iter()
+                    .flat_map(|part| expand_grid_track_token(&part))
+                    .collect::<Vec<_>>();
+                let mut out = Vec::new();
+                for _ in 0..count.min(256) {
+                    out.extend(repeated.iter().cloned());
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    if let Some(inner) = token
+        .strip_prefix("minmax(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let parts = split_top_level_comma(inner);
+        if parts.len() == 2 {
+            let max = parts[1].trim();
+            if max.ends_with("fr") {
+                return vec![max.to_string()];
+            }
+            if parse_optional_px(Some(max)).is_some() {
+                return vec![max.to_string()];
+            }
+            return vec![parts[0].trim().to_string()];
+        }
+    }
+    vec![token]
+}
+
 fn parse_grid_tracks(value: Option<&str>, content_width: i32, gap: i32) -> Vec<i32> {
-    let mut tokens: Vec<String> = value
-        .unwrap_or("1fr")
-        .split_whitespace()
-        .filter(|token| !token.is_empty())
-        .map(|token| token.to_ascii_lowercase())
-        .collect();
+    let mut tokens: Vec<String> =
+        split_top_level_whitespace(&value.unwrap_or("1fr").to_ascii_lowercase())
+            .into_iter()
+            .flat_map(|token| expand_grid_track_token(&token))
+            .filter(|token| !token.is_empty())
+            .collect();
     if tokens.is_empty() {
         tokens.push("1fr".to_string());
     }
@@ -1317,6 +1406,25 @@ mod tests {
         assert_eq!(grid.children[1].width, 14);
         assert_eq!((grid.children[2].x, grid.children[2].y), (0, 3));
         assert_eq!((grid.children[3].x, grid.children[3].y), (6, 3));
+    }
+
+    #[test]
+    fn grid_repeat_and_minmax_tracks_expand() {
+        let html = r#"<html><body>
+            <div id="grid" style="display:grid; grid-template-columns: repeat(2, minmax(4px, 1fr)); gap:2px; width:18px">
+                <span id="a">A</span><span id="b">B</span>
+            </div>
+        </body></html>"#;
+        let document = parse_html(html).expect("parse");
+        let tree = layout_document(&document, &Stylesheet::new(), (80, 24));
+        let id = document
+            .query_selector(document.root(), "#grid")
+            .unwrap()
+            .unwrap();
+        let grid = find_layout(&tree.root, id).expect("grid");
+        assert_eq!(grid.children.len(), 2);
+        assert_eq!(grid.children[0].width, 8);
+        assert_eq!(grid.children[1].x, 10);
     }
 
     #[test]

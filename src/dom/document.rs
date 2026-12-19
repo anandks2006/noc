@@ -1028,6 +1028,22 @@ impl Document {
             .find(|slot| self.slot_name(*slot) == wanted_name)
     }
 
+    /// All slot elements reachable from the document tree and attached shadow
+    /// roots. Used by the JS layer to detect slot distribution changes.
+    pub fn all_slot_nodes(&self) -> Vec<NodeId> {
+        let mut slots = Vec::new();
+        let mut roots = vec![self.root()];
+        roots.extend(self.shadow_roots.values().copied());
+        for root in roots {
+            for slot in self.find_slots_in(root) {
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+        slots
+    }
+
     /// Distribute a host's light-DOM children into the matching slot.
     pub fn assigned_nodes_for_slot(&self, slot: NodeId, flatten: bool) -> Result<Vec<NodeId>> {
         let (_, host) = match self.shadow_root_host_of_subtree(slot) {
@@ -1785,6 +1801,29 @@ fn matches_pseudo(
             all_descendants(document, node_id)
                 .into_iter()
                 .any(|descendant| selector_list_matches_node(document, descendant, arg))
+        }
+        "host" => {
+            if document.shadow_root_for_host(node_id).is_none() {
+                false
+            } else {
+                pseudo
+                    .argument
+                    .as_deref()
+                    .map(|arg| selector_list_matches_node(document, node_id, arg))
+                    .unwrap_or(true)
+            }
+        }
+        "part" | "::part" => {
+            let Some(arg) = pseudo.argument.as_deref() else {
+                return false;
+            };
+            let parts = document
+                .get_attribute(node_id, "part")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            arg.split_whitespace()
+                .any(|wanted| parts.split_whitespace().any(|part| part == wanted))
         }
         "link" | "any-link" => element.tag_name == "a" && element.attributes.contains("href"),
         "checked" => {

@@ -2594,6 +2594,31 @@ fn test_shadow_dom_basics() {
 }
 
 #[test]
+fn test_shadow_slotchange_fires_on_assignment_change() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+    var host = document.createElement('div');
+    document.body.appendChild(host);
+    var root = host.attachShadow({ mode: 'open' });
+    var slot = document.createElement('slot');
+    slot.name = 'a';
+    root.appendChild(slot);
+    var count = 0;
+    slot.addEventListener('slotchange', function () { count++; });
+    var child = document.createElement('span');
+    child.slot = 'a';
+    host.appendChild(child);
+    setTimeout(function () {
+        child.slot = 'b';
+        setTimeout(function () {
+            document.body.innerText = 'slotchanges:' + count;
+        }, 20);
+    }, 20);
+    </script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert!(output.contains("slotchanges:1"), "{output}");
+}
+
+#[test]
 fn test_message_error_and_rejection_events() {
     let html = r#"<!DOCTYPE html><html><body><script>
   var m = new MessageEvent('message', { data: { x: 1 }, origin: 'https://example.test' });
@@ -4394,6 +4419,39 @@ fn test_indexed_db_indexes_and_cursor_query() {
         output.trim(),
         "idx:1:b,3:b|all:one,three|range:2|names:by_group,by_unique|unique:false"
     );
+}
+
+#[test]
+fn test_indexed_db_transaction_abort_rolls_back() {
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            var name = 'idb-abort-test-' + (new Date().getTime());
+            var open = indexedDB.open(name, 1);
+            open.onupgradeneeded = function () {
+                open.result.createObjectStore('items', { keyPath: 'id' });
+            };
+            open.onsuccess = function () {
+                var db = open.result;
+                var seed = db.transaction('items', 'readwrite');
+                seed.objectStore('items').put({ id: 1, value: 'old' }).onsuccess = function () {
+                    var tx = db.transaction('items', 'readwrite');
+                    var store = tx.objectStore('items');
+                    store.put({ id: 1, value: 'new' }).onsuccess = function () {
+                        tx.abort();
+                    };
+                    tx.onabort = function () {
+                        setTimeout(function () {
+                            db.transaction('items', 'readonly').objectStore('items').get(1).onsuccess = function (event) {
+                                document.getElementById('out').textContent = 'after-abort:' + event.target.result.value;
+                            };
+                        }, 5);
+                    };
+                };
+            };
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert!(output.contains("after-abort:old"), "{output}");
 }
 
 #[test]

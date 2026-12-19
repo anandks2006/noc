@@ -4943,6 +4943,9 @@ function IDBTransaction(db, names, mode) {
     this._pending = 0;
     this._completionScheduled = false;
     this._aborted = false;
+    this._snapshot = mode === 'readonly'
+        ? null
+        : JSON.parse(JSON.stringify(db._stores || {}));
 }
 IDBTransaction.prototype.addEventListener = function (type, fn) {
     type = String(type);
@@ -4974,8 +4977,13 @@ IDBTransaction.prototype.objectStore = function (name) {
     return new IDBObjectStore(this.db, String(name), this);
 };
 IDBTransaction.prototype.abort = function () {
+    if (this._aborted) return;
     this._aborted = true;
     this.error = new Error('AbortError');
+    if (this._snapshot !== null && this._snapshot !== undefined) {
+        this.db._stores = JSON.parse(JSON.stringify(this._snapshot));
+        __idb_save__(this.db);
+    }
     __idb_dispatch__(this, 'abort');
 };
 IDBTransaction.prototype.commit = function () {};
@@ -5227,12 +5235,14 @@ IDBObjectStore.prototype._request = function (fn) {
                 if (tx && tx._end) tx._end();
             } catch (e) {
                 request._fail(e);
-                if (tx && tx._end) tx._end();
+                if (tx && tx._snapshot !== null && tx._snapshot !== undefined) tx.abort();
+                else if (tx && tx._end) tx._end();
             }
         }, 0);
     } catch (e) {
         request._fail(e);
-        if (tx && tx._end) tx._end();
+        if (tx && tx._snapshot !== null && tx._snapshot !== undefined) tx.abort();
+        else if (tx && tx._end) tx._end();
     }
     return request;
 };
@@ -5387,6 +5397,7 @@ var indexedDB = {
         name = String(name);
         var request = new IDBOpenDBRequest();
         setTimeout(function () {
+            var upgradeBackup;
             try {
                 var raw = localStorage.getItem('__noc_idb__:' + name);
                 var stored = raw ? JSON.parse(raw) : null;
@@ -5397,6 +5408,7 @@ var indexedDB = {
                 }
                 var upgrade = !stored || (version && Number(version) > db.version);
                 if (upgrade) {
+                    upgradeBackup = raw;
                     var oldVersion = stored ? (stored.version || 0) : 0;
                     if (version && Number(version) > db.version) db.version = Number(version);
                     request.result = db;
@@ -5412,6 +5424,10 @@ var indexedDB = {
                 request.result = db;
                 request._succeed(db);
             } catch (e) {
+                if (upgradeBackup !== undefined) {
+                    if (upgradeBackup === null) localStorage.removeItem('__noc_idb__:' + name);
+                    else localStorage.setItem('__noc_idb__:' + name, upgradeBackup);
+                }
                 request._fail(e);
             }
         }, 0);
