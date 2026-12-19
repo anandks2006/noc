@@ -821,13 +821,39 @@ enum Combinator {
     SubsequentSibling,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AttributeOperator {
+    Exists,
+    Equals,
+    Prefix,
+    Suffix,
+    Substring,
+    Includes,
+    Dash,
+}
+
 #[derive(Clone, Debug)]
+struct AttributeSelector {
+    name: String,
+    operator: AttributeOperator,
+    value: String,
+    case_insensitive: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PseudoSelector {
+    name: String,
+    argument: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct SimpleSelector {
     universal: bool,
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    attributes: Vec<(String, Option<String>)>,
+    attributes: Vec<AttributeSelector>,
+    pseudos: Vec<PseudoSelector>,
 }
 
 #[derive(Clone, Debug)]
@@ -916,7 +942,8 @@ fn parse_selector(selector: &str) -> Result<Vec<SelectorStep>> {
 }
 
 fn parse_compound(selector: &str, start: usize) -> Result<(CompoundSelector, usize)> {
-    let mut simples = Vec::new();
+    let mut simple = SimpleSelector::default();
+    let mut has_any = false;
     let mut i = start;
     let len = selector.len();
     while i < len {
@@ -930,13 +957,8 @@ fn parse_compound(selector: &str, start: usize) -> Result<(CompoundSelector, usi
             if value.is_empty() {
                 return Err(DomError::InvalidName);
             }
-            simples.push(SimpleSelector {
-                universal: false,
-                tag: None,
-                id: Some(value),
-                classes: Vec::new(),
-                attributes: Vec::new(),
-            });
+            simple.id = Some(value);
+            has_any = true;
             i = next;
         } else if ch == '.' {
             i += 1;
@@ -944,99 +966,113 @@ fn parse_compound(selector: &str, start: usize) -> Result<(CompoundSelector, usi
             if value.is_empty() {
                 return Err(DomError::InvalidName);
             }
-            // Append to the last simple selector if possible, otherwise create universal.
-            if let Some(last) = simples.last_mut() {
-                last.classes.push(value);
-            } else {
-                simples.push(SimpleSelector {
-                    universal: false,
-                    tag: None,
-                    id: None,
-                    classes: vec![value],
-                    attributes: Vec::new(),
-                });
-            }
+            simple.classes.push(value);
+            has_any = true;
             i = next;
         } else if ch == '[' {
-            let close = selector[i..].find(']').map(|n| i + n).ok_or(DomError::InvalidName)?;
+            let close = find_matching_bracket(selector, i).ok_or(DomError::InvalidName)?;
             let content = selector[i + 1..close].trim();
-            let (name, value) = if let Some(eq) = content.find('=') {
-                (
-                    content[..eq].trim().to_string(),
-                    Some(content[eq + 1..].trim().trim_matches('"').trim_matches('\'').to_string()),
-                )
-            } else {
-                (content.to_string(), None)
-            };
-            if let Some(last) = simples.last_mut() {
-                last.attributes.push((name, value));
-            } else {
-                simples.push(SimpleSelector {
-                    universal: false,
-                    tag: None,
-                    id: None,
-                    classes: Vec::new(),
-                    attributes: vec![(name, value)],
-                });
-            }
+            simple.attributes.push(parse_attribute_selector(content));
+            has_any = true;
             i = close + 1;
         } else if ch == '*' {
             i += 1;
-            simples.push(SimpleSelector {
-                universal: true,
-                tag: None,
-                id: None,
-                classes: Vec::new(),
-                attributes: Vec::new(),
-            });
+            simple.universal = true;
+            has_any = true;
         } else if ch == ':' {
-            // Minimal pseudo-class support.
             let (pseudo, next) = parse_pseudo(selector, i)?;
-            if let Some(last) = simples.last_mut() {
-                last.attributes.push((pseudo, None));
-            } else {
-                simples.push(SimpleSelector {
-                    universal: true,
-                    tag: None,
-                    id: None,
-                    classes: Vec::new(),
-                    attributes: vec![(pseudo, None)],
-                });
-            }
+            simple.pseudos.push(pseudo);
+            has_any = true;
             i = next;
         } else {
             let (value, next) = parse_identifier(selector, i);
             if value.is_empty() {
                 return Err(DomError::InvalidName);
             }
-            if let Some(last) = simples.last_mut() {
-                if last.tag.is_none() && !last.universal && last.id.is_none() && last.classes.is_empty() && last.attributes.is_empty() {
-                    last.tag = Some(value);
-                } else {
-                    simples.push(SimpleSelector {
-                        universal: false,
-                        tag: Some(value),
-                        id: None,
-                        classes: Vec::new(),
-                        attributes: Vec::new(),
-                    });
-                }
-            } else {
-                simples.push(SimpleSelector {
-                    universal: false,
-                    tag: Some(value),
-                    id: None,
-                    classes: Vec::new(),
-                    attributes: Vec::new(),
-                });
-            }
+            simple.tag = Some(value);
+            has_any = true;
             i = next;
         }
     }
-    if simples.is_empty() {
+    if !has_any {
         return Err(DomError::InvalidName);
     }
-    Ok((CompoundSelector { simples }, i))
+    Ok((
+        CompoundSelector {
+            simples: vec![simple],
+        },
+        i,
+    ))
+}
+
+fn find_matching_bracket(selector: &str, start: usize) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut depth = 0i32;
+    for (offset, ch) in selector[start..].char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '[' => depth += 1,
+            None if ch == ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_attribute_selector(content: &str) -> AttributeSelector {
+    let mut name = content.trim().to_string();
+    let mut operator = AttributeOperator::Exists;
+    let mut value = String::new();
+    for (token, op) in [
+        ("^=", AttributeOperator::Prefix),
+        ("$=", AttributeOperator::Suffix),
+        ("*=", AttributeOperator::Substring),
+        ("~=", AttributeOperator::Includes),
+        ("|=", AttributeOperator::Dash),
+        ("=", AttributeOperator::Equals),
+    ] {
+        if let Some(pos) = content.find(token) {
+            name = content[..pos].trim().to_string();
+            value = content[pos + token.len()..].trim().to_string();
+            operator = op;
+            break;
+        }
+    }
+    let mut case_insensitive = false;
+    if operator != AttributeOperator::Exists {
+        let trimmed = value.trim_end();
+        if trimmed.len() >= 2 {
+            let last = trimmed.as_bytes()[trimmed.len() - 1];
+            if last == b'i' || last == b'I' {
+                let before = trimmed[..trimmed.len() - 1].trim_end();
+                if before.ends_with('"') || before.ends_with('\'') || !before.is_empty() {
+                    let candidate = before.trim();
+                    if candidate.ends_with('"') || candidate.ends_with('\'') || candidate.chars().all(|c| !c.is_whitespace()) {
+                        case_insensitive = true;
+                        value = before.to_string();
+                    }
+                }
+            }
+        }
+        value = value
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+    }
+    AttributeSelector {
+        name: name.to_ascii_lowercase(),
+        operator,
+        value,
+        case_insensitive,
+    }
 }
 
 fn parse_identifier(text: &str, start: usize) -> (String, usize) {
@@ -1052,35 +1088,54 @@ fn parse_identifier(text: &str, start: usize) -> (String, usize) {
     (text[start..end].to_string(), end)
 }
 
-fn parse_pseudo(text: &str, start: usize) -> Result<(String, usize)> {
-    // Return a pseudo marker stored as an attribute-like tuple.
+fn parse_pseudo(text: &str, start: usize) -> Result<(PseudoSelector, usize)> {
     let mut i = start;
     if !text[i..].starts_with(':') {
         return Err(DomError::InvalidName);
     }
     i += 1;
-    let (name, next) = parse_identifier(text, i);
-    i = next;
-    let pseudo = format!(":{}", name);
-    if i < text.len() && text.as_bytes()[i] == b'(' {
-        // Skip a balanced parenthesized argument.
-        let mut depth = 0i32;
-        while i < text.len() {
-            let ch = text[i..].chars().next().unwrap();
-            if ch == '(' {
-                depth += 1;
-            } else if ch == ')' {
-                depth -= 1;
-                i += ch.len_utf8();
-                if depth == 0 {
-                    break;
-                }
-                continue;
-            }
-            i += ch.len_utf8();
-        }
+    let mut element_pseudo = false;
+    if i < text.len() && text.as_bytes()[i] == b':' {
+        i += 1;
+        element_pseudo = true;
     }
-    Ok((pseudo, i))
+    let (name, next) = parse_identifier(text, i);
+    if name.is_empty() {
+        return Err(DomError::InvalidName);
+    }
+    i = next;
+    let mut argument = None;
+    if i < text.len() && text.as_bytes()[i] == b'(' {
+        let arg_start = i + 1;
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        let mut end = None;
+        for (offset, ch) in text[i..].char_indices() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => {}
+                None if ch == '"' || ch == '\'' => quote = Some(ch),
+                None if ch == '(' => depth += 1,
+                None if ch == ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = end.ok_or(DomError::InvalidName)?;
+        argument = Some(text[arg_start..close].trim().to_string());
+        i = close + 1;
+    }
+    let name = if element_pseudo {
+        format!("::{}", name.to_ascii_lowercase())
+    } else {
+        name.to_ascii_lowercase()
+    };
+    Ok((PseudoSelector { name, argument }, i))
 }
 
 fn collect_selector_matches(
@@ -1092,30 +1147,8 @@ fn collect_selector_matches(
     if steps.is_empty() {
         return;
     }
-    let mut current: Vec<NodeId> = all_descendants(document, root);
-    // First step is descendant-relative to root.
-    current.retain(|node| matches_compound(document, *node, &steps[0].compound));
-    for step in steps.iter().skip(1) {
-        let mut next = Vec::new();
-        for node in &current {
-            let relatives: Vec<NodeId> = match step.combinator {
-                Combinator::Descendant => all_descendants(document, *node),
-                Combinator::Child => document.children(*node).unwrap_or(&[]).to_vec(),
-                Combinator::NextSibling => document.next_sibling(*node).unwrap_or(None).into_iter().collect(),
-                Combinator::SubsequentSibling => following_siblings(document, *node),
-            };
-            for relative in relatives {
-                if matches_compound(document, relative, &step.compound)
-                    && !next.contains(&relative)
-                {
-                    next.push(relative);
-                }
-            }
-        }
-        current = next;
-    }
-    for node in current {
-        if !out.contains(&node) {
+    for node in all_descendants(document, root) {
+        if matches_steps_at(document, node, steps, steps.len() - 1) && !out.contains(&node) {
             out.push(node);
         }
     }
@@ -1141,34 +1174,120 @@ fn all_descendants(document: &Document, root: NodeId) -> Vec<NodeId> {
     out
 }
 
-fn following_siblings(document: &Document, node: NodeId) -> Vec<NodeId> {
-    let mut out = Vec::new();
-    let mut current = node;
-    while let Ok(Some(next)) = document.next_sibling(current) {
-        out.push(next);
-        current = next;
+fn matches_steps_at(
+    document: &Document,
+    node: NodeId,
+    steps: &[SelectorStep],
+    index: usize,
+) -> bool {
+    if !matches_compound(document, node, &steps[index].compound) {
+        return false;
     }
-    out
+    if index == 0 {
+        return true;
+    }
+    match steps[index].combinator {
+        Combinator::Descendant => {
+            let mut current = document.parent(node).ok().flatten();
+            while let Some(parent) = current {
+                if matches_steps_at(document, parent, steps, index - 1) {
+                    return true;
+                }
+                current = document.parent(parent).ok().flatten();
+            }
+            false
+        }
+        Combinator::Child => document
+            .parent(node)
+            .ok()
+            .flatten()
+            .map(|parent| matches_steps_at(document, parent, steps, index - 1))
+            .unwrap_or(false),
+        Combinator::NextSibling => previous_element_sibling(document, node)
+            .map(|sibling| matches_steps_at(document, sibling, steps, index - 1))
+            .unwrap_or(false),
+        Combinator::SubsequentSibling => {
+            let mut current = previous_element_sibling(document, node);
+            while let Some(sibling) = current {
+                if matches_steps_at(document, sibling, steps, index - 1) {
+                    return true;
+                }
+                current = previous_element_sibling(document, sibling);
+            }
+            false
+        }
+    }
+}
+
+fn previous_element_sibling(document: &Document, node: NodeId) -> Option<NodeId> {
+    let mut current = document.previous_sibling(node).ok().flatten();
+    while let Some(sibling) = current {
+        if document
+            .node(sibling)
+            .map(|n| n.kind().is_element())
+            .unwrap_or(false)
+        {
+            return Some(sibling);
+        }
+        current = document.previous_sibling(sibling).ok().flatten();
+    }
+    None
+}
+
+fn next_element_sibling(document: &Document, node: NodeId) -> Option<NodeId> {
+    let mut current = document.next_sibling(node).ok().flatten();
+    while let Some(sibling) = current {
+        if document
+            .node(sibling)
+            .map(|n| n.kind().is_element())
+            .unwrap_or(false)
+        {
+            return Some(sibling);
+        }
+        current = document.next_sibling(sibling).ok().flatten();
+    }
+    None
+}
+
+fn element_siblings(document: &Document, node: NodeId) -> Vec<NodeId> {
+    let Some(parent) = document.parent(node).ok().flatten() else {
+        return vec![node];
+    };
+    document
+        .children(parent)
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .filter(|child| {
+            document
+                .node(*child)
+                .map(|n| n.kind().is_element())
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 fn matches_compound(document: &Document, node: NodeId, compound: &CompoundSelector) -> bool {
-    let Ok(node) = document.node(node) else {
+    let Ok(node_ref) = document.node(node) else {
         return false;
     };
-    let NodeKind::Element(element) = node.kind() else {
+    let NodeKind::Element(element) = node_ref.kind() else {
         return false;
     };
-    compound.simples.iter().all(|simple| matches_simple(document, node, element, simple))
+    compound
+        .simples
+        .iter()
+        .all(|simple| matches_simple(document, node, element, simple))
 }
 
 fn matches_simple(
     document: &Document,
-    node: &Node,
+    node_id: NodeId,
     element: &ElementData,
     simple: &SimpleSelector,
 ) -> bool {
     if let Some(tag) = &simple.tag {
-        if element.tag_name != *tag {
+        if element.tag_name != *tag && element.tag_name != tag.to_ascii_lowercase() {
             return false;
         }
     }
@@ -1183,39 +1302,245 @@ fn matches_simple(
             return false;
         }
     }
-    for (name, value) in &simple.attributes {
-        if name.starts_with(':') {
-            // Minimal pseudo-class handling.
-            match name.as_str() {
-                ":first-child" => {
-                    if document
-                        .previous_sibling(node.id())
-                        .unwrap_or(None)
-                        .is_some()
-                    {
-                        return false;
-                    }
-                }
-                ":last-child" => {
-                    if document.next_sibling(node.id()).unwrap_or(None).is_some() {
-                        return false;
-                    }
-                }
-                ":not" => {}
-                _ => {}
+    for selector in &simple.attributes {
+        let Some(actual) = element.attributes.get(&selector.name) else {
+            return false;
+        };
+        let (actual_cmp, expected_cmp);
+        let (actual, expected) = if selector.case_insensitive {
+            actual_cmp = actual.to_ascii_lowercase();
+            expected_cmp = selector.value.to_ascii_lowercase();
+            (actual_cmp.as_str(), expected_cmp.as_str())
+        } else {
+            (actual, selector.value.as_str())
+        };
+        let matched = match selector.operator {
+            AttributeOperator::Exists => true,
+            AttributeOperator::Equals => actual == expected,
+            AttributeOperator::Prefix => actual.starts_with(expected),
+            AttributeOperator::Suffix => actual.ends_with(expected),
+            AttributeOperator::Substring => actual.contains(expected),
+            AttributeOperator::Includes => {
+                !expected.is_empty() && actual.split_whitespace().any(|part| part == expected)
             }
-            continue;
-        }
-        if !element.attributes.contains(name) {
+            AttributeOperator::Dash => actual == expected || actual.starts_with(&format!("{expected}-")),
+        };
+        if !matched {
             return false;
         }
-        if let Some(expected) = value {
-            if element.attributes.get(name) != Some(expected.as_str()) {
-                return false;
-            }
+    }
+    for pseudo in &simple.pseudos {
+        if !matches_pseudo(document, node_id, element, pseudo) {
+            return false;
         }
     }
     true
+}
+
+fn parse_nth(argument: &str) -> Option<(i32, i32)> {
+    let text = argument
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>();
+    if text == "odd" {
+        return Some((2, 1));
+    }
+    if text == "even" {
+        return Some((2, 0));
+    }
+    if let Ok(value) = text.parse::<i32>() {
+        return Some((0, value));
+    }
+    let n_pos = text.find('n')?;
+    let a_part = &text[..n_pos];
+    let a = match a_part {
+        "" | "+" => 1,
+        "-" => -1,
+        other => other.parse::<i32>().ok()?,
+    };
+    let rest = &text[n_pos + 1..];
+    let b = if rest.is_empty() {
+        0
+    } else {
+        rest.parse::<i32>().ok()?
+    };
+    Some((a, b))
+}
+
+fn nth_matches(position: i32, a: i32, b: i32) -> bool {
+    if a == 0 {
+        return position == b;
+    }
+    if a > 0 {
+        position >= b && (position - b) % a == 0
+    } else {
+        position <= b && (b - position) % (-a) == 0
+    }
+}
+
+fn selector_matches_node(document: &Document, node: NodeId, selector: &str) -> bool {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return false;
+    }
+    let Ok(steps) = parse_selector(selector) else {
+        return false;
+    };
+    if steps.is_empty() {
+        return false;
+    }
+    matches_steps_at(document, node, &steps, steps.len() - 1)
+}
+
+fn selector_list_matches_node(document: &Document, node: NodeId, selector_list: &str) -> bool {
+    split_top_level(selector_list, ',')
+        .into_iter()
+        .any(|part| selector_matches_node(document, node, part))
+}
+
+fn matches_pseudo(
+    document: &Document,
+    node_id: NodeId,
+    element: &ElementData,
+    pseudo: &PseudoSelector,
+) -> bool {
+    let name = pseudo.name.as_str();
+    let siblings = element_siblings(document, node_id);
+    let position = siblings
+        .iter()
+        .position(|id| *id == node_id)
+        .map(|idx| idx as i32 + 1)
+        .unwrap_or(0);
+    let type_siblings: Vec<NodeId> = siblings
+        .iter()
+        .copied()
+        .filter(|id| {
+            document
+                .node(*id)
+                .ok()
+                .map(|n| match n.kind() {
+                    NodeKind::Element(other) => other.tag_name == element.tag_name,
+                    _ => false,
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    let type_position = type_siblings
+        .iter()
+        .position(|id| *id == node_id)
+        .map(|idx| idx as i32 + 1)
+        .unwrap_or(0);
+    match name {
+        "first-child" => position == 1,
+        "last-child" => position == siblings.len() as i32,
+        "only-child" => siblings.len() == 1 && position == 1,
+        "nth-child" => pseudo
+            .argument
+            .as_deref()
+            .and_then(parse_nth)
+            .map(|(a, b)| nth_matches(position, a, b))
+            .unwrap_or(false),
+        "nth-last-child" => pseudo
+            .argument
+            .as_deref()
+            .and_then(parse_nth)
+            .map(|(a, b)| nth_matches(siblings.len() as i32 - position + 1, a, b))
+            .unwrap_or(false),
+        "first-of-type" => type_position == 1,
+        "last-of-type" => type_position == type_siblings.len() as i32,
+        "only-of-type" => type_siblings.len() == 1 && type_position == 1,
+        "nth-of-type" => pseudo
+            .argument
+            .as_deref()
+            .and_then(parse_nth)
+            .map(|(a, b)| nth_matches(type_position, a, b))
+            .unwrap_or(false),
+        "nth-last-of-type" => pseudo
+            .argument
+            .as_deref()
+            .and_then(parse_nth)
+            .map(|(a, b)| nth_matches(type_siblings.len() as i32 - type_position + 1, a, b))
+            .unwrap_or(false),
+        "empty" => document
+            .node(node_id)
+            .map(|node| {
+                node.children().iter().all(|child| {
+                    document
+                        .node(*child)
+                        .map(|child_node| match child_node.kind() {
+                            NodeKind::Element(_) => false,
+                            NodeKind::Text(text) => text.is_empty(),
+                            _ => true,
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false),
+        "root" => document.document_element() == Some(node_id),
+        "not" => !pseudo
+            .argument
+            .as_deref()
+            .map(|arg| selector_list_matches_node(document, node_id, arg))
+            .unwrap_or(false),
+        "is" | "where" | "matches" => pseudo
+            .argument
+            .as_deref()
+            .map(|arg| selector_list_matches_node(document, node_id, arg))
+            .unwrap_or(false),
+        "has" => {
+            let Some(arg) = pseudo.argument.as_deref() else {
+                return false;
+            };
+            let arg = arg.trim();
+            if let Some(rest) = arg.strip_prefix('>') {
+                return document
+                    .children(node_id)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|child| selector_list_matches_node(document, *child, rest));
+            }
+            if let Some(rest) = arg.strip_prefix('+') {
+                return next_element_sibling(document, node_id)
+                    .map(|sib| selector_list_matches_node(document, sib, rest))
+                    .unwrap_or(false);
+            }
+            if let Some(rest) = arg.strip_prefix('~') {
+                let mut current = next_element_sibling(document, node_id);
+                while let Some(sib) = current {
+                    if selector_list_matches_node(document, sib, rest) {
+                        return true;
+                    }
+                    current = next_element_sibling(document, sib);
+                }
+                return false;
+            }
+            all_descendants(document, node_id)
+                .into_iter()
+                .any(|descendant| selector_list_matches_node(document, descendant, arg))
+        }
+        "link" | "any-link" => element.tag_name == "a" && element.attributes.contains("href"),
+        "checked" => {
+            element.attributes.contains("checked")
+                || (element.tag_name == "option" && element.attributes.contains("selected"))
+        }
+        "disabled" => element.attributes.contains("disabled"),
+        "enabled" => {
+            matches!(
+                element.tag_name.as_str(),
+                "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+            ) && !element.attributes.contains("disabled")
+        }
+        "required" => element.attributes.contains("required"),
+        "optional" => {
+            matches!(
+                element.tag_name.as_str(),
+                "input" | "select" | "textarea"
+            ) && !element.attributes.contains("required")
+        }
+        _ => false,
+    }
 }
 
 fn normalize_tag_name(namespace: &str, tag_name: &str) -> String {

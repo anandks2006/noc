@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 52)
+Last updated: 2026-12-01 (session 53)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -41,10 +41,10 @@ engine and visual/reader modes.
 | HTML parsing / document construction | 70% | Partial | html5ever bootstrap, runtime `innerHTML` fragments, clone/import, templates, runtime script execution. JS DOM is authoritative after bootstrap. |
 | JavaScript runtime | 75% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget, dedicated classic Workers. No SharedWorker/module workers; bytecode cache blocked by rquickjs API. |
 | DOM | 70% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM. Incomplete slots/shadow-aware selectors, some IDL attributes. |
-| Rust DOM core (new) | 55% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion, handle-based bindings with events/observers/custom elements/shadow basics, innerHTML/outerHTML/style/classList/dataset/form-control compat, and interactive snapshot layer working behind `NOC_RUST_DOM=1`. Default live engine still uses the JS mock; fetch/module surface, full IDL, slots/retargeting, and layout/text parity remain. |
-| Rust CSS style engine (new) | 20% | Partial | Parser, selectors via Rust DOM, cascade/specificity, inheritance, initial values, inline styles, media queries. No full property set, layout consumption, or live-engine integration. |
+| Rust DOM core (new) | 75% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion, handle-based bindings (events, MutationObserver, custom elements, shadow basics, HTML interfaces, TreeWalker/NodeIterator, Range/Selection, attributes/relList, template content, innerHTML/outerHTML/style/classList/dataset/form controls), and interactive snapshot layer on `NOC_RUST_DOM=1`. All local tests pass under the flag; default remains the JS mock until real-site fidelity (React event bundle path) is fixed. Slots/retargeting and some IDL remain. |
+| Rust CSS style engine (new) | 55% | Partial | Parser, selector engine (combinators, attribute operators, `:is/:not/:where/:has`, nth-child variants, of-type, empty/root), cascade/specificity, inheritance, custom properties with `var()` resolution, inline styles, media queries, UA defaults for hidden/script/style/head. No full property set or flex/grid. |
 | CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
-| Shared layout engine | 10% | Partial | New Rust layout tree with block/inline text wrapping, basic box model, geometry, invalidation, and a text-line consumer. No flexbox/grid/positioning/fragmentation or live-engine integration. |
+| Shared layout engine | 45% | Partial | Rust layout tree with block/inline formatting, visibility and hidden handling, basic box model, geometry, invalidation, semantic text projection (headings/lists/tables/images/blank separators), and revision invalidation. No flexbox/grid/positioning/fragmentation; default Text Mode still uses JS snapshot rendering. |
 | Browser state | 70% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, basic IndexedDB object stores and Cache API. No service workers, bfcache, multi-tab, or full IDB schema/version semantics. |
 | Security | 55% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy. No AppContainer, namespaces, or Landlock. |
 | Resource management | 45% | Partial | Heap/time/module/request limits, worker kill, source cache. No cache eviction policy, idle worker eviction, downloads, media. |
@@ -305,6 +305,44 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - **Honest scope:** `NOC_RUST_DOM=1` is not yet a complete browser pipeline.
   Default behavior is unchanged.
 
+## Session 53 changes (Rust-DOM near-parity and shared CSS/layout upgrades)
+
+- **Local test parity under `NOC_RUST_DOM=1`: all 122 integration tests pass**
+  (plus 71 lib, 24 bin, 4 worker tests), up from 55/122. The Rust-DOM path now
+  loads the browser-runtime APIs it was missing: crypto/WebCrypto,
+  structuredClone, AbortController, console/performance, Intl, streams,
+  TextEncoder/TextDecoder, Blob/File, fetch/Headers/Request/Response,
+  WebSocket, Cache API, IndexedDB, cookies, and Workers.
+- **Bindings/DOM:** TreeWalker/NodeIterator/NodeFilter, Range/Selection,
+  template.content, live NamedNodeMap attributes (`removeAttributeNode`),
+  `relList`, Element/Node interface prototype chain (HTMLDivElement,
+  HTMLTextAreaElement, HTMLDocument, ShadowRoot, Text, Comment,
+  DocumentFragment, Window, EventTarget), `toggleAttribute`, sizing/animation
+  stubs, `append/prepend/before/after/replaceWith/replaceChildren`, more event
+  classes, DOMParser and viewport observers, MutationRecord and richer
+  childList/attribute/characterData records.
+- **CSS:** real selector matching engine (right-to-left combinators, attribute
+  operators, `:is/:not/:where/:has`, nth-child/nth-last-child/nth-of-type,
+  of-type/empty/root/link/checked/disabled/required), top-level selector-list
+  splitting, custom property inheritance with `var()`/fallbacks, UA display
+  defaults for hidden/script/style/head/title/link/template.
+- **Layout/Text projection:** visibility can be overridden by descendants,
+  hidden/script/style/head content is skipped, image alt text uses
+  `[image: alt]`/`[image]`, headings/lists/tables produce semantic markers and
+  blank separators, list indentation/numbering preserved, and inline text is
+  whitespace-collapsed. `run_pipeline_render` output matches the semantic
+  snapshot fixtures.
+- **Runtime pipeline:** Rust-DOM final innerText now matches the mock contract:
+  untouched pages use the original static visible text (including title); after
+  mutations it reads visible body text excluding script/style/template content.
+  Dynamic inline/external runtime scripts execute, and module/storage globals
+  needed by the shared runtime are present.
+- **Real-site caveat:** the ignored React TodoMVC real-site test still fails on
+  `NOC_RUST_DOM=1` (React's event bundle hits a missing/undefined property and a
+  secondary `not a function`); the Svelte run failed with a network reset.
+  Therefore the default engine remains the JS mock until real-site parity is
+  proven. This is not a default switchover.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -523,7 +561,9 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  69 lib + 24 noc bin + 122 integration + 4 worker passed
+  71 lib + 24 noc bin + 122 integration + 4 worker passed
+  NOC_RUST_DOM=1: 71 lib + 24 bin + 122 integration + 4 worker passed
+  (ignored real-site React fails under NOC_RUST_DOM=1; default mock real-site passes)
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean

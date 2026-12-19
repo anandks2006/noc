@@ -176,8 +176,8 @@ fn parse_blocks(
         let close = matching_brace(css, brace).unwrap_or(len);
         let body = &css[brace + 1..close];
         if !selector_text.is_empty() {
-            let selectors: Vec<String> = selector_text
-                .split(',')
+            let selectors: Vec<String> = split_selector_list(selector_text)
+                .into_iter()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
@@ -287,6 +287,32 @@ fn parse_media_condition(rule: &str) -> MediaCondition {
         }
     }
     condition
+}
+
+fn split_selector_list(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, ch) in text.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '(' => paren += 1,
+            None if ch == ')' => paren -= 1,
+            None if ch == '[' => bracket += 1,
+            None if ch == ']' => bracket -= 1,
+            None if ch == ',' && paren == 0 && bracket == 0 => {
+                out.push(&text[start..i]);
+                start = i + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[start..]);
+    out
 }
 
 fn parse_declarations(body: &str) -> (Vec<(String, String)>, bool) {
@@ -428,6 +454,28 @@ fn compute_node_style(
     }
 
     let mut computed = ComputedStyle::new();
+    // Custom properties inherit and are available to var() resolution.
+    let mut custom_properties: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(parent_style) = parent_style {
+        for (name, value) in parent_style.properties() {
+            if name.starts_with("--") {
+                custom_properties.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    for (name, value) in &specified_normal {
+        if name.starts_with("--") {
+            custom_properties.insert(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in &specified_important {
+        if name.starts_with("--") {
+            custom_properties.insert(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in &custom_properties {
+        computed.set(name.clone(), resolve_css_vars(value, &custom_properties, 0));
+    }
     // Inherited values.
     for property in INHERITED_PROPERTIES {
         if !specified_normal.contains_key(*property)
@@ -442,14 +490,21 @@ fn compute_node_style(
     }
     // Normal specified values.
     for (property, value) in &specified_normal {
-        computed.set(property, value);
+        if property.starts_with("--") {
+            continue;
+        }
+        computed.set(property, resolve_css_vars(value, &custom_properties, 0));
     }
     // Important values.
     for (property, value) in &specified_important {
-        computed.set(property, value);
+        if property.starts_with("--") {
+            continue;
+        }
+        computed.set(property, resolve_css_vars(value, &custom_properties, 0));
     }
     // Default display depends on the element type, matching browser UA sheets.
-    if !computed.contains("display") {
+    if !computed.contains("display") || computed.get("display") == Some("") {
+        let hidden_attr = document.has_attribute(node, "hidden").unwrap_or(false);
         let default_display = document
             .node(node)
             .ok()
@@ -457,12 +512,21 @@ fn compute_node_style(
                 crate::dom::node::NodeKind::Element(element) => Some(element.tag_name.as_str()),
                 _ => None,
             })
-            .map(|tag| match tag {
-                "div" | "p" | "html" | "body" | "section" | "article" | "main"
-                | "header" | "footer" | "nav" | "ul" | "ol" | "li" | "h1" | "h2"
-                | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" | "table"
-                | "tr" | "td" | "th" | "form" | "fieldset" | "hr" => "block",
-                _ => "inline",
+            .map(|tag| {
+                if hidden_attr {
+                    return "none";
+                }
+                match tag {
+                    "head" | "script" | "style" | "title" | "meta" | "link" | "noscript"
+                    | "template" => "none",
+                    "div" | "p" | "html" | "body" | "section" | "article" | "main"
+                    | "header" | "footer" | "nav" | "aside" | "ul" | "ol" | "li" | "h1" | "h2"
+                    | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" | "figure" | "figcaption"
+                    | "address" | "dl" | "dt" | "dd" | "details" | "summary" | "dialog"
+                    | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "form"
+                    | "fieldset" | "hr" => "block",
+                    _ => "inline",
+                }
             })
             .unwrap_or("inline");
         computed.set("display", default_display);
@@ -481,6 +545,63 @@ fn compute_node_style(
             compute_node_style(document, *child, Some(node), stylesheet, viewport, styles);
         }
     }
+}
+
+fn resolve_css_vars(value: &str, custom: &BTreeMap<String, String>, depth: u8) -> String {
+    if depth > 16 || !value.contains("var(") {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0usize;
+    while i < value.len() {
+        let Some(rel) = value[i..].find("var(") else {
+            out.push_str(&value[i..]);
+            break;
+        };
+        let start = i + rel;
+        out.push_str(&value[i..start]);
+        let inside_start = start + 4;
+        let mut paren_depth = 1i32;
+        let mut quote: Option<char> = None;
+        let mut close = None;
+        for (offset, ch) in value[inside_start..].char_indices() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => {}
+                None if ch == '"' || ch == '\'' => quote = Some(ch),
+                None if ch == '(' => paren_depth += 1,
+                None if ch == ')' => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        close = Some(inside_start + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            out.push_str(&value[start..]);
+            break;
+        };
+        let inside = &value[inside_start..close];
+        let (name, fallback) = match inside.split_once(',') {
+            Some((name, fallback)) => (name.trim(), Some(fallback.trim())),
+            None => (inside.trim(), None),
+        };
+        let mut replacement = custom
+            .get(name)
+            .map(|raw| resolve_css_vars(raw, custom, depth + 1))
+            .unwrap_or_default();
+        if replacement.is_empty() {
+            if let Some(fallback) = fallback {
+                replacement = resolve_css_vars(fallback, custom, depth + 1);
+            }
+        }
+        out.push_str(&replacement);
+        i = close + 1;
+    }
+    out
 }
 
 fn parse_inline_declarations(style: &str) -> Vec<(String, String, bool)> {

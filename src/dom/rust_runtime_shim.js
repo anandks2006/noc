@@ -7,6 +7,9 @@ var self = globalThis;
 var top = globalThis;
 var parent = globalThis;
 var frames = globalThis;
+try {
+    if (typeof Window === 'function') Object.setPrototypeOf(globalThis, Window.prototype);
+} catch (e) {}
 
 var innerWidth = 1200;
 var innerHeight = 800;
@@ -301,7 +304,9 @@ function __apply_location_url__(value) {
         __location_state__.hash = u.hash;
     } catch (e) {}
 }
+var __cors_enabled__ = false;
 function __set_location_base__(href) {
+    __cors_enabled__ = true;
     __apply_location_url__(href);
     __history_state__.entries = [];
     __history_state__.index = 0;
@@ -451,6 +456,49 @@ var navigator = {
     webdriver: false
 };
 
+var __noc_allowed_origins__ = [];
+var __noc_block_private__ = false;
+function __host_is_private__(hostname) {
+    var host = String(hostname || '').toLowerCase();
+    if (host.charAt(0) === '[' && host.charAt(host.length - 1) === ']') {
+        host = host.slice(1, -1);
+    }
+    if (host === 'localhost' || host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+    if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return true;
+    if (/^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
+    return false;
+}
+function __url_blocked_by_policy__(url) {
+    var u;
+    try { u = new URL(String(url)); } catch (e) { return true; }
+    if (__noc_block_private__ && __host_is_private__(u.hostname)) return true;
+    if (__noc_allowed_origins__.length) {
+        if (__noc_allowed_origins__.indexOf('*') !== -1) return false;
+        var origin = u.origin;
+        if (u.protocol === 'ws:') origin = 'http://' + u.host;
+        else if (u.protocol === 'wss:') origin = 'https://' + u.host;
+        if (origin === location.origin) return false;
+        return __noc_allowed_origins__.indexOf(origin) === -1;
+    }
+    return false;
+}
+function __inner_text_from_node__(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) return node.textContent || '';
+    if (node.nodeType !== 1) return '';
+    var tag = String(node.tagName || '').toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript'
+        || tag === 'template' || tag === 'head' || tag === 'title'
+        || tag === 'meta' || tag === 'link') return '';
+    var out = '';
+    var children = node.childNodes;
+    for (var i = 0; i < children.length; i++) out += __inner_text_from_node__(children[i]);
+    return out;
+}
+function __read_inner_text__() {
+    try { return __inner_text_from_node__(document.body); } catch (e) { return ''; }
+}
+
 var __noc_errors__ = [];
 function __noc_record_error__(url, message) {
     __noc_errors__.push({ url: String(url || ''), message: String(message || '') });
@@ -484,16 +532,30 @@ function requestIdleCallback(callback) {
 }
 function cancelIdleCallback(id) { clearTimeout(id); }
 
+var __performance_marks__ = [];
+var __perf_time_origin__ = null;
 var performance = {
     timeOrigin: Date.now(),
     now: function () { return typeof __perf_now__ === 'function' ? __perf_now__() : Date.now(); },
-    mark: function () { return undefined; },
-    measure: function () { return undefined; },
-    clearMarks: function () {},
+    mark: function (name, options) {
+        var entry = { name: String(name), entryType: 'mark', startTime: performance.now(), duration: 0 };
+        if (options && options.detail !== undefined) entry.detail = options.detail;
+        __performance_marks__.push(entry);
+        return entry;
+    },
+    measure: function (name, startMark, endMark) { return undefined; },
+    clearMarks: function (name) {
+        if (name === undefined) __performance_marks__ = [];
+        else __performance_marks__ = __performance_marks__.filter(function (m) { return m.name !== String(name); });
+    },
     clearMeasures: function () {},
-    getEntries: function () { return []; },
-    getEntriesByName: function () { return []; },
-    getEntriesByType: function () { return []; },
+    getEntries: function () { return __performance_marks__.slice(); },
+    getEntriesByName: function (name) {
+        return __performance_marks__.filter(function (m) { return m.name === String(name); });
+    },
+    getEntriesByType: function (type) {
+        return __performance_marks__.filter(function (m) { return m.entryType === String(type); });
+    },
     timing: {
         navigationStart: 0, unloadEventStart: 0, unloadEventEnd: 0,
         redirectStart: 0, redirectEnd: 0, fetchStart: 0,
@@ -557,6 +619,158 @@ function __make_local_storage__() {
 }
 var localStorage = __make_local_storage__();
 var sessionStorage = __make_local_storage__();
+
+// ── Cookies ────────────────────────────────────────────────────────────────
+var __cookies__ = {};
+function __cookie_get__() {
+    if (typeof __native_cookie_get__ === 'function') {
+        try { return String(__native_cookie_get__()); } catch (e) {}
+    }
+    var now = Date.now();
+    var parts = [];
+    for (var name in __cookies__) {
+        if (!Object.prototype.hasOwnProperty.call(__cookies__, name)) continue;
+        var c = __cookies__[name];
+        if (c.expiresAt !== null && c.expiresAt <= now) {
+            delete __cookies__[name];
+            continue;
+        }
+        parts.push(name + '=' + c.value);
+    }
+    return parts.join('; ');
+}
+function __cookie_set__(str) {
+    if (typeof __native_cookie_set__ === 'function') {
+        try { __native_cookie_set__(String(str)); } catch (e) {}
+    }
+    var parts = String(str).split(';');
+    var first = parts.shift() || '';
+    var eq = first.indexOf('=');
+    if (eq < 0) return;
+    var name = first.slice(0, eq).trim();
+    var value = first.slice(eq + 1).trim();
+    if (!name) return;
+    var expiresAt = null;
+    var maxAge = null;
+    for (var i = 0; i < parts.length; i++) {
+        var attr = parts[i].trim();
+        var aeq = attr.indexOf('=');
+        if (aeq < 0) continue;
+        var key = attr.slice(0, aeq).trim().toLowerCase();
+        var val = attr.slice(aeq + 1).trim();
+        if (key === 'max-age') {
+            var seconds = Number(val);
+            if (!isNaN(seconds)) maxAge = seconds;
+        } else if (key === 'expires') {
+            var when = Date.parse(val);
+            if (!isNaN(when)) expiresAt = when;
+        }
+    }
+    if (maxAge !== null) {
+        expiresAt = maxAge <= 0 ? 0 : Date.now() + maxAge * 1000;
+    }
+    if (expiresAt !== null && expiresAt <= Date.now()) {
+        delete __cookies__[name];
+        return;
+    }
+    __cookies__[name] = { value: value, expiresAt: expiresAt };
+}
+
+// ── Web Workers (page side) ────────────────────────────────────────────────
+var __workers__ = {};
+function Worker(url, options) {
+    if (!(this instanceof Worker)) return new Worker(url, options);
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    this._listeners = {};
+    this._closed = false;
+    this._id = __native_worker_create__(
+        __resolve_document_url__(String(url)),
+        !!(options && options.type === 'module')
+    );
+    __workers__[this._id] = this;
+}
+Worker.prototype.postMessage = function (value) {
+    if (this._closed) return;
+    var json;
+    try { json = JSON.stringify(value); }
+    catch (e) { throw new Error('DataCloneError: ' + e); }
+    if (json === undefined) throw new Error('DataCloneError: value is not cloneable');
+    __native_worker_post__(this._id, json);
+};
+Worker.prototype.terminate = function () {
+    if (this._closed) return;
+    this._closed = true;
+    __native_worker_terminate__(this._id);
+    delete __workers__[this._id];
+};
+function __worker_listeners__(worker, type) {
+    if (!worker._listeners[type]) worker._listeners[type] = [];
+    return worker._listeners[type];
+}
+Worker.prototype.addEventListener = function (type, fn, options) {
+    if (!fn) return;
+    type = String(type);
+    var list = __worker_listeners__(this, type);
+    for (var i = 0; i < list.length; i++) if (list[i].fn === fn) return;
+    list.push({ fn: fn, once: !!(options && options.once) });
+};
+Worker.prototype.removeEventListener = function (type, fn) {
+    type = String(type);
+    var list = __worker_listeners__(this, type);
+    for (var i = list.length - 1; i >= 0; i--) if (list[i].fn === fn) list.splice(i, 1);
+};
+Worker.prototype.dispatchEvent = function (event) {
+    if (!event || !event.type) return true;
+    event.target = this;
+    event.currentTarget = this;
+    var list = __worker_listeners__(this, event.type).slice();
+    for (var i = 0; i < list.length; i++) {
+        var entry = list[i];
+        if (entry.once) {
+            var idx = __worker_listeners__(this, event.type).indexOf(entry);
+            if (idx >= 0) __worker_listeners__(this, event.type).splice(idx, 1);
+        }
+        try { entry.fn.call(this, event); } catch (e) {}
+    }
+    return !event.defaultPrevented;
+};
+function __noc_worker_deliver__(id, json) {
+    var worker = __workers__[id];
+    if (!worker) return;
+    var data;
+    try { data = JSON.parse(json); } catch (e) { data = json; }
+    var event = { type: 'message', data: data, target: worker, currentTarget: worker };
+    worker.dispatchEvent(event);
+    if (typeof worker.onmessage === 'function') {
+        try { worker.onmessage.call(worker, event); }
+        catch (e) { if (typeof __console_log__ === 'function') __console_log__('[worker message error] ' + e); }
+    }
+}
+function __noc_worker_error__(id, message) {
+    var worker = __workers__[id];
+    if (!worker) return;
+    var event = {
+        type: 'error', message: String(message), target: worker,
+        currentTarget: worker, preventDefault: function () {}
+    };
+    worker.dispatchEvent(event);
+    if (typeof worker.onerror === 'function') {
+        try { worker.onerror.call(worker, event); }
+        catch (e) { if (typeof __console_log__ === 'function') __console_log__('[worker error handler] ' + e); }
+    }
+}
+function __noc_worker_closed__(id) {
+    var worker = __workers__[id];
+    if (!worker) return;
+    worker._closed = true;
+    var event = { type: 'close', target: worker, currentTarget: worker };
+    worker.dispatchEvent(event);
+    if (typeof worker.onclose === 'function') {
+        try { worker.onclose.call(worker, event); } catch (e) {}
+    }
+}
 
 // ── Computed style / matchMedia ────────────────────────────────────────────
 var __BLOCK_TAGS__ = {
@@ -679,6 +893,32 @@ try {
         get: function () { return window; },
         configurable: true
     });
+    Object.defineProperty(document, 'visibilityState', {
+        get: function () { return 'visible'; },
+        configurable: true
+    });
+    Object.defineProperty(document, 'hidden', {
+        get: function () { return false; },
+        configurable: true
+    });
+    if (typeof document.hasFocus !== 'function') {
+        document.hasFocus = function () { return true; };
+    }
+    Object.defineProperty(document, 'cookie', {
+        get: function () { return __cookie_get__(); },
+        set: function (value) { __cookie_set__(value); },
+        configurable: true
+    });
+    if (!document.fonts) {
+        document.fonts = {
+            status: 'loaded',
+            ready: Promise.resolve(),
+            addEventListener: function () {},
+            removeEventListener: function () {},
+            check: function () { return true; },
+            load: function () { return Promise.resolve([]); }
+        };
+    }
 } catch (e) {}
 
 // ── Module and lifecycle hooks ─────────────────────────────────────────────

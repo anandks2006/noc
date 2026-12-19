@@ -1,13 +1,13 @@
 //! Shared layout engine over the Rust DOM core.
 //!
-//! This is Phase 6 of the shared DOM/layout rewrite. It consumes a Rust
-//! `Document` and a `Stylesheet` and produces a mode-independent geometry
-//! tree. Text, visual, and reader modes are expected to consume this output
-//! rather than re-deriving text from the document.
+//! This is Phase 6/7 of the shared DOM/layout rewrite. It consumes a Rust
+//! `Document` and a `Stylesheet` and produces a mode-independent geometry tree.
+//! Text, visual, and reader modes consume this output rather than re-deriving
+//! text from the document.
 //!
-//! The first implementation is intentionally small: block and inline
-//! formatting, the basic box model, monospace text measurement, and
-//! revision-based invalidation. Flexbox, Grid, advanced positioning, and
+//! The current implementation is intentionally small: block/inline formatting,
+//! the basic box model, monospace text measurement, semantic text projection,
+//! and revision-based invalidation. Flexbox, Grid, advanced positioning, and
 //! fragmentation are later milestones.
 
 use super::css::{Stylesheet, compute_style};
@@ -35,6 +35,7 @@ impl Edges {
 #[derive(Clone, Debug)]
 pub struct LayoutNode {
     pub node: Option<NodeId>,
+    pub tag: Option<String>,
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -43,6 +44,7 @@ pub struct LayoutNode {
     pub border: Edges,
     pub padding: Edges,
     pub display: String,
+    pub visible: bool,
     pub text: Option<String>,
     pub children: Vec<LayoutNode>,
 }
@@ -51,6 +53,7 @@ impl LayoutNode {
     pub fn new(node: Option<NodeId>, display: impl Into<String>) -> Self {
         Self {
             node,
+            tag: None,
             x: 0,
             y: 0,
             width: 0,
@@ -59,6 +62,7 @@ impl LayoutNode {
             border: Edges::default(),
             padding: Edges::default(),
             display: display.into(),
+            visible: true,
             text: None,
             children: Vec::new(),
         }
@@ -80,12 +84,16 @@ impl LayoutTree {
             && self.viewport == viewport
     }
 
-    /// Flatten the layout tree into terminal lines in document order. This is a
-    /// first consumer for Text Mode; it is intentionally simple and will be
-    /// replaced by the real terminal renderer.
+    /// Flatten the layout tree into terminal lines in document order. Blocks
+    /// are separated by one empty line; list items, headings, table rows and
+    /// image alt text use the same semantic markers as Text Mode's snapshot
+    /// renderer.
     pub fn to_text_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        collect_text_lines(&self.root, &mut lines);
+        render_layout_node(&self.root, &mut lines, 0);
+        while lines.last().map(|line| line.is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
         lines
     }
 }
@@ -117,10 +125,13 @@ fn layout_node(
         let mut hidden = LayoutNode::new(Some(node_id), display);
         hidden.width = 0;
         hidden.height = 0;
+        hidden.visible = false;
         return hidden;
     }
+    let visible = style.get("visibility").unwrap_or("visible") != "hidden";
 
     let mut node = LayoutNode::new(Some(node_id), display.clone());
+    node.visible = visible;
     node.margin = parse_edges(style.get("margin"), 0);
     node.padding = parse_edges(style.get("padding"), 0);
     node.border = parse_edges(style.get("border-width"), 0);
@@ -133,76 +144,304 @@ fn layout_node(
         (available_width - node.margin.horizontal() - node.border.horizontal() - node.padding.horizontal()).max(0)
     };
 
-    // Children.
-    let children = document.children(node_id).unwrap_or(&[]).to_vec();
-    let mut inline_buffer = String::new();
-    let mut block_children = Vec::new();
-    for child_id in children {
-        let child_style = compute_style(document, stylesheet, child_id, viewport);
-        let child_display = child_style.get("display").unwrap_or("inline").to_string();
-        if child_display == "none" {
+    let Ok(node_ref) = document.node(node_id) else {
+        return node;
+    };
+    match node_ref.kind() {
+        NodeKind::Text(text) => {
+            let mut text_node = LayoutNode::new(Some(node_id), display);
+            text_node.visible = visible;
+            let normalized = collapse_whitespace(text);
+            text_node.width = normalized.chars().count().min(content_width as usize) as i32;
+            text_node.height = 1;
+            text_node.text = Some(normalized);
+            text_node
+        }
+        NodeKind::Element(element) => {
+            let tag = element.tag_name.clone();
+            node.tag = Some(tag.clone());
+            if tag == "img" {
+                if visible {
+                    let alt = document
+                        .get_attribute(node_id, "alt")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let text = image_placeholder(&alt);
+                    node.text = Some(text.clone());
+                    node.width = text.chars().count() as i32;
+                }
+                node.height = 1;
+                return node;
+            }
+            if tag == "br" {
+                if visible {
+                    node.text = Some("\n".to_string());
+                }
+                node.width = 0;
+                node.height = 1;
+                return node;
+            }
+            if tag == "tr" {
+                node.width = available_width;
+                node.height = 1;
+                if visible {
+                    let row = table_row_text(document, stylesheet, node_id, viewport);
+                    if !row.is_empty() {
+                        node.text = Some(row);
+                    }
+                }
+                return node;
+            }
+            let preformatted = tag == "pre";
+            let children = document.children(node_id).unwrap_or(&[]).to_vec();
+            let mut inline_buffer = String::new();
+            let mut block_children = Vec::new();
+            for child_id in children {
+                match document.node(child_id).map(|child| child.kind().clone()).ok() {
+                    Some(NodeKind::Text(text)) => {
+                        if visible {
+                            if preformatted {
+                                inline_buffer.push_str(&text);
+                            } else {
+                                push_collapsed_text(&mut inline_buffer, &text);
+                            }
+                        }
+                    }
+                    Some(NodeKind::Element(child_element)) => {
+                        let child_style = compute_style(document, stylesheet, child_id, viewport);
+                        let child_display = child_style.get("display").unwrap_or("inline");
+                        if child_display == "none" {
+                            continue;
+                        }
+                        if child_display == "inline" && child_element.tag_name != "tr" {
+                            collect_inline_content(
+                                document,
+                                stylesheet,
+                                child_id,
+                                viewport,
+                                &mut inline_buffer,
+                                preformatted,
+                            );
+                        } else {
+                            flush_inline_buffer(&mut inline_buffer, &mut block_children, content_width, preformatted);
+                            block_children.push(layout_node(
+                                document,
+                                stylesheet,
+                                child_id,
+                                content_width,
+                                viewport,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            flush_inline_buffer(&mut inline_buffer, &mut block_children, content_width, preformatted);
+
+            let mut cursor_y = node.padding.top + node.border.top;
+            for child in &mut block_children {
+                child.x = node.padding.left + node.border.left + child.margin.left;
+                child.y = cursor_y + child.margin.top;
+                cursor_y += child.margin.top + child.height + child.margin.bottom;
+            }
+            let content_height = if specified_height > 0 {
+                specified_height
+            } else {
+                (cursor_y + node.padding.bottom + node.border.bottom
+                    - (node.padding.top + node.border.top))
+                    .max(0)
+            };
+            node.width = if specified_width > 0 {
+                specified_width + node.padding.horizontal() + node.border.horizontal() + node.margin.horizontal()
+            } else {
+                available_width
+            };
+            node.height = (content_height + node.padding.vertical() + node.border.vertical() + node.margin.vertical()).max(1);
+            node.children = block_children;
+            node
+        }
+        _ => {
+            // Document, fragments, shadow roots and doctypes: lay out children
+            // as a transparent block container.
+            let children = document.children(node_id).unwrap_or(&[]).to_vec();
+            let mut block_children = Vec::new();
+            for child_id in children {
+                block_children.push(layout_node(
+                    document,
+                    stylesheet,
+                    child_id,
+                    content_width,
+                    viewport,
+                ));
+            }
+            let mut cursor_y = 0;
+            for child in &mut block_children {
+                child.x = child.margin.left;
+                child.y = cursor_y + child.margin.top;
+                cursor_y += child.margin.top + child.height + child.margin.bottom;
+            }
+            node.width = available_width;
+            node.height = cursor_y.max(1);
+            node.children = block_children;
+            node
+        }
+    }
+}
+
+fn flush_inline_buffer(
+    buffer: &mut String,
+    block_children: &mut Vec<LayoutNode>,
+    content_width: i32,
+    preformatted: bool,
+) {
+    if buffer.trim().is_empty() {
+        buffer.clear();
+        return;
+    }
+    let text = if preformatted {
+        buffer.trim_matches('\n').to_string()
+    } else {
+        buffer.trim().to_string()
+    };
+    buffer.clear();
+    block_children.push(layout_inline_block(&text, content_width));
+}
+
+fn collect_inline_content(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    viewport: (u32, u32),
+    buffer: &mut String,
+    preformatted: bool,
+) {
+    let Ok(node) = document.node(node_id) else {
+        return;
+    };
+    let style = compute_style(document, stylesheet, node_id, viewport);
+    if style.get("display") == Some("none") {
+        return;
+    }
+    let node_visible = style.get("visibility").unwrap_or("visible") != "hidden";
+    match node.kind() {
+        NodeKind::Text(text) => {
+            if node_visible {
+                if preformatted {
+                    buffer.push_str(text);
+                } else {
+                    push_collapsed_text(buffer, text);
+                }
+            }
+        }
+        NodeKind::Element(element) => match element.tag_name.as_str() {
+            "img" => {
+                if node_visible {
+                    let alt = document
+                        .get_attribute(node_id, "alt")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    append_inline_piece(buffer, &image_placeholder(&alt));
+                }
+            }
+            "br" => {
+                if node_visible {
+                    buffer.push('\n');
+                }
+            }
+            "script" | "style" | "template" | "noscript" => {}
+            _ => {
+                for child in node.children() {
+                    collect_inline_content(
+                        document,
+                        stylesheet,
+                        *child,
+                        viewport,
+                        buffer,
+                        preformatted,
+                    );
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+fn inline_text_of(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    node_id: NodeId,
+    viewport: (u32, u32),
+) -> String {
+    let mut buffer = String::new();
+    collect_inline_content(document, stylesheet, node_id, viewport, &mut buffer, false);
+    collapse_whitespace(&buffer)
+}
+
+fn table_row_text(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    row_id: NodeId,
+    viewport: (u32, u32),
+) -> String {
+    let mut cells = Vec::new();
+    for child in document.children(row_id).unwrap_or(&[]) {
+        let Ok(node) = document.node(*child) else {
+            continue;
+        };
+        let NodeKind::Element(element) = node.kind() else {
+            continue;
+        };
+        if element.tag_name != "td" && element.tag_name != "th" {
             continue;
         }
-        let is_inline = child_display == "inline";
-        if is_inline {
-            let text = document.text_content(child_id).unwrap_or_default();
-            if !text.is_empty() {
-                if !inline_buffer.is_empty() {
-                    inline_buffer.push(' ');
-                }
-                inline_buffer.push_str(&text);
+        let style = compute_style(document, stylesheet, *child, viewport);
+        if style.get("display") == Some("none")
+            || style.get("visibility") == Some("hidden")
+        {
+            continue;
+        }
+        let text = inline_text_of(document, stylesheet, *child, viewport);
+        if !text.is_empty() {
+            cells.push(text);
+        }
+    }
+    cells.join(" | ")
+}
+
+fn image_placeholder(alt: &str) -> String {
+    let alt = alt.trim();
+    if alt.is_empty() {
+        "[image]".to_string()
+    } else {
+        format!("[image: {alt}]")
+    }
+}
+
+fn push_collapsed_text(buffer: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !buffer.is_empty() && !buffer.ends_with(' ') && !buffer.ends_with('\n') {
+                buffer.push(' ');
             }
         } else {
-            if !inline_buffer.is_empty() {
-                block_children.push(layout_inline_block(&inline_buffer, content_width));
-                inline_buffer.clear();
-            }
-            block_children.push(layout_node(document, stylesheet, child_id, content_width, viewport));
+            buffer.push(ch);
         }
     }
-    if !inline_buffer.is_empty() {
-        block_children.push(layout_inline_block(&inline_buffer, content_width));
-    }
+}
 
-    // Position block children.
-    let mut cursor_y = node.padding.top + node.border.top;
-    for child in &mut block_children {
-        child.x = node.padding.left + node.border.left + child.margin.left;
-        child.y = cursor_y + child.margin.top;
-        cursor_y += child.margin.top + child.height + child.margin.bottom;
+fn append_inline_piece(buffer: &mut String, piece: &str) {
+    if !buffer.is_empty() && !buffer.ends_with(' ') && !buffer.ends_with('\n') {
+        buffer.push(' ');
     }
-    let content_height = if specified_height > 0 {
-        specified_height
-    } else {
-        cursor_y + node.padding.bottom + node.border.bottom
-            - (node.padding.top + node.border.top)
-    };
-    // If no children, keep at least one line for text nodes? Handled below.
+    buffer.push_str(piece);
+}
 
-    // Text nodes that are direct children and not wrapped above: if this node
-    // is itself a text node, render its content as a single text layout.
-    if let Ok(node_record) = document.node(node_id) {
-        if let NodeKind::Text(text) = node_record.kind() {
-            let mut text_node = LayoutNode::new(Some(node_id), display.clone());
-            text_node.text = Some(text.clone());
-            text_node.width = text.chars().count().min(content_width as usize) as i32;
-            text_node.height = 1;
-            // Override the whole node representation for a text leaf.
-            return text_node;
-        }
-    }
-
-    node.width = if specified_width > 0 {
-        specified_width + node.padding.horizontal() + node.border.horizontal() + node.margin.horizontal()
-    } else {
-        available_width
-    };
-    node.height = content_height + node.padding.vertical() + node.border.vertical() + node.margin.vertical();
-    if node.height < 1 {
-        node.height = 1;
-    }
-    node.children = block_children;
-    node
+fn collapse_whitespace(raw: &str) -> String {
+    let mut out = String::new();
+    push_collapsed_text(&mut out, raw);
+    out.trim().to_string()
 }
 
 fn layout_inline_block(text: &str, available_width: i32) -> LayoutNode {
@@ -221,23 +460,14 @@ fn layout_inline_block(text: &str, available_width: i32) -> LayoutNode {
         }
         current.push(ch);
     }
-    if !current.is_empty() {
+    if !current.is_empty() || lines.is_empty() {
         lines.push(current);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
     }
 
     let mut container = LayoutNode::new(None, "block");
     container.width = available_width;
     container.height = lines.len() as i32;
-    for line in lines {
-        let mut line_node = LayoutNode::new(None, "inline");
-        line_node.text = Some(line.clone());
-        line_node.width = line.chars().count() as i32;
-        line_node.height = 1;
-        container.children.push(line_node);
-    }
+    container.text = Some(lines.join("\n"));
     container
 }
 
@@ -301,15 +531,140 @@ fn parse_edges(value: Option<&str>, fallback: i32) -> Edges {
     }
 }
 
-fn collect_text_lines(node: &LayoutNode, out: &mut Vec<String>) {
+fn push_block(lines: &mut Vec<String>, text: &str) {
+    let trimmed = text.trim_matches('\n');
+    if trimmed.trim().is_empty() {
+        return;
+    }
+    if !lines.is_empty() && lines.last().map(|line| !line.is_empty()).unwrap_or(false) {
+        lines.push(String::new());
+    }
+    for line in trimmed.split('\n') {
+        lines.push(line.trim_end().to_string());
+    }
+}
+
+fn own_text(node: &LayoutNode) -> String {
     if let Some(text) = &node.text {
-        if !text.is_empty() {
-            out.push(text.clone());
+        return text.clone();
+    }
+    let mut parts = Vec::new();
+    for child in &node.children {
+        if child.tag.is_none() {
+            if let Some(text) = &child.text {
+                if !text.trim().is_empty() {
+                    parts.push(text.trim().to_string());
+                }
+            }
         }
     }
-    for child in &node.children {
-        collect_text_lines(child, out);
+    parts.join(" ")
+}
+
+fn render_list_item(
+    node: &LayoutNode,
+    ordered: bool,
+    index: usize,
+    depth: usize,
+    lines: &mut Vec<String>,
+) {
+    if node.display == "none" {
+        return;
     }
+    let marker = if ordered {
+        format!("{index}. ")
+    } else {
+        "- ".to_string()
+    };
+    let indent = "  ".repeat(depth.saturating_sub(1));
+    let prefix = format!("{indent}{marker}");
+    let text = own_text(node);
+    if !text.trim().is_empty() {
+        let continuation = " ".repeat(prefix.chars().count());
+        let mut block = String::new();
+        for (line_index, line) in text.split('\n').enumerate() {
+            if line_index > 0 {
+                block.push('\n');
+                block.push_str(&continuation);
+            }
+            if line_index == 0 {
+                block.push_str(&prefix);
+            }
+            block.push_str(line.trim_end());
+        }
+        push_block(lines, &block);
+    }
+    for child in &node.children {
+        if child.tag.is_some() {
+            render_layout_node(child, lines, depth);
+        }
+    }
+}
+
+fn render_layout_node(node: &LayoutNode, lines: &mut Vec<String>, list_depth: usize) {
+    if node.display == "none" {
+        return;
+    }
+    if let Some(tag) = node.tag.as_deref() {
+        match tag {
+            "ul" | "ol" => {
+                let ordered = tag == "ol";
+                let depth = list_depth + 1;
+                let mut index = 0usize;
+                for child in &node.children {
+                    if child.tag.as_deref() == Some("li") {
+                        index += 1;
+                        render_list_item(child, ordered, index, depth, lines);
+                    } else if child.tag.is_some() {
+                        render_layout_node(child, lines, list_depth);
+                    }
+                }
+                return;
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = tag[1..].parse::<usize>().unwrap_or(1);
+                let text = own_text(node);
+                if node.visible && !text.trim().is_empty() {
+                    let block = format!("{} {}", "#".repeat(level), text.trim());
+                    push_block(lines, &block);
+                }
+                return;
+            }
+            "tr" => {
+                if node.visible {
+                    if let Some(text) = &node.text {
+                        push_block(lines, text);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    if tag_is_leaf(node) {
+        if node.visible {
+            if let Some(text) = &node.text {
+                push_block(lines, text);
+            }
+        }
+        return;
+    }
+    for child in &node.children {
+        if child.tag.is_none() {
+            if child.visible {
+                if let Some(text) = &child.text {
+                    push_block(lines, text);
+                }
+            }
+        } else {
+            render_layout_node(child, lines, list_depth);
+        }
+    }
+}
+
+fn tag_is_leaf(node: &LayoutNode) -> bool {
+    (node.tag.is_none() && node.text.is_some())
+        || matches!(node.tag.as_deref(), Some("img") | Some("br"))
 }
 
 #[cfg(test)]
@@ -334,7 +689,6 @@ mod tests {
         let document = parse_html("<div><span class=\"gone\">hidden</span><span>visible</span></div>").expect("parse");
         let stylesheet = parse_stylesheet(".gone { display: none; }");
         let tree = layout_document(&document, &stylesheet, (40, 20));
-        eprintln!("LINES: {:?}", tree.to_text_lines());
         let lines = tree.to_text_lines();
         assert!(!lines.iter().any(|line| line.contains("hidden")));
         assert!(lines.iter().any(|line| line.contains("visible")));
@@ -361,5 +715,33 @@ mod tests {
             node.children.iter().any(walk)
         }
         assert!(walk(&tree.root));
+    }
+
+    #[test]
+    fn semantic_text_projection_has_markers_and_blank_separators() {
+        let html = "<html><body><h1>Top</h1><h2>Sub</h2><ul><li>alpha</li><li>beta<ul><li>nested</li></ul></li></ul><ol><li>first</li><li>second</li></ol><table><tr><th>Name</th><th>Age</th></tr><tr><td>Alice</td><td>42</td></tr></table></body></html>";
+        let document = parse_html(html).expect("parse");
+        let stylesheet = Stylesheet::new();
+        let tree = layout_document(&document, &stylesheet, (1200, 800));
+        let text = tree.to_text_lines().join("\n");
+        assert_eq!(
+            text,
+            "# Top\n\n## Sub\n\n- alpha\n\n- beta\n\n  - nested\n\n1. first\n\n2. second\n\nName | Age\n\nAlice | 42"
+        );
+    }
+
+    #[test]
+    fn hidden_script_style_and_visibility_are_skipped() {
+        let html = "<html><head><style>.x{color:red}</style><title>T</title></head><body><script>var hidden='no';</script><div style=\"display:none\">gone</div><div hidden>hiddenattr</div><div style=\"visibility:hidden\">invisible</div><p>Before <img alt=\"a red fox\"> after</p><p><img></p></body></html>";
+        let document = parse_html(html).expect("parse");
+        let stylesheet = Stylesheet::new();
+        let tree = layout_document(&document, &stylesheet, (1200, 800));
+        let text = tree.to_text_lines().join("\n");
+        assert!(!text.contains("hidden='no'"), "{text}");
+        assert!(!text.contains("gone"), "{text}");
+        assert!(!text.contains("hiddenattr"), "{text}");
+        assert!(!text.contains("invisible"), "{text}");
+        assert!(text.contains("[image: a red fox]"), "{text}");
+        assert!(text.contains("[image]"), "{text}");
     }
 }

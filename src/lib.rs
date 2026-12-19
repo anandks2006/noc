@@ -8250,6 +8250,37 @@ fn pending_module_count(ctx: &Ctx<'_>) -> usize {
         .unwrap_or(0)
 }
 
+fn rust_visible_inner_text(document: &crate::dom::Document, id: crate::dom::NodeId) -> String {
+    use crate::dom::node::NodeKind;
+    let Ok(node) = document.node(id) else {
+        return String::new();
+    };
+    match node.kind() {
+        NodeKind::Text(text) => text.clone(),
+        NodeKind::Element(element) => {
+            if matches!(
+                element.tag_name.as_str(),
+                "script" | "style" | "noscript" | "template" | "head" | "title" | "meta" | "link"
+            ) {
+                return String::new();
+            }
+            let mut out = String::new();
+            for child in node.children() {
+                out.push_str(&rust_visible_inner_text(document, *child));
+            }
+            out
+        }
+        NodeKind::Document | NodeKind::DocumentFragment | NodeKind::ShadowRoot(_) => {
+            let mut out = String::new();
+            for child in node.children() {
+                out.push_str(&rust_visible_inner_text(document, *child));
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
 fn execute_script_tags(
     ctx: &Ctx<'_>,
     scripts: &[ScriptTag],
@@ -8723,6 +8754,10 @@ fn run_pipeline_inner_ext(
     } else {
         None
     };
+    let rust_initial_revision = rust_doc
+        .as_ref()
+        .map(|document| document.borrow().revision())
+        .unwrap_or(0);
     // Opt-in phase profiler: `NOC_TRACE_TIMING=1` separates parsing, script
     // fetch/eval, settle, module wait, readiness, and rendering. It is
     // diagnostic only and never changes behavior.
@@ -10633,8 +10668,10 @@ WebSocket.prototype.close = function (code, reason) {
                         anyhow::anyhow!("Rust DOM binding install failed: {error}")
                     })?;
                 format!(
-                    "{}\n{}",
+                    "{}\n{}\n{}\n{}",
                     include_str!("dom/rust_runtime_shim.js"),
+                    include_str!("dom/rust_runtime_compat.js"),
+                    fetch_shim,
                     extra_js.unwrap_or("")
                 )
             } else {
@@ -10834,7 +10871,15 @@ WebSocket.prototype.close = function (code, reason) {
                     .ok()
                     .flatten()
                     .unwrap_or(root);
-                let result = document.text_content(body).unwrap_or_default();
+                // Match the mock's innerText contract: an untouched page keeps
+                // the originally collected static visible text (which includes
+                // the document title); once scripts mutate the DOM, read the
+                // visible body text excluding scripts/styles/templates.
+                let result = if document.revision() == rust_initial_revision {
+                    static_text.clone()
+                } else {
+                    rust_visible_inner_text(&document, body)
+                };
                 let stylesheet = crate::dom::parse_stylesheet(&css_text);
                 let tree = crate::dom::layout_document(&document, &stylesheet, (1200, 800));
                 let rendered = tree.to_text_lines().join("\n");

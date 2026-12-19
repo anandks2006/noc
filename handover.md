@@ -243,13 +243,15 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   handle; mutations go straight into the Rust document. Not yet wired into the
   live page pipeline.
 - **Rust-DOM pipeline (opt-in).** `NOC_RUST_DOM=1` bootstraps the Rust DOM for
-  both one-shot and interactive runs; the shared `INTERACTIVE_JS` snapshot/
-  command layer works on the bindings (all 11 interactive unit tests pass under
-  the flag). The shim now covers location/history, timers, storage, events and
-  Rust-computed style; bindings cover innerHTML/style/classList/dataset/forms/
-  selection/Mouse+Keyboard events. 55/122 integration tests pass under the
-  flag; fetch/streams/Blob/Intl/observers/TreeWalker/HTML interfaces and exact
-  text/layout parity are still missing, so the default remains the JS mock.
+  both one-shot and interactive runs. All local suites pass under the flag:
+  71 lib, 24 bin, 122 integration, 4 worker. Browser runtime compat (crypto,
+  Intl, streams, encoders, Blob/File, fetch/WebSocket/Cache/IDB) is included
+  from `src/dom/rust_runtime_compat.js` + the shared fetch shim; shim covers
+  location/history, timers, storage, cookies, Workers, events and Rust-computed
+  style. CSS has a real selector engine + custom-property/var resolution; layout
+  emits semantic text lines. The ignored React TodoMVC real-site test still
+  fails under Rust DOM (React event bundle exception), so the default remains
+  the JS mock until that gap is fixed.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.

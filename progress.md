@@ -1,6 +1,28 @@
 # NOC Spike — Progress Log
 
-## Status: Session 52 - Rust DOM interactive compatibility layer (2026-12-01)
+## Status: Session 53 - Rust-DOM local test parity + CSS/layout upgrades (2026-12-01)
+
+---
+
+## Session 53 - 2026-12-01
+
+Brought the Rust-DOM path to parity on all local tests and upgraded CSS/layout.
+
+- **Runtime parity:** included browser runtime compat (crypto, structuredClone, AbortController, console/performance, Intl, streams, TextEncoder/TextDecoder, Blob/File) plus fetch/Headers/Request/Response/WebSocket/Cache API/IndexedDB, cookies, and Workers in the Rust-DOM bootstrap.
+- **DOM:** TreeWalker/NodeIterator/NodeFilter, Range/Selection, template.content, live attributes NamedNodeMap/removeAttributeNode, relList, full interface prototype chain (HTML*Element/Document/ShadowRoot/Text/Comment/DocumentFragment/Window/EventTarget), toggleAttribute, append/prepend/before/after/replaceChildren, DOMParser, Intersection/ResizeObserver, MutationRecord + richer records, runtime dynamic script execution.
+- **CSS:** right-to-left selector engine with attribute operators, :is/:not/:where/:has, nth-child/nth-last-child/nth-of-type, of-type/empty/root/link/checked/disabled/required; top-level selector list split; custom properties + var() fallback resolution; UA display none for hidden/script/style/head/title/link/template.
+- **Layout/Text:** visibility override by descendants, semantic to_text_lines (headings, lists with indentation, table rows, image alt, blank separators), whitespace-collapsed inline text, hidden/script/style skipping.
+- **Pipeline:** final innerText matches mock contract (static visible text untouched, visible body text after mutations); runtime scripts/modules/errors aligned.
+- **Tests:** all local suites pass under NOC_RUST_DOM=1: 71 lib, 24 bin, 122 integration, 4 worker. Default suite also passes. Ignored real-site React still fails under Rust DOM (React event bundle exception); default remains JS mock.
+
+Verification:
+`text
+cargo test --offline -j 1
+  71 lib + 24 noc bin + 122 integration + 4 worker passed
+$env:NOC_RUST_DOM='1'; cargo test --offline -j 1
+  71 lib + 24 bin + 122 integration + 4 worker passed
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+`
 
 ---
 
