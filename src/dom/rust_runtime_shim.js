@@ -909,6 +909,12 @@ try {
         set: function (value) { __cookie_set__(value); },
         configurable: true
     });
+    ['oninput', 'onchange', 'onclick', 'ondblclick', 'onkeydown', 'onkeyup', 'onkeypress',
+     'onsubmit', 'onfocus', 'onblur', 'onload', 'onfocusin', 'onfocusout', 'onmousedown',
+     'onmouseup', 'onmousemove', 'onselectionchange'].forEach(function (name) {
+        if (!(name in document)) document[name] = null;
+        if (!(name in window)) window[name] = null;
+    });
     if (!document.fonts) {
         document.fonts = {
             status: 'loaded',

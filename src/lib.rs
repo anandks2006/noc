@@ -111,7 +111,15 @@ thread_local! {
 }
 
 fn rust_dom_enabled() -> bool {
-    RUST_DOM_FORCE.with(|c| c.get()) || std::env::var_os("NOC_RUST_DOM").is_some()
+    if RUST_DOM_FORCE.with(|c| c.get()) {
+        return true;
+    }
+    if let Some(value) = std::env::var_os("NOC_RUST_DOM") {
+        return value != "0";
+    }
+    // The Rust DOM is the default engine. `NOC_JS_MOCK=1` temporarily
+    // restores the legacy JS DOM while the migration cleanup lands.
+    std::env::var_os("NOC_JS_MOCK").is_none()
 }
 
 #[cfg(test)]

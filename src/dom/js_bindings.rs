@@ -429,6 +429,19 @@ pub fn install_dom_bindings_with_css(
         DocumentProto.createElement = DocumentProto.__createElement__;
         DocumentProto.createTextNode = DocumentProto.__createTextNode__;
         DocumentProto.createDocumentFragment = DocumentProto.__createDocumentFragment__;
+        DocumentProto.createElementNS = function (namespace, tag) {
+            var ns = namespace === null || namespace === undefined
+                ? 'http://www.w3.org/1999/xhtml'
+                : String(namespace);
+            return __wrap__(__rust_create_element_ns__(ns, String(tag)));
+        };
+        DocumentProto.importNode = function (node, deep) {
+            if (!node || typeof node.cloneNode !== 'function') {
+                throw new TypeError('importNode: not a Node');
+            }
+            return node.cloneNode(!!deep);
+        };
+        DocumentProto.createComment = function (text) { return __wrap__(__rust_create_comment__(String(text))); };
         DocumentProto.getElementById = DocumentProto.__getElementById__;
         DocumentProto.querySelector = DocumentProto.__querySelector__;
         DocumentProto.querySelectorAll = DocumentProto.__querySelectorAll__;
@@ -1481,6 +1494,10 @@ pub fn install_dom_bindings_with_css(
             get: function () { var p = this.parentNode; return p && p.nodeType === 1 ? p : null; },
             configurable: true
         });
+        Object.defineProperty(NodeProto, 'ownerDocument', {
+            get: function () { return this.nodeType === 9 ? null : document; },
+            configurable: true
+        });
         Object.defineProperty(ElementProto, '_tag', {
             get: function () { return __element_tag__(this); },
             configurable: true
@@ -1501,8 +1518,19 @@ pub fn install_dom_bindings_with_css(
             configurable: true
         });
 
-        NodeProto.focus = function () { __active_element__ = this; };
-        NodeProto.blur = function () { if (__active_element__ === this) __active_element__ = null; };
+        NodeProto.focus = function () {
+            var previous = __active_element__;
+            __active_element__ = this;
+            if (previous !== this) {
+                this.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+                this.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+            }
+        };
+        NodeProto.blur = function () {
+            if (__active_element__ === this) __active_element__ = null;
+            this.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+            this.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+        };
         ElementProto.click = function () {
             this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
         };
@@ -2666,10 +2694,35 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_create_element_ns__", {
+        let registry = registry.clone();
+        move |namespace: String, tag: String| -> f64 {
+            let created = registry
+                .document
+                .borrow_mut()
+                .create_element_ns(&namespace, &tag);
+            match created {
+                Ok(id) => registry.handle_for(id) as f64,
+                Err(_) => -1.0,
+            }
+        }
+    });
+
     native!("__rust_create_text__", {
         let registry = registry.clone();
         move |text: String| -> f64 {
             let created = registry.document.borrow_mut().create_text(&text);
+            match created {
+                Ok(id) => registry.handle_for(id) as f64,
+                Err(_) => -1.0,
+            }
+        }
+    });
+
+    native!("__rust_create_comment__", {
+        let registry = registry.clone();
+        move |text: String| -> f64 {
+            let created = registry.document.borrow_mut().create_comment(&text);
             match created {
                 Ok(id) => registry.handle_for(id) as f64,
                 Err(_) => -1.0,
