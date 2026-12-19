@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-19 (session 60)
+Last updated: 2026-12-19 (session 61)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -628,6 +628,17 @@ style computation, layout, text-renderer migration, visual/reader modes.
   renderer, full service-worker offline/cache lifecycle, advanced shadow CSS
   (`@import`/nested scopes), and physical e-ink transport.
 
+## Session 61 changes (PBM e-ink raster export)
+
+- Added 3x5 bitmap glyph rendering to `src/eink.rs` with `render_text_pbm` and
+  `render_eink_article_pbm` producing Netpbm P4 monochrome bitmaps for e-ink
+  interchange/device scripts; unit test verifies header dimensions and ink pixels.
+- Added `noc-spike --pbm <URL>` one-shot CLI output of a 72-column, 2x-scaled PBM
+  rendering of the rendered page; hardware-specific USB/network transfer remains
+  an external adapter.
+- **Verification:** 95 lib + 27 bin + 128 integration + 5 worker passed; clippy
+  and fmt clean.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -892,7 +903,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  94 lib + 27 noc bin + 128 integration + 5 worker passed
+  95 lib + 27 noc bin + 128 integration + 5 worker passed
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
 cargo fmt --all -- --check

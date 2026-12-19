@@ -170,6 +170,9 @@ cargo run --bin noc -- --eink reader https://example.com/
 # One-shot text output (no TUI)
 cargo run --bin noc-spike -- https://example.com/
 cargo run --bin noc-spike -- --render https://example.com/
+
+# Netpbm P4 monochrome bitmap output for e-ink tools/device adapters
+cargo run --bin noc-spike -- --pbm https://example.com/ > page.pbm
 ```
 
 `noc visual` is a terminal-cell projection, not a GUI window. It shows
