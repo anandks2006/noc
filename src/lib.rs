@@ -4913,7 +4913,8 @@ IDBDatabase.prototype.createObjectStore = function (name, options) {
         this._stores[name] = {
             keyPath: options.keyPath === undefined ? null : options.keyPath,
             autoIncrement: !!options.autoIncrement,
-            records: {}
+            records: {},
+            indexes: {}
         };
     }
     __idb_save__(this);
@@ -5038,13 +5039,181 @@ function IDBObjectStore(db, name, transaction) {
     var meta = db._stores[this.name] || { keyPath: null, autoIncrement: false, records: {} };
     this.keyPath = meta.keyPath;
     this.autoIncrement = !!meta.autoIncrement;
-    this.indexNames = [];
 }
 IDBObjectStore.prototype._meta = function () {
     if (!this.db._stores[this.name]) {
-        this.db._stores[this.name] = { keyPath: this.keyPath, autoIncrement: this.autoIncrement, records: {} };
+        this.db._stores[this.name] = { keyPath: this.keyPath, autoIncrement: this.autoIncrement, records: {}, indexes: {} };
     }
-    return this.db._stores[this.name];
+    var meta = this.db._stores[this.name];
+    if (!meta.indexes) meta.indexes = {};
+    return meta;
+};
+function __idb_extract_key__(value, keyPath) {
+    if (keyPath === null || keyPath === undefined || !value || typeof value !== 'object') return undefined;
+    if (Array.isArray(keyPath)) {
+        var out = [];
+        for (var ai = 0; ai < keyPath.length; ai++) {
+            var part = __idb_extract_key__(value, keyPath[ai]);
+            if (part === undefined) return undefined;
+            out.push(part);
+        }
+        return out;
+    }
+    var parts = String(keyPath).split('.');
+    var current = value;
+    for (var i = 0; i < parts.length; i++) {
+        if (current === null || current === undefined) return undefined;
+        current = current[parts[i]];
+    }
+    return current;
+}
+function __idb_index_entries__(storeMeta, indexMeta, query, reverse, unique) {
+    var entries = [];
+    var keys = __idb_sorted_keys__(storeMeta.records);
+    for (var i = 0; i < keys.length; i++) {
+        var primary = keys[i];
+        var value = storeMeta.records[primary];
+        var indexKey = __idb_extract_key__(value, indexMeta.keyPath);
+        if (indexKey === undefined) continue;
+        if (query !== undefined && query !== null) {
+            if (typeof query === 'object' && query.__idb_range__) {
+                if (!__idb_key_in_range__(indexKey, query)) continue;
+            } else if (__idb_compare_keys__(indexKey, query) !== 0) {
+                continue;
+            }
+        }
+        entries.push({ indexKey: indexKey, primaryKey: primary, value: value });
+    }
+    entries.sort(function (a, b) {
+        var cmp = __idb_compare_keys__(a.indexKey, b.indexKey);
+        return cmp !== 0 ? cmp : __idb_compare_keys__(a.primaryKey, b.primaryKey);
+    });
+    if (reverse) entries.reverse();
+    if (unique) {
+        var seen = {};
+        var deduped = [];
+        for (var j = 0; j < entries.length; j++) {
+            var marker = typeof entries[j].indexKey + ':' + String(entries[j].indexKey);
+            if (seen[marker]) continue;
+            seen[marker] = true;
+            deduped.push(entries[j]);
+        }
+        entries = deduped;
+    }
+    return entries;
+}
+function IDBIndex(store, name) {
+    this.objectStore = store;
+    this.name = String(name);
+    var meta = store._meta().indexes[this.name] || { keyPath: null, unique: false, multiEntry: false };
+    this.keyPath = meta.keyPath;
+    this.unique = !!meta.unique;
+    this.multiEntry = !!meta.multiEntry;
+}
+IDBIndex.prototype._meta = function () {
+    return this.objectStore._meta().indexes[this.name] || { keyPath: this.keyPath, unique: this.unique, multiEntry: this.multiEntry };
+};
+IDBIndex.prototype._request = function (fn) {
+    return this.objectStore._request(fn);
+};
+IDBIndex.prototype.get = function (key) {
+    var self = this;
+    return this._request(function () {
+        var entries = __idb_index_entries__(self.objectStore._meta(), self._meta(), key, false, false);
+        return entries.length ? __idb_clone__(entries[0].value) : undefined;
+    });
+};
+IDBIndex.prototype.getKey = function (key) {
+    var self = this;
+    return this._request(function () {
+        var entries = __idb_index_entries__(self.objectStore._meta(), self._meta(), key, false, false);
+        return entries.length ? entries[0].primaryKey : undefined;
+    });
+};
+IDBIndex.prototype.getAll = function (query) {
+    var self = this;
+    return this._request(function () {
+        var entries = __idb_index_entries__(self.objectStore._meta(), self._meta(), query, false, false);
+        return entries.map(function (entry) { return __idb_clone__(entry.value); });
+    });
+};
+IDBIndex.prototype.getAllKeys = function (query) {
+    var self = this;
+    return this._request(function () {
+        var entries = __idb_index_entries__(self.objectStore._meta(), self._meta(), query, false, false);
+        return entries.map(function (entry) { return entry.primaryKey; });
+    });
+};
+IDBIndex.prototype.count = function (query) {
+    var self = this;
+    return this._request(function () {
+        return __idb_index_entries__(self.objectStore._meta(), self._meta(), query, false, false).length;
+    });
+};
+IDBIndex.prototype.openCursor = function (query, direction) {
+    var self = this;
+    var store = this.objectStore;
+    var request = new IDBRequest();
+    var tx = store.transaction;
+    if (tx && tx._begin) tx._begin();
+    var dir = String(direction || 'next');
+    var reverse = dir === 'prev' || dir === 'prevunique';
+    var unique = dir === 'nextunique' || dir === 'prevunique';
+    var entries = null;
+    var index = 0;
+    function step() {
+        if (entries === null) {
+            entries = __idb_index_entries__(store._meta(), self._meta(), query, reverse, unique);
+        }
+        if (index >= entries.length) {
+            request._succeed(null);
+            if (tx && tx._end) tx._end();
+            return;
+        }
+        var entry = entries[index++];
+        var cursor = {
+            key: entry.indexKey,
+            primaryKey: entry.primaryKey,
+            direction: dir,
+            value: __idb_clone__(entry.value),
+            continue: function () { setTimeout(step, 0); },
+            advance: function (count) { index += Math.max(0, (Number(count) || 1) - 1); setTimeout(step, 0); },
+            delete: function () { return store.delete(entry.primaryKey); },
+            update: function (value) { return store.put(value, entry.primaryKey); }
+        };
+        request._succeed(cursor);
+    }
+    setTimeout(step, 0);
+    return request;
+};
+IDBIndex.prototype.openKeyCursor = function (query, direction) {
+    return this.openCursor(query, direction);
+};
+Object.defineProperty(IDBObjectStore.prototype, 'indexNames', {
+    configurable: true,
+    get: function () { return Object.keys(this._meta().indexes || {}); }
+});
+IDBObjectStore.prototype.createIndex = function (name, keyPath, options) {
+    name = String(name);
+    options = options || {};
+    var meta = this._meta();
+    if (meta.indexes[name]) throw new Error('ConstraintError: index already exists');
+    meta.indexes[name] = {
+        keyPath: keyPath,
+        unique: !!options.unique,
+        multiEntry: !!options.multiEntry
+    };
+    __idb_save__(this.db);
+    return new IDBIndex(this, name);
+};
+IDBObjectStore.prototype.deleteIndex = function (name) {
+    delete this._meta().indexes[String(name)];
+    __idb_save__(this.db);
+};
+IDBObjectStore.prototype.index = function (name) {
+    name = String(name);
+    if (!this._meta().indexes[name]) throw new Error('NotFoundError: index not found');
+    return new IDBIndex(this, name);
 };
 IDBObjectStore.prototype._request = function (fn) {
     var request = new IDBRequest();
@@ -5106,13 +5275,19 @@ IDBObjectStore.prototype.get = function (key) {
         return __idb_clone__(self._meta().records[String(key)]);
     });
 };
-IDBObjectStore.prototype.getAll = function () {
+IDBObjectStore.prototype.getAll = function (query) {
     var self = this;
     return this._request(function () {
         var meta = self._meta();
-        return Object.keys(meta.records).map(function (key) {
-            return __idb_clone__(meta.records[key]);
-        });
+        var keys = __idb_sorted_keys__(meta.records);
+        if (query !== undefined && query !== null) {
+            if (typeof query === 'object' && query.__idb_range__) {
+                keys = keys.filter(function (key) { return __idb_key_in_range__(key, query); });
+            } else {
+                keys = keys.filter(function (key) { return __idb_compare_keys__(key, query) === 0; });
+            }
+        }
+        return keys.map(function (key) { return __idb_clone__(meta.records[key]); });
     });
 };
 IDBObjectStore.prototype.delete = function (key) {
@@ -5129,10 +5304,15 @@ IDBObjectStore.prototype.clear = function () {
         __idb_save__(self.db);
     });
 };
-IDBObjectStore.prototype.count = function () {
+IDBObjectStore.prototype.count = function (query) {
     var self = this;
     return this._request(function () {
-        return Object.keys(self._meta().records).length;
+        var keys = Object.keys(self._meta().records);
+        if (query === undefined || query === null) return keys.length;
+        if (typeof query === 'object' && query.__idb_range__) {
+            return keys.filter(function (key) { return __idb_key_in_range__(key, query); }).length;
+        }
+        return Object.prototype.hasOwnProperty.call(self._meta().records, String(query)) ? 1 : 0;
     });
 };
 IDBObjectStore.prototype.getAllKeys = function () {
@@ -5153,18 +5333,32 @@ IDBObjectStore.prototype.openCursor = function (query, direction) {
     var request = new IDBRequest();
     var tx = this.transaction;
     if (tx && tx._begin) tx._begin();
-    var reverse = String(direction || 'next') === 'prev' || String(direction || 'next') === 'prevunique';
-    var keys = __idb_sorted_keys__(self._meta().records);
-    if (reverse) keys.reverse();
-    if (query !== undefined && query !== null) {
-        if (typeof query === 'object' && query.__idb_range__) {
-            keys = keys.filter(function (key) { return __idb_key_in_range__(key, query); });
-        } else {
-            keys = keys.filter(function (key) { return String(key) === String(query); });
-        }
-    }
+    var dir = String(direction || 'next');
+    var reverse = dir === 'prev' || dir === 'prevunique';
+    var unique = dir === 'nextunique' || dir === 'prevunique';
+    var keys = null;
     var index = 0;
     function step() {
+        if (keys === null) {
+            keys = __idb_sorted_keys__(self._meta().records);
+            if (reverse) keys.reverse();
+            if (query !== undefined && query !== null) {
+                if (typeof query === 'object' && query.__idb_range__) {
+                    keys = keys.filter(function (key) { return __idb_key_in_range__(key, query); });
+                } else {
+                    keys = keys.filter(function (key) { return __idb_compare_keys__(key, query) === 0; });
+                }
+            }
+            if (unique) {
+                var seen = {};
+                keys = keys.filter(function (key) {
+                    var marker = typeof key + ':' + String(key);
+                    if (seen[marker]) return false;
+                    seen[marker] = true;
+                    return true;
+                });
+            }
+        }
         if (index >= keys.length) {
             request._succeed(null);
             if (tx && tx._end) tx._end();
@@ -5175,7 +5369,7 @@ IDBObjectStore.prototype.openCursor = function (query, direction) {
         var cursor = {
             key: key,
             primaryKey: key,
-            direction: reverse ? 'prev' : 'next',
+            direction: dir,
             value: __idb_clone__(records[String(key)]),
             continue: function () { setTimeout(step, 0); },
             advance: function (count) { index += Math.max(0, (Number(count) || 1) - 1); setTimeout(step, 0); },

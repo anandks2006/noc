@@ -1,6 +1,16 @@
 # NOC Spike - Progress Log
 
-## Status: Session 56 - Rust text projection, slots/retargeting, flex/positioning, e-ink (2026-12-19)
+## Status: Session 57 - IDB indexes/cursors, CSS Grid subset, closed-shadow path/CSS (2026-12-19)
+
+---
+
+## Session 57 - 2026-12-19
+
+- **IndexedDB indexes/cursors:** `createIndex`/`deleteIndex`/`index`/`indexNames`, `IDBIndex` get/getKey/getAll/getAllKeys/count/openCursor/openKeyCursor, dotted/array key paths, unique filtering, range/key queries, `nextunique`/`prevunique` object-store cursors. Cursor snapshots are deferred into the queued timer step so requests see earlier `put()` operations in order; object-store `getAll`/`count` accept keys/ranges. Added an index cursor/range/unique round-trip integration test.
+- **CSS Grid subset:** `display:grid/inline-grid`, `grid-template-columns` px/`fr`/auto tracks, gap/column-gap/row-gap, row-major auto placement; geometry test for tracks and positions.
+- **Closed-shadow composedPath + shadow CSS:** `Event.composedPath` filters closed-shadow internals for outside listeners while preserving them inside; `compute_styles` traverses shadow roots with host inheritance. Added closed-shadow path test and shadow/slot text+style projection test.
+- **Verification:** 87 lib + 27 bin + 125 integration + 5 worker pass; clippy and `cargo fmt --all -- --check` clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open:** service workers, bfcache/multi-tab, OS AppContainer/Landlock confinement, graphical Servo/pixel Visual mode, advanced CSS Grid, full IDB transaction/upgrade rollback, shadow CSS scoping/`::part`, hardware e-ink transport.
 
 ---
 

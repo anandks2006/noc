@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-19 (session 56)
+Last updated: 2026-12-19 (session 57)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -49,12 +49,12 @@ reloading the page.
 | Networking | 80% | Partial | HTTP(S), redirects, CORS, cookies, SameSite approximation, abort, WebSocket, on-disk HTTP cache with validators, browser-style document navigation headers, and gzip/deflate/brotli decoding for blocking loads and async `fetch()` streams. Gzip/brotli and zlib/raw-deflate decode incrementally; multi-coding headers buffer until EOF. Streaming chunks use an incremental UTF-8 decoder so split code points survive. No download manager. |
 | HTML parsing / document construction | 74% | Partial | html5ever conversion into the Rust DOM, runtime `innerHTML` fragments (including ShadowRoot/DocumentFragment), clone/import, templates, runtime script execution. The Rust document is authoritative after bootstrap. |
 | JavaScript runtime | 75% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget, dedicated classic Workers. No SharedWorker/module workers; bytecode cache blocked by rquickjs API. |
-| DOM | 79% | Partial | Data-only Rust-backed nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, composedPath in target-first order, custom elements, Shadow DOM slots/assignedNodes/assignedElements/getRootNode(composed), event retargeting, live form-control value/checked state synced to Rust. Some IDL attributes and shadow-aware selector/style edge cases remain. |
-| Rust DOM core | 91% | Partial | Sole live DOM engine (mock removed): arena/generational ids, tree ops, attributes, text, clone/import/adopt, revision, limits, html5ever conversion, handle-based bindings (events, MutationObserver, custom elements, slots/shadow basics, HTML interfaces, TreeWalker/NodeIterator, Range/Selection, attributes/relList, template content, HTML parsing, form controls, link resource load events), live form property state, stable interactive control registry, and compatibility APIs used by React/Claude/ChatGPT. Full closed-shadow composedPath filtering and some IDL/live-collection semantics remain. |
-| Rust CSS style engine (new) | 60% | Partial | Parser, selector engine (combinators, attribute operators, `:is/:not/:where/:has`, nth-child variants, of-type, empty/root), cascade/specificity, inheritance, custom properties with `var()` resolution, inline styles, media queries, UA defaults for hidden/script/style/head, basic color/background/font-weight/text-align/text-decoration exposure to layout. No full property set or CSS Grid. |
-| CSS | 40% | Partial | Rust CSS engine drives `LayoutTree` and projections (display flex/inline-flex, gap/column-gap/row-gap, position relative/absolute/fixed with offsets); a JS `getComputedStyle` subset remains for page compatibility. No CSS Grid, full box-model semantics, pseudo-element painting, or dynamic `:hover`/`:focus`. |
-| Shared layout engine | 70% | Partial | Rust layout tree with block/inline flow, flex row/column (+reverse/gap), relative/absolute/fixed offsets, visibility and hidden handling, box model/geometry, invalidation, semantic text projection with control placeholders/markers, live form values, shadow/slot flattened children, terminal-cell Visual painting, and Rust Reader extraction over the shared Rust DOM/CSS. No CSS Grid, full positioning/fragmentation, or pixel painting. |
-| Browser state | 70% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, basic IndexedDB object stores and Cache API, dedicated classic Workers. No service workers, bfcache, multi-tab, or full IDB schema/index/cursor semantics. |
+| DOM | 81% | Partial | Data-only Rust-backed nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, target-first composedPath with closed-shadow filtering, custom elements, Shadow DOM slots/assignedNodes/assignedElements/getRootNode(composed), event retargeting, shadow-aware style traversal, live form-control value/checked state synced to Rust. Some IDL attributes and live-collection semantics remain. |
+| Rust DOM core | 92% | Partial | Sole live DOM engine (mock removed): arena/generational ids, tree ops, attributes, text, clone/import/adopt, revision, limits, html5ever conversion, handle-based bindings (events, MutationObserver, custom elements, slots/shadow basics, HTML interfaces, TreeWalker/NodeIterator, Range/Selection, attributes/relList, template content, HTML parsing, form controls, link resource load events), live form property state, stable interactive control registry, and compatibility APIs used by React/Claude/ChatGPT. Some IDL/live-collection and shadow CSS scoping details remain. |
+| Rust CSS style engine (new) | 62% | Partial | Parser, selector engine (combinators, attribute operators, `:is/:not/:where/:has`, nth-child variants, of-type, empty/root), cascade/specificity, inheritance, custom properties with `var()` resolution, inline styles, media queries, UA defaults for hidden/script/style/head, basic color/background/font-weight/text-align/text-decoration exposure to layout, and style computation for shadow-root trees with host inheritance. No full property set or full CSS Grid semantics. |
+| CSS | 45% | Partial | Rust CSS engine drives `LayoutTree` and projections (display flex/inline-flex, grid/inline-grid with px/fr/auto columns and gaps, position relative/absolute/fixed with offsets); a JS `getComputedStyle` subset remains for page compatibility. No CSS grid areas/spans/repeat/minmax, full box-model semantics, pseudo-element painting, or dynamic `:hover`/`:focus`. |
+| Shared layout engine | 74% | Partial | Rust layout tree with block/inline flow, flex row/column (+reverse/gap), basic grid tracks (px/fr/auto) and gaps, relative/absolute/fixed offsets, visibility and hidden handling, box model/geometry, invalidation, semantic text projection with control placeholders/markers, live form values, shadow/slot flattened children, terminal-cell Visual painting, and Rust Reader extraction over the shared Rust DOM/CSS. No advanced CSS Grid, full positioning/fragmentation, or pixel painting. |
+| Browser state | 73% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, IndexedDB object stores with indexes/cursors/range queries/unique/autoIncrement basics and Cache API, dedicated classic Workers. No service workers, bfcache, multi-tab, or full IDB transaction/upgrade rollback semantics. |
 | Security | 55% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy. No AppContainer, namespaces, or Landlock. |
 | Resource management | 46% | Partial | Heap/time/module/request limits, worker kill, source cache, visual projection row cap, project/session limits. No cache eviction policy, idle worker eviction, downloads, media. |
 | Text mode | 88% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown, and in-place switching to Visual/Reader over the same page worker; Rust `text.rs` produces Text lines/control markers from the shared DOM/CSS/registry; JS only scans controls and supplies metadata. Live unauthenticated ChatGPT homepage and Claude login form pass ignored baselines. |
@@ -517,6 +517,35 @@ style computation, layout, text-renderer migration, visual/reader modes.
   full shadow-aware CSS selectors are approximate; Reader/e-ink has no hardware
   device transport.
 
+## Session 57 changes (IDB indexes/cursors, CSS Grid subset, closed-shadow CSS/path)
+
+- **IndexedDB indexes and cursor queries.** The JS shim now implements
+  `createIndex`/`deleteIndex`/`index`/`indexNames`, `IDBIndex` (`get`,
+  `getKey`, `getAll`, `getAllKeys`, `count`, `openCursor`, `openKeyCursor`),
+  dotted/array key paths, unique filtering, index range/key queries, and
+  `nextunique`/`prevunique` object-store cursors. Cursor snapshots are computed
+  inside the queued timer step so requests created after `put()` see the
+  committed records in order. Object-store `getAll`/`count` now accept keys/ranges.
+  Tested with an index cursor/range/unique round-trip.
+- **CSS Grid subset.** `LayoutTree` supports `display:grid/inline-grid`,
+  `grid-template-columns` with px/`fr`/auto tracks, `gap`/`column-gap`/`row-gap`,
+  and row-major auto placement; tests assert track widths and row/column positions.
+- **Closed-shadow composedPath and shadow style traversal.** `Event.composedPath`
+  filters nodes inside a closed shadow root when observed from outside it while
+  preserving them for listeners inside. `compute_styles` now computes rules for
+  shadow-root trees with the host as inheritance parent; Text/Layout already
+  consume flattened shadow/slot children. Added tests for closed-shadow path
+  filtering and shadow/slot text + style projection.
+- **Verification (this session):**
+  `cargo test --offline -j 1` — 87 lib + 27 bin + 125 integration + 5 worker
+  passed; clippy and `cargo fmt --all -- --check` clean; ignored React/Svelte
+  TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open (honest).** Service workers, bfcache/multi-tab session state,
+  AppContainer/Landlock confinement, graphical Servo/pixel Visual mode, advanced
+  CSS Grid (areas/spans/repeat/minmax), full IDB transaction/upgrade rollback
+  and schema-version semantics, full shadow CSS scoping/`::part`, and physical
+  e-ink transport remain unimplemented.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -624,9 +653,10 @@ Implemented:
 - Node/Element/Text/Comment/DocumentFragment/Document, attributes/classList/
   dataset/style, clone/import/adopt, templates, tree traversal, limits.
 - Capture/target/bubble event dispatch with `eventPhase` and target-first
-  `composedPath()`, MutationObserver, TreeWalker/NodeIterator, Range/Selection
-  subset, custom elements lifecycle, Shadow DOM slots/getRootNode(composed)/
-  event retargeting, reflected URL/string/boolean attributes, DOMParser,
+  `composedPath()` with closed-shadow filtering, MutationObserver,
+  TreeWalker/NodeIterator, Range/Selection subset, custom elements lifecycle,
+  Shadow DOM slots/getRootNode(composed)/event retargeting/shadow-root style
+  traversal, reflected URL/string/boolean attributes, DOMParser,
   Intersection/ResizeObserver.
 - Form-control properties (`value`/`checked`/`selectedIndex`) with live Rust
   state for projections, form submission, stable Rust control registry/
@@ -634,8 +664,8 @@ Implemented:
 
 Partial / missing:
 
-- Closed-shadow `composedPath()` filtering, shadow-aware selectors/style
-  isolation, slotchange lifecycle details, and constructable stylesheets.
+- Full shadow CSS scoping/`::part`/`:host`, slotchange lifecycle details, and
+  constructable stylesheets.
 - Some IDL attributes and live HTMLCollection semantics remain approximate.
 - `compareDocumentPosition`/`normalize`/`outerHTML` edge cases need audit.
 
@@ -657,16 +687,20 @@ Implemented:
   `!important`, `var()` resolution, media queries, UA hidden defaults, and
   basic color/background/font-weight/text-align/text-decoration for layout and
   projections.
-- Layout consumes display flex/inline-flex, gap/column-gap/row-gap,
-  flex-direction (row/column and reverse), and position relative/sticky/
-  absolute/fixed with left/top/right/bottom offsets.
+- Layout consumes display flex/inline-flex, grid/inline-grid with px/`fr`/auto
+  `grid-template-columns`, gap/column-gap/row-gap, flex-direction (row/column
+  and reverse), and position relative/sticky/absolute/fixed with
+  left/top/right/bottom offsets.
+- Shadow-root trees get rule matching and style computation with the host as
+  inheritance parent.
 - A JS `getComputedStyle` subset remains for page compatibility.
 
 Missing:
 
-- Full box-model/layout property coverage, CSS Grid, full flex wrapping/align/
-  justify semantics, fragmentation, pseudo-element painting, dynamic
-  `:hover`/`:focus` fidelity, and full CSSOM beyond the compatibility surface.
+- Full box-model/layout property coverage, advanced CSS Grid
+  (areas/spans/repeat/minmax), full flex wrapping/align/justify semantics,
+  fragmentation, pseudo-element painting, dynamic `:hover`/`:focus` fidelity,
+  shadow CSS scoping/`::part`, and full CSSOM beyond the compatibility surface.
 
 Tests: `test_css_specificity_combinators_nth_and_custom_properties`,
 `test_css_selector_depth_is_and_not_and_siblings`, Rust CSS unit tests, live
@@ -674,32 +708,35 @@ class/style re-render, visual projection color/modifier tests.
 
 ## Subsystem F - Shared layout engine
 
-Status: **Partial (70%)**.
+Status: **Partial (74%)**.
 
 `src/dom/layout.rs` builds a mode-independent Rust `LayoutTree` from the shared
 Rust DOM and CSS stylesheet: block/inline flow, flex row/column with gaps and
-reverse order, relative/absolute/fixed offsets, basic box model/geometry,
-visibility/hidden skipping, flattened shadow/slot children, revision-based
-invalidation, semantic text projection (headings/lists/tables/image alt/blank
-separators/form-control placeholders with stable markers), and live form values.
-`src/dom/text.rs` produces Text-mode lines and control lines directly from the
-shared DOM/CSS/registry. `src/dom/projection.rs` paints the same tree into a
-bounded terminal-cell `VisualProjection` with wide-cell tracks, colors,
-backgrounds, borders, text and controls. `src/dom/reader.rs` extracts a clean
-article view from the same document/CSS with positive/negative content hints.
-CSS Grid, full positioning/fragmentation, pixel painting, and complete
-wide-cell/emoji grapheme layout are not implemented.
+reverse order, basic CSS Grid row-major tracks (px/`fr`/auto) with gaps,
+relative/absolute/fixed offsets, basic box model/geometry, visibility/hidden
+skipping, flattened shadow/slot children, revision-based invalidation, semantic
+text projection (headings/lists/tables/image alt/blank separators/form-control
+placeholders with stable markers), and live form values. `src/dom/text.rs`
+produces Text-mode lines and control lines directly from the shared
+DOM/CSS/registry. `src/dom/projection.rs` paints the same tree into a bounded
+terminal-cell `VisualProjection` with wide-cell tracks, colors, backgrounds,
+borders, text and controls. `src/dom/reader.rs` extracts a clean article view
+from the same document/CSS with positive/negative content hints. Advanced CSS
+Grid (areas/spans/repeat/minmax), full positioning/fragmentation, pixel
+painting, and complete wide-cell/emoji grapheme layout are not implemented.
 
 ## Subsystem G — Browser state
 
 Implemented: URL/navigation, same-document hash/history, pushState/replaceState/
 back/forward, cookies, origin-scoped localStorage with quotas, sessionStorage,
 profile persistence for cookies/localStorage, on-disk HTTP cache, worker
-lifecycle, Cache API basics, IndexedDB object-store basics, page teardown, and
-one page-worker session shared across Text/Visual/Reader projections.
+lifecycle, Cache API basics, IndexedDB object stores with indexes, cursors,
+key ranges, unique filtering, autoIncrement basics and persisted metadata,
+page teardown, and one page-worker session shared across Text/Visual/Reader
+projections.
 
 Missing: service workers, bfcache, multi-page/tab model, idle eviction, full
-IndexedDB schema/index/cursor semantics, download manager.
+IndexedDB transaction/upgrade rollback semantics, download manager.
 
 ## Subsystem H — Security
 
@@ -773,7 +810,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  84 lib + 27 noc bin + 124 integration + 5 worker passed
+  87 lib + 27 noc bin + 125 integration + 5 worker passed
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
 cargo fmt --all -- --check
@@ -806,8 +843,9 @@ environment; the CI workflow is the intended Linux check.
 4. **Large engine files.** The pipeline/runtime bridge and runtime shims remain
    large and hard to review.
 5. **CSS/layout coverage is partial.** Block/inline, flex row/column with gaps,
-   and basic relative/absolute/fixed positioning work; CSS Grid, flex wrapping/
-   align/justify fidelity, fragmentation and pixel painting are missing.
+   basic px/`fr`/auto grid tracks, and basic positioning work; advanced CSS
+   Grid, flex wrapping/align/justify fidelity, shadow CSS scoping/
+   fragmentation and pixel painting are missing.
 6. **Streaming buffer policy.** Gzip/brotli/zlib/raw-deflate decode
    incrementally with UTF-8 buffering; multi-coding headers still buffer until
    EOF.
@@ -816,8 +854,8 @@ environment; the CI workflow is the intended Linux check.
 8. **No AppContainer/namespaces/Landlock.** Process boundary is strong crash
    containment, not a complete sandbox.
 9. **Browser state gaps.** Service workers, bfcache/multi-tab, and full
-   IndexedDB index/cursor/schema semantics remain unimplemented. Closed-shadow
-   `composedPath()` filtering and full shadow-aware CSS selectors are partial.
+   IndexedDB transaction/upgrade rollback semantics remain unimplemented.
+   Shadow CSS scoping/`::part` and full shadow-aware selectors are partial.
 
 ## Recommended next milestones
 
@@ -826,14 +864,15 @@ environment; the CI workflow is the intended Linux check.
    only executes commands/events.
 2. **Graphical Visual mode ADR/implementation.** Choose and document a minimal
    GUI/Servo dependency if pixel rendering is required; keep terminal-cell
-   Visual as the lightweight default. Add CSS Grid/flex alignment and image boxes.
+   Visual as the lightweight default. Add advanced CSS Grid/flex alignment and
+   image boxes.
 3. **Reader/e-ink follow-up.** Validate extraction on real articles, add
    theme/refresh controls, and treat hardware e-ink transport as a separate
    device layer.
-4. **Remaining browser compatibility gaps.** Closed-shadow composedPath and
-   shadow-aware CSS, live collections/IDL, and live-site-driven fixes.
-5. **Browser state projects.** IndexedDB indexes/cursors/schema upgrades,
-   service workers, and bfcache as concrete app failures require.
+4. **Remaining browser compatibility gaps.** Shadow CSS scoping/`::part`, live
+   collections/IDL, and live-site-driven fixes.
+5. **Browser state projects.** Full IDB transaction/upgrade rollback, service
+   workers, and bfcache as concrete app failures require.
 6. **Security confinement** next layer (AppContainer/Landlock) and reproducible
    cross-platform sandbox tests.
 7. **Benchmark harness** for startup/idle/load/CPU/teardown across modes.

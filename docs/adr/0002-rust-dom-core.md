@@ -82,11 +82,14 @@ glyphs and control-marker clicks map back to shared controls; Reader has
 content-hint pruning and an e-ink 72-column profile; streaming fetch decodes
 UTF-8 incrementally and deflate incrementally.
 
-Remaining convergence gaps: JS still supplies `ElementInfo` metadata (options,
-labels, selected index), full control metadata could move to Rust; CSS Grid,
-full flex align/justify/wrap, closed-shadow `composedPath` filtering, graphical
-pixel rendering, browser-state projects (service workers/bfcache/IndexedDB
-indexes), and OS confinement remain follow-up work.
+**Session 57 update:** closed-shadow `composedPath()` filtering and shadow-root
+style computation (with host inheritance) are implemented; CSS Grid basic
+px/`fr`/auto tracks + gaps and row-major auto placement landed; IndexedDB now
+has indexes/cursors/range and unique queries. Remaining convergence gaps: JS
+still supplies `ElementInfo` metadata, advanced CSS Grid/flex semantics, shadow
+CSS scoping/`::part`, graphical pixel rendering, browser-state projects
+(service workers/bfcache/full IDB transaction semantics), and OS confinement
+remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently

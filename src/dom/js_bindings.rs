@@ -520,7 +520,23 @@ pub fn install_dom_bindings_with_css(
             if (this.cancelable) this.defaultPrevented = true;
         };
         Event.prototype.composedPath = function () {
-            return (this._path || []).slice().reverse();
+            var full = (this._fullPath || this._path || []).slice().reverse();
+            var current = this.currentTarget;
+            var currentClosed = -1;
+            if (current && current.__handle__ !== undefined && typeof __rust_closed_shadow_ancestor__ === 'function') {
+                currentClosed = __rust_closed_shadow_ancestor__(current.__handle__);
+            }
+            var visible = [];
+            for (var i = 0; i < full.length; i++) {
+                var node = full[i];
+                var closed = -1;
+                if (node && node.__handle__ !== undefined && typeof __rust_closed_shadow_ancestor__ === 'function') {
+                    closed = __rust_closed_shadow_ancestor__(node.__handle__);
+                }
+                if (closed >= 0 && closed !== currentClosed) continue;
+                visible.push(node);
+            }
+            return visible;
         };
         Event.prototype.stopPropagation = function () { this._stop = true; };
         Event.prototype.stopImmediatePropagation = function () {
@@ -584,6 +600,7 @@ pub fn install_dom_bindings_with_css(
             var path = [];
             for (var i = 0; i < pathHandles.length; i++) path.push(__wrap__(pathHandles[i]));
             event._path = path.slice();
+            event._fullPath = path.slice();
             var targetHandle = this.__handle__;
             function setTargetFor(current) {
                 var handle = __rust_retarget__(targetHandle, current.__handle__);
@@ -3382,6 +3399,21 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_closed_shadow_ancestor__", {
+        let registry = registry.clone();
+        move |handle: f64| -> f64 {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return -1.0;
+            };
+            registry
+                .document
+                .borrow()
+                .closed_shadow_root_ancestor(id)
+                .map(|root| registry.handle_for(root) as f64)
+                .unwrap_or(-1.0)
+        }
+    });
+
     native!("__rust_retarget__", {
         let registry = registry.clone();
         move |target: f64, current: f64| -> f64 {
@@ -4061,6 +4093,42 @@ mod tests {
                     result,
                     "slot=true|named=true|default=true|empty=true|fallback=true|rootTarget=true|hostTarget=true|docTarget=true|pathHasHost=true|nonComposed=true|closed=true/true"
                 );
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_closed_shadow_composed_path_filters_internals() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(&ctx, "<html><body></body></html>")
+                    .expect("install html");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        const host = document.createElement('div');
+                        document.body.appendChild(host);
+                        const root = host.attachShadow({ mode: 'closed' });
+                        const inner = document.createElement('button');
+                        root.appendChild(inner);
+                        const outside = [];
+                        const inside = [];
+                        document.addEventListener('z', function (e) {
+                            outside.push(e.composedPath().indexOf(inner) === -1);
+                            outside.push(e.composedPath().indexOf(host) >= 0);
+                        });
+                        root.addEventListener('z', function (e) {
+                            inside.push(e.composedPath().indexOf(inner) >= 0);
+                        });
+                        inner.dispatchEvent(new Event('z', { bubbles: true, composed: true }));
+                        outside.join(',') + '|' + inside.join(',');
+                        "#,
+                    )
+                    .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)));
+                assert_eq!(result, "true,true|true");
                 Ok::<(), rquickjs::Error>(())
             })
             .expect("context");

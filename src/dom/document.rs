@@ -900,6 +900,36 @@ impl Document {
         self.shadow_roots.get(&host).copied()
     }
 
+    /// All `(host, shadow_root)` pairs currently attached to elements.
+    pub fn shadow_root_pairs(&self) -> Vec<(NodeId, NodeId)> {
+        let mut pairs: Vec<(NodeId, NodeId)> = self
+            .shadow_roots
+            .iter()
+            .map(|(host, root)| (*host, *root))
+            .collect();
+        pairs.sort_by_key(|(_, root)| (root.index(), root.generation()));
+        pairs
+    }
+
+    /// Nearest closed shadow root containing `node`, crossing nested shadow
+    /// boundaries through hosts.
+    pub fn closed_shadow_root_ancestor(&self, node: NodeId) -> Option<NodeId> {
+        let mut current = node;
+        for _ in 0..1_000 {
+            let root = self.tree_root(current).ok()?;
+            match self.node(root).ok()?.kind() {
+                NodeKind::ShadowRoot(shadow) => {
+                    if shadow.mode == ShadowRootMode::Closed {
+                        return Some(root);
+                    }
+                    current = shadow.host?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Parent in the composed (shadow-crossing) tree, used for event paths.
     pub fn composed_parent(&self, id: NodeId) -> Result<Option<NodeId>> {
         match self.node(id)?.kind() {

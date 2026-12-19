@@ -717,6 +717,42 @@ mod tests {
     }
 
     #[test]
+    fn text_projection_renders_shadow_dom_and_slots() {
+        use crate::dom::node::ShadowRootMode;
+        let mut document =
+            parse_html("<html><body><div id='host'></div></body></html>").expect("parse");
+        let host = document
+            .query_selector(document.root(), "#host")
+            .unwrap()
+            .unwrap();
+        let root = document
+            .create_shadow_root(host, ShadowRootMode::Open)
+            .unwrap();
+        let slot = document.create_element("slot").unwrap();
+        let span = document.create_element("span").unwrap();
+        document.set_text_content(span, "shadow-text").unwrap();
+        let light = document.create_element("b").unwrap();
+        document.set_text_content(light, "light-text").unwrap();
+        document.append_child(root, slot).unwrap();
+        document.append_child(root, span).unwrap();
+        document.append_child(host, light).unwrap();
+        let stylesheet = parse_stylesheet("span { color: #123456; }");
+        let projection = project_text(&document, &stylesheet, (1200, 800));
+        assert!(
+            projection.text.contains("light-text"),
+            "{}",
+            projection.text
+        );
+        assert!(
+            projection.text.contains("shadow-text"),
+            "{}",
+            projection.text
+        );
+        let computed = crate::dom::compute_style(&document, &stylesheet, span, (1200, 800));
+        assert_eq!(computed.get("color"), Some("#123456"));
+    }
+
+    #[test]
     fn text_projection_shows_live_form_values() {
         let html = "<html><body><input id='q' value='initial'><input id='c' type='checkbox'></body></html>";
         let mut document = parse_html(html).expect("parse");

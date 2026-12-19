@@ -264,6 +264,7 @@ fn layout_node(
             let preformatted = tag == "pre";
             let children = document.flattened_children(node_id).unwrap_or_default();
             let is_flex = matches!(display.as_str(), "flex" | "inline-flex");
+            let is_grid = matches!(display.as_str(), "grid" | "inline-grid");
             let mut block_children = Vec::new();
             let content_x = node.padding.left + node.border.left;
             let content_y = node.padding.top + node.border.top;
@@ -363,6 +364,86 @@ fn layout_node(
                     }
                     content_height = (cursor_y - row_gap - content_y).max(1);
                 }
+            } else if is_grid {
+                let column_gap = parse_gap(style.get("gap"), style.get("column-gap"));
+                let row_gap = parse_gap(style.get("gap"), style.get("row-gap"));
+                let tracks = parse_grid_tracks(
+                    style.get("grid-template-columns"),
+                    content_width,
+                    column_gap,
+                );
+                let cols = tracks.len().max(1);
+                let mut child_ids = Vec::new();
+                for child_id in children {
+                    match document
+                        .node(child_id)
+                        .map(|child| child.kind().clone())
+                        .ok()
+                    {
+                        Some(NodeKind::Text(text)) => {
+                            if !visible || text.trim().is_empty() {
+                                continue;
+                            }
+                            child_ids.push(child_id);
+                        }
+                        Some(NodeKind::Element(_)) => {
+                            let child_style =
+                                compute_style(document, stylesheet, child_id, viewport);
+                            if child_style.get("display") == Some("none") {
+                                continue;
+                            }
+                            child_ids.push(child_id);
+                        }
+                        _ => {}
+                    }
+                }
+                let row_count = child_ids.len().div_ceil(cols);
+                for (index, child_id) in child_ids.into_iter().enumerate() {
+                    let track_width = tracks.get(index % cols).copied().unwrap_or(content_width);
+                    block_children.push(layout_node(
+                        document,
+                        stylesheet,
+                        child_id,
+                        track_width,
+                        viewport,
+                    ));
+                }
+                let mut row_heights = vec![0i32; row_count];
+                for (index, child) in block_children.iter().enumerate() {
+                    if matches!(child.position.as_str(), "absolute" | "fixed") {
+                        continue;
+                    }
+                    let row = index / cols;
+                    if row < row_heights.len() {
+                        row_heights[row] =
+                            row_heights[row].max(child.height + child.margin.vertical());
+                    }
+                }
+                let mut x_offsets = Vec::with_capacity(cols);
+                let mut cursor_x = content_x;
+                for width in &tracks {
+                    x_offsets.push(cursor_x);
+                    cursor_x += width + column_gap;
+                }
+                let mut cursor_y = content_y;
+                for row in 0..row_count {
+                    for col in 0..cols {
+                        let index = row * cols + col;
+                        let Some(child) = block_children.get_mut(index) else {
+                            continue;
+                        };
+                        if matches!(child.position.as_str(), "absolute" | "fixed") {
+                            place_absolute(child, content_x, content_y);
+                            continue;
+                        }
+                        child.x =
+                            x_offsets.get(col).copied().unwrap_or(content_x) + child.margin.left;
+                        child.y = cursor_y + child.margin.top;
+                        apply_relative_offset(child);
+                    }
+                    cursor_y += row_heights.get(row).copied().unwrap_or(0) + row_gap;
+                }
+                content_height = (cursor_y - row_gap - content_y).max(1);
             } else {
                 let mut inline_buffer = String::new();
                 for child_id in children {
@@ -830,6 +911,52 @@ fn intrinsic_outer_width(node: &LayoutNode) -> i32 {
         + node.margin.horizontal()
 }
 
+fn parse_grid_tracks(value: Option<&str>, content_width: i32, gap: i32) -> Vec<i32> {
+    let mut tokens: Vec<String> = value
+        .unwrap_or("1fr")
+        .split_whitespace()
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        tokens.push("1fr".to_string());
+    }
+    let count = tokens.len();
+    let total_gap = gap.saturating_mul(count.saturating_sub(1) as i32);
+    let mut widths = vec![0i32; count];
+    let mut weights = vec![0i32; count];
+    let mut fixed_total = 0i32;
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some(px) = parse_optional_px(Some(token)) {
+            widths[index] = px.max(0);
+            fixed_total += widths[index];
+        } else if let Some(fr) = token
+            .strip_suffix("fr")
+            .and_then(|value| value.parse::<f64>().ok())
+        {
+            weights[index] = (fr.max(0.0) * 1000.0).round() as i32;
+        } else {
+            weights[index] = 1000;
+        }
+    }
+    let remaining = (content_width - total_gap - fixed_total).max(0);
+    let total_weight: i32 = weights.iter().sum();
+    if total_weight > 0 {
+        let mut used = 0;
+        for index in 0..count {
+            if weights[index] > 0 {
+                let width = remaining.saturating_mul(weights[index]) / total_weight;
+                widths[index] = width;
+                used += width;
+            }
+        }
+        if let Some(last) = weights.iter().rposition(|weight| *weight > 0) {
+            widths[last] += remaining - used;
+        }
+    }
+    widths
+}
+
 fn parse_optional_px(value: Option<&str>) -> Option<i32> {
     value.and_then(|value| {
         value
@@ -1163,6 +1290,33 @@ mod tests {
         assert_eq!(col.children.len(), 2);
         assert_eq!(col.children[0].y, 0);
         assert_eq!(col.children[1].y, 4);
+    }
+
+    #[test]
+    fn grid_template_columns_and_gaps_layout_items() {
+        let html = r#"<html><body>
+            <div id="grid" style="display:grid; grid-template-columns: 4px 1fr; gap:2px; width:20px">
+                <span id="g1">A</span><span id="g2">B</span>
+                <span id="g3">C</span><span id="g4">D</span>
+            </div>
+        </body></html>"#;
+        let document = parse_html(html).expect("parse");
+        let tree = layout_document(&document, &Stylesheet::new(), (80, 24));
+        let get = |selector: &str| {
+            let id = document
+                .query_selector(document.root(), selector)
+                .unwrap()
+                .unwrap();
+            find_layout(&tree.root, id).expect("layout node")
+        };
+        let grid = get("#grid");
+        assert_eq!(grid.children.len(), 4);
+        assert_eq!((grid.children[0].x, grid.children[0].y), (0, 0));
+        assert_eq!((grid.children[1].x, grid.children[1].y), (6, 0));
+        assert_eq!(grid.children[0].width, 4);
+        assert_eq!(grid.children[1].width, 14);
+        assert_eq!((grid.children[2].x, grid.children[2].y), (0, 3));
+        assert_eq!((grid.children[3].x, grid.children[3].y), (6, 3));
     }
 
     #[test]

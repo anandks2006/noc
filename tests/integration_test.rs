@@ -4349,6 +4349,54 @@ fn test_cache_api_put_match_and_delete() {
 }
 
 #[test]
+fn test_indexed_db_indexes_and_cursor_query() {
+    let html = r#"<html><body><div id="out">pending</div>
+        <script>
+            var name = 'idb-index-test-' + (new Date().getTime());
+            var request = indexedDB.open(name, 1);
+            request.onupgradeneeded = function () {
+                var store = request.result.createObjectStore('items', { keyPath: 'id' });
+                store.createIndex('by_group', 'group', { unique: false });
+                store.createIndex('by_unique', 'code', { unique: true });
+            };
+            request.onsuccess = function () {
+                var db = request.result;
+                var tx = db.transaction('items', 'readwrite');
+                var store = tx.objectStore('items');
+                store.put({ id: 1, group: 'b', code: 'x', name: 'one' });
+                store.put({ id: 2, group: 'a', code: 'y', name: 'two' });
+                store.put({ id: 3, group: 'b', code: 'z', name: 'three' });
+                var idx = store.index('by_group');
+                var names = [];
+                idx.openCursor(IDBKeyRange.only('b')).onsuccess = function (event) {
+                    var cursor = event.target.result;
+                    if (!cursor) {
+                        idx.getAll('b').onsuccess = function (e2) {
+                            var all = e2.target.result.map(function (v) { return v.name; }).join(',');
+                            store.getAll(IDBKeyRange.lowerBound(2)).onsuccess = function (e3) {
+                                document.getElementById('out').textContent =
+                                    'idx:' + names.join(',') + '|all:' + all +
+                                    '|range:' + e3.target.result.length +
+                                    '|names:' + store.indexNames.join(',') +
+                                    '|unique:' + idx.unique;
+                            };
+                        };
+                        return;
+                    }
+                    names.push(cursor.primaryKey + ':' + cursor.key);
+                    cursor.continue();
+                };
+            };
+        </script>
+    </body></html>"#;
+    let output = run_pipeline(html).expect("pipeline failed");
+    assert_eq!(
+        output.trim(),
+        "idx:1:b,3:b|all:one,three|range:2|names:by_group,by_unique|unique:false"
+    );
+}
+
+#[test]
 fn test_indexed_db_object_store_roundtrip() {
     let html = r#"<html><body><div id="out">pending</div>
         <script>

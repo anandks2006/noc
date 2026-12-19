@@ -435,6 +435,16 @@ pub fn compute_styles(
                     }
                 }
             }
+            for (_, shadow_root) in document.shadow_root_pairs() {
+                if let Ok(nodes) = document.query_selector_all(shadow_root, selector) {
+                    for node_id in nodes {
+                        let entry = rule_matches.entry(node_id).or_default();
+                        if !entry.contains(&index) {
+                            entry.push(index);
+                        }
+                    }
+                }
+            }
         }
     }
     let mut styles = HashMap::new();
@@ -446,6 +456,18 @@ pub fn compute_styles(
         &rule_matches,
         &mut styles,
     );
+    // Shadow trees are not regular children of their hosts; style them with
+    // the host as the inheritance parent and collect their own matches.
+    for (host, shadow_root) in document.shadow_root_pairs() {
+        compute_node_style(
+            document,
+            shadow_root,
+            Some(host),
+            stylesheet,
+            &rule_matches,
+            &mut styles,
+        );
+    }
     styles
 }
 
