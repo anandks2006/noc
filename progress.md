@@ -1,6 +1,25 @@
 # NOC Spike — Progress Log
 
-## Status: Session 48 - QuickJS DOM bindings (Phase 3 spike) (2026-12-01)
+## Status: Session 49 - Rust DOM events (Phase 4 partial) (2026-12-01)
+
+---
+
+## Session 49 - 2026-12-01
+
+Added event dispatch to the Phase 3 Rust DOM bindings.
+
+- **Events:** Event/CustomEvent constructors, add/removeEventListener, dispatchEvent, capture/target/bubble phases, eventPhase, stopPropagation, stopImmediatePropagation, preventDefault, cancelBubble, once, target/currentTarget.
+- Propagation paths are computed by Rust from the Rust parent chain; listener storage is keyed by stable node handle.
+- Tests: capture/target/bubble ordering and stop/preventDefault/once.
+- Still pending: live-engine switchover, MutationObserver, Custom Elements, Shadow DOM retargeting, Phase 7 text-mode layout consumption.
+
+Verification:
+`text
+cargo test --offline -j 1
+  61 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+`
 
 ---
 
@@ -2511,6 +2530,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 - **Session 3**: Real wall-clock `setTimeout`/`clearTimeout` with `Instant` (`6 passed, 0 failed`).
 - **Session 2**: Refactored to `src/lib.rs` + `src/main.rs`; `createElement`/`appendChild`/`querySelector` (`4 passed, 0 failed`).
 - **Session 1**: Initial `noc-spike` proof of concept (`static.html` and `dynamic.html`).
+
+
 
 
 

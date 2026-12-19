@@ -211,6 +211,119 @@ pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResul
         Object.defineProperty(DocumentProto, 'head', { get: function () { return this.__head__(); } });
         Object.defineProperty(DocumentProto, 'body', { get: function () { return this.__body__(); } });
 
+        // Event system. Listener storage is keyed by the stable node handle;
+        // propagation paths are computed by Rust so moved/detached nodes behave
+        // correctly.
+        var __listeners__ = {};
+
+        function Event(type, options) {
+            options = options || {};
+            this.type = String(type);
+            this.bubbles = !!options.bubbles;
+            this.cancelable = !!options.cancelable;
+            this.composed = !!options.composed;
+            this.defaultPrevented = false;
+            this.target = null;
+            this.currentTarget = null;
+            this.eventPhase = 0;
+            this._stop = false;
+            this._stopImmediate = false;
+        }
+        Event.prototype.preventDefault = function () {
+            if (this.cancelable) this.defaultPrevented = true;
+        };
+        Event.prototype.stopPropagation = function () { this._stop = true; };
+        Event.prototype.stopImmediatePropagation = function () {
+            this._stop = true;
+            this._stopImmediate = true;
+        };
+        Object.defineProperty(Event.prototype, 'cancelBubble', {
+            get: function () { return this._stop; },
+            set: function (value) { if (value) this._stop = true; }
+        });
+
+        function __listener_list__(handle, type) {
+            var key = handle + ':' + type;
+            if (!__listeners__[key]) __listeners__[key] = [];
+            return __listeners__[key];
+        }
+        function __call_event_listeners__(target, event, phase) {
+            var list = __listener_list__(target.__handle__, event.type).slice();
+            for (var i = 0; i < list.length; i++) {
+                var entry = list[i];
+                if (phase === 'capture' && !entry.capture) continue;
+                if (phase === 'bubble' && entry.capture) continue;
+                if (entry.once) {
+                    var current = __listener_list__(target.__handle__, event.type);
+                    var index = current.indexOf(entry);
+                    if (index >= 0) current.splice(index, 1);
+                }
+                try {
+                    if (typeof entry.fn === 'function') entry.fn.call(target, event);
+                    else if (entry.fn && typeof entry.fn.handleEvent === 'function') entry.fn.handleEvent(event);
+                } catch (e) {
+                    if (typeof console !== 'undefined' && console.error) console.error(e);
+                }
+                if (event._stopImmediate) break;
+            }
+        }
+        NodeProto.addEventListener = function (type, fn, options) {
+            if (!fn) return;
+            type = String(type);
+            var capture = options === true || !!(options && options.capture);
+            var list = __listener_list__(this.__handle__, type);
+            for (var i = 0; i < list.length; i++) {
+                if (list[i].fn === fn && list[i].capture === capture) return;
+            }
+            list.push({ fn: fn, capture: capture, once: !!(options && options.once) });
+        };
+        NodeProto.removeEventListener = function (type, fn, options) {
+            type = String(type);
+            var capture = options === true || !!(options && options.capture);
+            var list = __listener_list__(this.__handle__, type);
+            for (var i = list.length - 1; i >= 0; i--) {
+                if (list[i].fn === fn && list[i].capture === capture) list.splice(i, 1);
+            }
+        };
+        NodeProto.dispatchEvent = function (event) {
+            if (!event || !event.type) return true;
+            event._stop = false;
+            event._stopImmediate = false;
+            event.target = this;
+            var pathHandles = __rust_event_path__(this.__handle__);
+            var path = [];
+            for (var i = 0; i < pathHandles.length; i++) path.push(__wrap__(pathHandles[i]));
+            for (var ci = 0; ci < path.length - 1; ci++) {
+                event.currentTarget = path[ci];
+                event.eventPhase = 1;
+                __call_event_listeners__(path[ci], event, 'capture');
+                if (event._stop) break;
+            }
+            if (!event._stop) {
+                event.currentTarget = this;
+                event.eventPhase = 2;
+                __call_event_listeners__(this, event, 'target');
+            }
+            if (!event._stop && event.bubbles) {
+                for (var bi = path.length - 2; bi >= 0; bi--) {
+                    event.currentTarget = path[bi];
+                    event.eventPhase = 3;
+                    __call_event_listeners__(path[bi], event, 'bubble');
+                    if (event._stop) break;
+                }
+            }
+            event.currentTarget = null;
+            event.eventPhase = 0;
+            return !event.defaultPrevented;
+        };
+        function CustomEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.detail = options.detail === undefined ? null : options.detail;
+        }
+        CustomEvent.prototype = Object.create(Event.prototype);
+        CustomEvent.prototype.constructor = CustomEvent;
+
         var document = __wrap__(__rust_document_root__());
         document.body;
     "#)?;
@@ -733,6 +846,26 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_event_path__", {
+        let registry = registry.clone();
+        move |handle: f64| -> Vec<f64> {
+            let Some(mut id) = registry.node_for(handle as usize) else {
+                return Vec::new();
+            };
+            let mut path = Vec::new();
+            loop {
+                path.push(registry.handle_for(id) as f64);
+                let parent = registry.document.borrow().parent(id).ok().flatten();
+                match parent {
+                    Some(parent_id) => id = parent_id,
+                    None => break,
+                }
+            }
+            path.reverse();
+            path
+        }
+    });
+
     native!("__rust_document_root__", {
         let registry = registry.clone();
         move || -> f64 {
@@ -929,6 +1062,74 @@ mod tests {
                     )
                     .expect("eval");
                 assert_eq!(result, "2|true|true");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_event_capture_target_and_bubble_order() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(
+                    &ctx,
+                    "<html><body><div id=\"outer\"><button id=\"inner\">x</button></div></body></html>",
+                )
+                .expect("install html");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        const outer = document.getElementById('outer');
+                        const inner = document.getElementById('inner');
+                        const order = [];
+                        outer.addEventListener('click', function (e) { order.push('outer-capture:' + e.eventPhase); }, true);
+                        inner.addEventListener('click', function (e) { order.push('target:' + e.eventPhase); });
+                        outer.addEventListener('click', function (e) { order.push('outer-bubble:' + e.eventPhase); });
+                        document.body.addEventListener('click', function (e) { order.push('body-bubble:' + e.eventPhase); });
+                        inner.dispatchEvent(new Event('click', { bubbles: true }));
+                        order.join('|');
+                        "#,
+                    )
+                    .expect("eval");
+                assert_eq!(result, "outer-capture:1|target:2|outer-bubble:3|body-bubble:3");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_event_stop_propagation_prevent_default_and_once() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(&ctx, "<html><body><div id=\"a\"><span id=\"b\"></span></div></body></html>")
+                    .expect("install html");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        const a = document.getElementById('a');
+                        const b = document.getElementById('b');
+                        const seen = [];
+                        b.addEventListener('go', function (e) {
+                            seen.push('first');
+                            e.stopPropagation();
+                            e.preventDefault();
+                        }, { once: true });
+                        a.addEventListener('go', function () { seen.push('parent'); });
+                        const event = new Event('go', { bubbles: true, cancelable: true });
+                        const returned = b.dispatchEvent(event);
+                        seen.push('default:' + event.defaultPrevented);
+                        seen.push('returned:' + returned);
+                        seen.push('stop:' + event._stop);
+                        seen.push('parentCount:' + seen.filter(function (x) { return x === 'parent'; }).length);
+                        seen.join('|');
+                        "#,
+                    )
+                    .expect("eval");
+                assert_eq!(result, "first|default:true|returned:false|stop:true|parentCount:0");
                 Ok::<(), rquickjs::Error>(())
             })
             .expect("context");

@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 48)
+Last updated: 2026-12-01 (session 49)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -231,6 +231,20 @@ style computation, layout, text-renderer migration, visual/reader modes.
   Custom Elements, Shadow DOM on the Rust core), and Phase 7 (Text Mode
   consuming the layout tree).
 
+## Session 49 changes (Rust DOM event system)
+
+- **Event dispatch in the handle-based bindings.** `Event` and `CustomEvent`
+  constructors, `addEventListener`/`removeEventListener`/`dispatchEvent`,
+  capture/target/bubble phases, `eventPhase`, `stopPropagation`,
+  `stopImmediatePropagation`, `preventDefault`, `cancelBubble`, `once`, and
+  target/currentTarget.
+- Propagation paths are computed by Rust (`__rust_event_path__`) from the Rust
+  parent chain, so moved/detached nodes behave correctly. Listener storage is
+  keyed by stable node handle.
+- Tests: capture/target/bubble ordering and stop/preventDefault/once.
+- Still pending: live-engine switchover, MutationObserver, Custom Elements,
+  Shadow DOM event retargeting, and Phase 7 text-mode layout consumption.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -449,7 +463,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  59 lib + 24 noc bin + 122 integration + 4 worker passed
+  61 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
