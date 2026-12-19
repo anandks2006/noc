@@ -22,6 +22,12 @@ rquickjs = { version = "0.15", features = ["full"] }
 # HTTP client, rustls only — no OpenSSL
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "stream", "cookies"] }
 
+# Response body decompression (reqwest is built without its compression
+# features so blocking and streaming paths stay lightweight; text/script loads
+# decode Content-Encoding explicitly).
+flate2 = "1"
+brotli = "9"
+
 # WebSocket client (same rustls/webpki trust roots as reqwest)
 tokio-tungstenite = { version = "0.26", features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"

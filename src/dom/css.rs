@@ -105,17 +105,23 @@ impl Stylesheet {
         parse_stylesheet(css)
     }
 
-    pub fn rules_for(&self, document: &Document, node: NodeId, viewport: (u32, u32)) -> Vec<&CssRule> {
+    pub fn rules_for(
+        &self,
+        document: &Document,
+        node: NodeId,
+        viewport: (u32, u32),
+    ) -> Vec<&CssRule> {
         self.rules
             .iter()
             .filter(|rule| {
-                rule.media.as_ref().map(|m| m.matches(viewport)).unwrap_or(true)
-                    && rule.selectors.iter().any(|selector| {
-                        document
-                            .query_selector_all(document.root(), selector)
-                            .map(|nodes| nodes.contains(&node))
-                            .unwrap_or(false)
-                    })
+                rule.media
+                    .as_ref()
+                    .map(|m| m.matches(viewport))
+                    .unwrap_or(true)
+                    && rule
+                        .selectors
+                        .iter()
+                        .any(|selector| document.matches_selector(node, selector).unwrap_or(false))
             })
             .collect()
     }
@@ -125,7 +131,13 @@ pub fn parse_stylesheet(css: &str) -> Stylesheet {
     let mut stylesheet = Stylesheet::new();
     let mut source_order = 0usize;
     let css = strip_css_comments(css);
-    parse_blocks(&css, None, &mut stylesheet, &mut source_order, (None, None, None, None));
+    parse_blocks(
+        &css,
+        None,
+        &mut stylesheet,
+        &mut source_order,
+        (None, None, None, None),
+    );
     stylesheet.revision = 1;
     stylesheet
 }
@@ -200,9 +212,7 @@ fn parse_blocks(
 }
 
 fn parse_at_rule(css: &str, pos: usize) -> Option<(String, usize)> {
-    let end = css[pos..]
-        .find(['{', ';'])
-        .map(|n| pos + n)?;
+    let end = css[pos..].find(['{', ';']).map(|n| pos + n)?;
     Some((css[pos..end].trim().to_string(), end))
 }
 
@@ -219,7 +229,9 @@ fn skip_at_rule(css: &str, pos: usize) -> Option<usize> {
     if let Some(semi) = css[pos..].find(';') {
         Some(pos + semi + 1)
     } else {
-        css[pos..].find('{').and_then(|brace| skip_block(css, pos + brace))
+        css[pos..]
+            .find('{')
+            .and_then(|brace| skip_block(css, pos + brace))
     }
 }
 
@@ -273,11 +285,7 @@ fn parse_media_condition(rule: &str) -> MediaCondition {
         let mut parts = condition_text.split(':');
         let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
         let value = parts.collect::<Vec<_>>().join(":").trim().to_string();
-        let number = value
-            .trim_end_matches("px")
-            .trim()
-            .parse::<u32>()
-            .ok();
+        let number = value.trim_end_matches("px").trim().parse::<u32>().ok();
         match name.as_str() {
             "min-width" => condition.min_width = number,
             "max-width" => condition.max_width = number,
@@ -375,9 +383,20 @@ fn specificity(selector: &str) -> (u8, u8, u8) {
 }
 
 const INHERITED_PROPERTIES: &[&str] = &[
-    "color", "font-family", "font-size", "font-weight", "font-style",
-    "line-height", "text-align", "visibility", "cursor", "letter-spacing",
-    "word-spacing", "white-space", "list-style-type", "border-collapse",
+    "color",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "line-height",
+    "text-align",
+    "visibility",
+    "cursor",
+    "letter-spacing",
+    "word-spacing",
+    "white-space",
+    "list-style-type",
+    "border-collapse",
 ];
 
 const INITIAL_VALUES: &[(&str, &str)] = &[
@@ -394,8 +413,39 @@ pub fn compute_styles(
     stylesheet: &Stylesheet,
     viewport: (u32, u32),
 ) -> HashMap<NodeId, ComputedStyle> {
+    // Match each selector once, then reuse the node -> rule-index map while
+    // walking the tree. The previous per-node querySelectorAll made style
+    // computation quadratic on large real-world documents.
+    let mut rule_matches: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    for (index, rule) in stylesheet.rules.iter().enumerate() {
+        if !rule
+            .media
+            .as_ref()
+            .map(|media| media.matches(viewport))
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        for selector in &rule.selectors {
+            if let Ok(nodes) = document.query_selector_all(document.root(), selector) {
+                for node_id in nodes {
+                    let entry = rule_matches.entry(node_id).or_default();
+                    if !entry.contains(&index) {
+                        entry.push(index);
+                    }
+                }
+            }
+        }
+    }
     let mut styles = HashMap::new();
-    compute_node_style(document, document.root(), None, stylesheet, viewport, &mut styles);
+    compute_node_style(
+        document,
+        document.root(),
+        None,
+        stylesheet,
+        &rule_matches,
+        &mut styles,
+    );
     styles
 }
 
@@ -415,7 +465,7 @@ fn compute_node_style(
     node: NodeId,
     parent: Option<NodeId>,
     stylesheet: &Stylesheet,
-    viewport: (u32, u32),
+    rule_matches: &HashMap<NodeId, Vec<usize>>,
     styles: &mut HashMap<NodeId, ComputedStyle>,
 ) {
     let parent_style = parent.and_then(|parent_id| styles.get(&parent_id));
@@ -423,7 +473,15 @@ fn compute_node_style(
     let mut specified_important: BTreeMap<String, String> = BTreeMap::new();
 
     // Stylesheet rules, sorted by specificity and source order.
-    let mut matching: Vec<&CssRule> = stylesheet.rules_for(document, node, viewport);
+    let mut matching: Vec<&CssRule> = rule_matches
+        .get(&node)
+        .map(|indices| {
+            indices
+                .iter()
+                .map(|index| &stylesheet.rules[*index])
+                .collect()
+        })
+        .unwrap_or_default();
     matching.sort_by(|a, b| {
         if a.important != b.important {
             return a.important.cmp(&b.important);
@@ -478,8 +536,7 @@ fn compute_node_style(
     }
     // Inherited values.
     for property in INHERITED_PROPERTIES {
-        if !specified_normal.contains_key(*property)
-            && !specified_important.contains_key(*property)
+        if !specified_normal.contains_key(*property) && !specified_important.contains_key(*property)
         {
             if let Some(parent_style) = parent_style {
                 if let Some(value) = parent_style.get(property) {
@@ -519,9 +576,9 @@ fn compute_node_style(
                 match tag {
                     "head" | "script" | "style" | "title" | "meta" | "link" | "noscript"
                     | "template" => "none",
-                    "div" | "p" | "html" | "body" | "section" | "article" | "main"
-                    | "header" | "footer" | "nav" | "aside" | "ul" | "ol" | "li" | "h1" | "h2"
-                    | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" | "figure" | "figcaption"
+                    "div" | "p" | "html" | "body" | "section" | "article" | "main" | "header"
+                    | "footer" | "nav" | "aside" | "ul" | "ol" | "li" | "h1" | "h2" | "h3"
+                    | "h4" | "h5" | "h6" | "pre" | "blockquote" | "figure" | "figcaption"
                     | "address" | "dl" | "dt" | "dd" | "details" | "summary" | "dialog"
                     | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "form"
                     | "fieldset" | "hr" => "block",
@@ -542,7 +599,14 @@ fn compute_node_style(
 
     if let Ok(children) = document.children(node) {
         for child in children {
-            compute_node_style(document, *child, Some(node), stylesheet, viewport, styles);
+            compute_node_style(
+                document,
+                *child,
+                Some(node),
+                stylesheet,
+                rule_matches,
+                styles,
+            );
         }
     }
 }
@@ -646,16 +710,22 @@ mod tests {
         assert_eq!(stylesheet.rules.len(), 2);
         assert_eq!(stylesheet.rules[0].declarations.len(), 2);
         assert!(stylesheet.rules[1].important);
-        assert_eq!(stylesheet.rules[1].media.as_ref().unwrap().max_width, Some(600));
+        assert_eq!(
+            stylesheet.rules[1].media.as_ref().unwrap().max_width,
+            Some(600)
+        );
     }
 
     #[test]
     fn cascade_specificity_and_inline_style() {
-        let document = parse_html("<div id=\"x\" class=\"a\" style=\"color: green\"></div>").expect("parse");
-        let div = document.query_selector(document.root(), "div").unwrap().unwrap();
-        let stylesheet = parse_stylesheet(
-            "div { color: red; } #x { color: blue; } .a { color: yellow; }",
-        );
+        let document =
+            parse_html("<div id=\"x\" class=\"a\" style=\"color: green\"></div>").expect("parse");
+        let div = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .unwrap();
+        let stylesheet =
+            parse_stylesheet("div { color: red; } #x { color: blue; } .a { color: yellow; }");
         let style = compute_style(&document, &stylesheet, div, (1024, 768));
         assert_eq!(style.get("color"), Some("green"));
         assert_eq!(style.get("display"), Some("block"));
@@ -664,7 +734,10 @@ mod tests {
     #[test]
     fn media_query_gates_rules() {
         let document = parse_html("<div class=\"x\"></div>").expect("parse");
-        let div = document.query_selector(document.root(), "div").unwrap().unwrap();
+        let div = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .unwrap();
         let stylesheet = parse_stylesheet(
             "@media (max-width: 500px) { .x { color: red; } } @media (min-width: 501px) { .x { color: blue; } }",
         );
@@ -677,7 +750,10 @@ mod tests {
     #[test]
     fn inheritance_uses_parent_computed_value() {
         let document = parse_html("<div><span>text</span></div>").expect("parse");
-        let div = document.query_selector(document.root(), "div").unwrap().unwrap();
+        let div = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .unwrap();
         let span = document.children(div).unwrap()[0];
         let stylesheet = parse_stylesheet("div { color: purple; }");
         let styles = compute_styles(&document, &stylesheet, (1024, 768));
@@ -688,7 +764,10 @@ mod tests {
     #[test]
     fn important_overrides_inline_normal() {
         let document = parse_html("<div style=\"color: red\"></div>").expect("parse");
-        let div = document.query_selector(document.root(), "div").unwrap().unwrap();
+        let div = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .unwrap();
         let stylesheet = parse_stylesheet("div { color: blue !important; }");
         let style = compute_style(&document, &stylesheet, div, (1024, 768));
         assert_eq!(style.get("color"), Some("blue"));

@@ -185,10 +185,8 @@ impl Document {
         if name.is_empty() {
             return Err(DomError::InvalidName);
         }
-        let attributes = Attributes::new(
-            self.limits.max_attributes,
-            self.limits.max_attribute_bytes,
-        );
+        let attributes =
+            Attributes::new(self.limits.max_attributes, self.limits.max_attribute_bytes);
         self.alloc(NodeKind::Element(ElementData {
             tag_name: name,
             namespace: namespace.to_string(),
@@ -230,11 +228,7 @@ impl Document {
         }))
     }
 
-    pub fn create_shadow_root(
-        &mut self,
-        host: NodeId,
-        mode: ShadowRootMode,
-    ) -> Result<NodeId> {
+    pub fn create_shadow_root(&mut self, host: NodeId, mode: ShadowRootMode) -> Result<NodeId> {
         if !self.node(host)?.kind().is_element() {
             return Err(DomError::InvalidNodeType("shadow host must be an element"));
         }
@@ -279,7 +273,9 @@ impl Document {
         };
         let siblings = self.node(parent)?.children();
         let index = siblings.iter().position(|child| *child == id);
-        Ok(index.and_then(|index| index.checked_sub(1)).and_then(|index| siblings.get(index).copied()))
+        Ok(index
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| siblings.get(index).copied()))
     }
 
     pub fn contains(&self, ancestor: NodeId, node: NodeId) -> Result<bool> {
@@ -314,14 +310,13 @@ impl Document {
     }
 
     pub fn document_element(&self) -> Option<NodeId> {
-        self.node(self.root)
-            .ok()
-            .and_then(|root| {
-                root.children()
-                    .iter()
-                    .copied()
-                    .find(|child| self.node(*child).map(|n| n.kind().is_element()).unwrap_or(false))
+        self.node(self.root).ok().and_then(|root| {
+            root.children().iter().copied().find(|child| {
+                self.node(*child)
+                    .map(|n| n.kind().is_element())
+                    .unwrap_or(false)
             })
+        })
     }
 
     // ── Tree mutation ───────────────────────────────────────────────────────
@@ -339,7 +334,9 @@ impl Document {
             return self.append_fragment(parent, child);
         }
         if child_kind.is_document() || child_kind.is_shadow_root() {
-            return Err(DomError::InvalidNodeType("node cannot be inserted as a child"));
+            return Err(DomError::InvalidNodeType(
+                "node cannot be inserted as a child",
+            ));
         }
         if !parent_kind.can_have_children() {
             return Err(DomError::InvalidNodeType("parent cannot have children"));
@@ -391,7 +388,9 @@ impl Document {
             return self.insert_fragment_before(parent, child, reference);
         }
         if child_kind.is_document() || child_kind.is_shadow_root() {
-            return Err(DomError::InvalidNodeType("node cannot be inserted as a child"));
+            return Err(DomError::InvalidNodeType(
+                "node cannot be inserted as a child",
+            ));
         }
         if !parent_kind.can_have_children() {
             return Err(DomError::InvalidNodeType("parent cannot have children"));
@@ -500,7 +499,9 @@ impl Document {
             return Ok(());
         }
         if child_kind.is_text() {
-            return Err(DomError::InvalidNodeType("Text is not valid under a Document"));
+            return Err(DomError::InvalidNodeType(
+                "Text is not valid under a Document",
+            ));
         }
         if child_kind.is_fragment() {
             return Err(DomError::InvalidNodeType(
@@ -529,9 +530,7 @@ impl Document {
                         .map(|node| node.kind().is_document_type())
                         .unwrap_or(false)
                 {
-                    return Err(DomError::InvalidNodeType(
-                        "Document already has a doctype",
-                    ));
+                    return Err(DomError::InvalidNodeType("Document already has a doctype"));
                 }
             }
         }
@@ -686,6 +685,12 @@ impl Document {
         Ok(self.query_selector_all(root, selector)?.into_iter().next())
     }
 
+    /// Test one node against a selector list without scanning the whole tree.
+    pub fn matches_selector(&self, node: NodeId, selector: &str) -> Result<bool> {
+        self.node(node)?;
+        Ok(selector_list_matches_node(self, node, selector))
+    }
+
     pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Result<Vec<NodeId>> {
         self.node(root)?;
         let mut out = Vec::new();
@@ -769,25 +774,21 @@ impl Document {
         let path_a = self.path_to_root(a)?;
         let path_b = self.path_to_root(b)?;
         if path_a.first() != path_b.first() {
-            return Ok(DOCUMENT_POSITION_DISCONNECTED
-                | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC);
+            return Ok(DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC);
         }
         let mut index = 0usize;
         while index < path_a.len() && index < path_b.len() && path_a[index] == path_b[index] {
             index += 1;
         }
         if index == 0 || index >= path_a.len() || index >= path_b.len() {
-            return Ok(DOCUMENT_POSITION_DISCONNECTED
-                | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC);
+            return Ok(DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC);
         }
         let parent = path_a[index - 1];
         let siblings = self.node(parent)?.children();
         let index_a = siblings.iter().position(|child| *child == path_a[index]);
         let index_b = siblings.iter().position(|child| *child == path_b[index]);
         match (index_a, index_b) {
-            (Some(index_a), Some(index_b)) if index_b < index_a => {
-                Ok(DOCUMENT_POSITION_PRECEDING)
-            }
+            (Some(index_a), Some(index_b)) if index_b < index_a => Ok(DOCUMENT_POSITION_PRECEDING),
             _ => Ok(DOCUMENT_POSITION_FOLLOWING),
         }
     }
@@ -1054,7 +1055,10 @@ fn parse_attribute_selector(content: &str) -> AttributeSelector {
                 let before = trimmed[..trimmed.len() - 1].trim_end();
                 if before.ends_with('"') || before.ends_with('\'') || !before.is_empty() {
                     let candidate = before.trim();
-                    if candidate.ends_with('"') || candidate.ends_with('\'') || candidate.chars().all(|c| !c.is_whitespace()) {
+                    if candidate.ends_with('"')
+                        || candidate.ends_with('\'')
+                        || candidate.chars().all(|c| !c.is_whitespace())
+                    {
                         case_insensitive = true;
                         value = before.to_string();
                     }
@@ -1323,7 +1327,9 @@ fn matches_simple(
             AttributeOperator::Includes => {
                 !expected.is_empty() && actual.split_whitespace().any(|part| part == expected)
             }
-            AttributeOperator::Dash => actual == expected || actual.starts_with(&format!("{expected}-")),
+            AttributeOperator::Dash => {
+                actual == expected || actual.starts_with(&format!("{expected}-"))
+            }
         };
         if !matched {
             return false;
@@ -1534,10 +1540,8 @@ fn matches_pseudo(
         }
         "required" => element.attributes.contains("required"),
         "optional" => {
-            matches!(
-                element.tag_name.as_str(),
-                "input" | "select" | "textarea"
-            ) && !element.attributes.contains("required")
+            matches!(element.tag_name.as_str(), "input" | "select" | "textarea")
+                && !element.attributes.contains("required")
         }
         _ => false,
     }
@@ -1750,7 +1754,10 @@ mod tests {
         })
         .expect("document");
         let body = doc.create_element("body").expect("body");
-        assert_eq!(doc.create_text("long"), Err(DomError::Limit("max_text_bytes")));
+        assert_eq!(
+            doc.create_text("long"),
+            Err(DomError::Limit("max_text_bytes"))
+        );
         let child = doc.create_element("div").expect("child");
         doc.append_child(doc.root(), body).expect("body");
         assert_eq!(
@@ -1758,7 +1765,10 @@ mod tests {
             Err(DomError::Limit("max_depth"))
         );
         // The arena already contains the Document + body + child.
-        assert_eq!(doc.create_element("span"), Err(DomError::Limit("max_nodes")));
+        assert_eq!(
+            doc.create_element("span"),
+            Err(DomError::Limit("max_nodes"))
+        );
     }
 
     #[test]
@@ -1781,8 +1791,14 @@ mod tests {
         let b = doc.create_element("div").expect("b");
         doc.append_child(body, a).expect("a");
         doc.append_child(body, b).expect("b");
-        assert_eq!(doc.compare_document_position(a, b).unwrap(), DOCUMENT_POSITION_FOLLOWING);
-        assert_eq!(doc.compare_document_position(b, a).unwrap(), DOCUMENT_POSITION_PRECEDING);
+        assert_eq!(
+            doc.compare_document_position(a, b).unwrap(),
+            DOCUMENT_POSITION_FOLLOWING
+        );
+        assert_eq!(
+            doc.compare_document_position(b, a).unwrap(),
+            DOCUMENT_POSITION_PRECEDING
+        );
         assert_eq!(
             doc.compare_document_position(body, a).unwrap(),
             DOCUMENT_POSITION_FOLLOWING | DOCUMENT_POSITION_CONTAINED_BY

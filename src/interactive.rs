@@ -117,10 +117,18 @@ pub enum Command {
 pub enum UiEvent {
     /// Sent once by the worker before any page event. Lets the parent reject
     /// protocol mismatches and confirm the child reached the engine.
-    Ready { protocol: u32 },
+    Ready {
+        protocol: u32,
+    },
     /// Static content is available before slow timers/modules settle.
-    Preview { url: String, snapshot: Snapshot },
-    Loaded { url: String, snapshot: Snapshot },
+    Preview {
+        url: String,
+        snapshot: Snapshot,
+    },
+    Loaded {
+        url: String,
+        snapshot: Snapshot,
+    },
     Updated {
         url: String,
         snapshot: Snapshot,
@@ -270,10 +278,29 @@ fn fetch_document(url: &str, post: Option<&FormRequest>) -> Result<(String, Stri
         }
         None => client.get(url),
     };
+    // Top-level document requests are navigations, not API calls. Sites
+    // frequently negotiate a server-rendered shell/form only when the browser
+    // navigation headers are present (for example, Claude's login page serves
+    // its real form document only for `Accept: text/html` + `Sec-Fetch-Mode:
+    // navigate`).
+    let request = request
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        )
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header("Sec-Fetch-Dest", "document")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "none")
+        .header("Sec-Fetch-User", "?1")
+        .header("Upgrade-Insecure-Requests", "1");
     let resp = request.send()?;
     let status = resp.status();
     let final_url = resp.url().to_string();
-    let body = resp.text()?;
+    let headers = resp.headers().clone();
+    let raw = resp.bytes()?.to_vec();
+    let decoded = crate::decode_http_content_encoding(&headers, raw)?;
+    let body = String::from_utf8_lossy(&decoded).into_owned();
     if !status.is_success() {
         eprintln!(
             "[noc-session] HTTP {} for {} (rendering error body)",
@@ -338,7 +365,10 @@ fn resolve_form_action(base: &str, action: &str) -> String {
     if action.is_empty() {
         return base.to_string();
     }
-    match url::Url::parse(base).ok().and_then(|base| base.join(action).ok()) {
+    match url::Url::parse(base)
+        .ok()
+        .and_then(|base| base.join(action).ok())
+    {
         Some(mut url) => {
             // Form submissions never carry a fragment to the server.
             url.set_fragment(None);
@@ -534,11 +564,7 @@ pub fn run_session(start_url: String, rx: Receiver<Command>, tx: Sender<UiEvent>
 }
 
 /// Drive a live page session with a bounded event channel.
-pub fn run_session_bounded(
-    start_url: String,
-    rx: Receiver<Command>,
-    tx: SyncSender<UiEvent>,
-) {
+pub fn run_session_bounded(start_url: String, rx: Receiver<Command>, tx: SyncSender<UiEvent>) {
     let mut current = start_url;
     let mut pending_post: Option<FormRequest> = None;
     loop {
@@ -787,10 +813,30 @@ fn install_seccomp_filter() {
     ];
 
     let mut program = Vec::with_capacity(denied.len() * 2 + 5);
-    program.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_ARCH });
-    program.push(SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: expected_arch });
-    program.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS });
-    program.push(SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFFSET_NR });
+    program.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: OFFSET_ARCH,
+    });
+    program.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1,
+        jf: 0,
+        k: expected_arch,
+    });
+    program.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_KILL_PROCESS,
+    });
+    program.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: OFFSET_NR,
+    });
     for syscall in denied {
         program.push(SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
@@ -805,7 +851,12 @@ fn install_seccomp_filter() {
             k: SECCOMP_RET_ERRNO | (libc::EPERM as u32),
         });
     }
-    program.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+    program.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
 
     let filter = SockFprog {
         len: program.len() as u16,
@@ -831,6 +882,16 @@ fn install_seccomp_filter() {
 const INTERACTIVE_JS: &str = r##"
 
 var __interactive_elements__ = [];
+var __interactive_index_by_key__ = {};
+var __interactive_fallback_key__ = 1;
+
+function __ix_node_key__(node) {
+    if (node.__handle__ !== undefined) return 'h' + node.__handle__;
+    if (node.__ix_key__ === undefined) {
+        node.__ix_key__ = 'k' + (__interactive_fallback_key__++);
+    }
+    return node.__ix_key__;
+}
 
 function __ix_visible_text__(el) {
     if (typeof __inner_text_from_node__ === 'function') {
@@ -891,13 +952,23 @@ function __ix_kind__(el) {
 }
 
 function __ix_add__(el, kind, label) {
-    var idx = __interactive_elements__.length + 1;
-    __interactive_elements__.push(el);
+    // Commands are asynchronous relative to snapshots, and pages can mutate
+    // the DOM in the background (streaming replies, injected bars). Keep each
+    // element's control number stable for its lifetime so an index read from
+    // one snapshot never silently retargets a different element.
+    var key = __ix_node_key__(el);
+    var idx = __interactive_index_by_key__[key];
+    if (!idx) {
+        idx = __interactive_elements__.length + 1;
+        __interactive_index_by_key__[key] = idx;
+        __interactive_elements__.push(el);
+    } else {
+        __interactive_elements__[idx - 1] = el;
+    }
     return { idx: idx, kind: kind, label: label };
 }
 
 function __interactive_render__() {
-    __interactive_elements__ = [];
     var out = '';
     var line = 0;
     function add(s) {
@@ -1064,6 +1135,7 @@ function __interactive_render__() {
 function __ix_el__(index) {
     var el = __interactive_elements__[index - 1];
     if (!el) return null;
+    if (el.isConnected === false) return null;
     return el;
 }
 function __ix_result__(obj) {
@@ -1476,9 +1548,7 @@ mod tests {
   <button type="submit">Save</button>
 </form>
 </body></html>"#,
-            {
-                Vec::new()
-            },
+            Vec::new(),
         );
         let button = find(&driver.snapshots[0], "button", "");
         let driver = run_test_page(
@@ -1492,7 +1562,10 @@ mod tests {
 </body></html>"#,
             vec![Command::Click(button.index)],
         );
-        assert_eq!(driver.navigation.as_deref(), Some("https://example.test/save"));
+        assert_eq!(
+            driver.navigation.as_deref(),
+            Some("https://example.test/save")
+        );
         let post = driver.pending_post.expect("POST request captured");
         assert_eq!(post.method, "POST");
         assert_eq!(post.action, "https://example.test/save");
@@ -1500,8 +1573,14 @@ mod tests {
         assert_eq!(
             post.fields,
             vec![
-                FormField { name: "title".to_string(), value: "Hello World".to_string() },
-                FormField { name: "done".to_string(), value: "on".to_string() },
+                FormField {
+                    name: "title".to_string(),
+                    value: "Hello World".to_string()
+                },
+                FormField {
+                    name: "done".to_string(),
+                    value: "on".to_string()
+                },
             ]
         );
     }
@@ -1509,8 +1588,14 @@ mod tests {
     #[test]
     fn form_body_encoding_honors_enctype() {
         let fields = vec![
-            FormField { name: "a b".to_string(), value: "1&2".to_string() },
-            FormField { name: "flag".to_string(), value: "".to_string() },
+            FormField {
+                name: "a b".to_string(),
+                value: "1&2".to_string(),
+            },
+            FormField {
+                name: "flag".to_string(),
+                value: "".to_string(),
+            },
         ];
         let urlencoded = FormRequest {
             method: "POST".to_string(),
@@ -1527,9 +1612,15 @@ mod tests {
             ..urlencoded.clone()
         };
         let (ctype, body) = encode_form_body(&multipart);
-        assert!(ctype.starts_with("multipart/form-data; boundary="), "{ctype}");
+        assert!(
+            ctype.starts_with("multipart/form-data; boundary="),
+            "{ctype}"
+        );
         let text = String::from_utf8(body).unwrap();
-        assert!(text.contains("Content-Disposition: form-data; name=\"a b\""), "{text}");
+        assert!(
+            text.contains("Content-Disposition: form-data; name=\"a b\""),
+            "{text}"
+        );
         assert!(text.contains("1&2"), "{text}");
 
         let plain = FormRequest {
@@ -1556,18 +1647,12 @@ mod tests {
 </body></html>"##;
         let first = run_test_page(html, Vec::new());
         let link = find(&first.snapshots[0], "a", "");
-        let driver = run_test_page(
-            html,
-            vec![Command::Click(link.index), Command::History(-1)],
-        );
+        let driver = run_test_page(html, vec![Command::Click(link.index), Command::History(-1)]);
         assert!(
             driver.navigation.is_none(),
             "hash navigation must not reload the page"
         );
-        assert_eq!(
-            driver.summaries[0].as_deref(),
-            Some("hash #/active")
-        );
+        assert_eq!(driver.summaries[0].as_deref(), Some("hash #/active"));
         let after_click = &driver.snapshots[1].text;
         assert!(after_click.contains("hash:#/active"), "{after_click}");
         assert!(after_click.contains("now:#/active"), "{after_click}");
@@ -1590,9 +1675,20 @@ mod tests {
 </body></html>"#;
         let first = run_test_page(html, Vec::new());
         let input = find(&first.snapshots[0], "input", "");
-        let driver = run_test_page(html, vec![Command::SetValue(input.index, "hello".to_string(), true)]);
-        assert!(driver.snapshots[1].text.contains("key=Enter"), "{}", driver.snapshots[1].text);
-        assert!(driver.snapshots[1].text.contains("value=hello"), "{}", driver.snapshots[1].text);
+        let driver = run_test_page(
+            html,
+            vec![Command::SetValue(input.index, "hello".to_string(), true)],
+        );
+        assert!(
+            driver.snapshots[1].text.contains("key=Enter"),
+            "{}",
+            driver.snapshots[1].text
+        );
+        assert!(
+            driver.snapshots[1].text.contains("value=hello"),
+            "{}",
+            driver.snapshots[1].text
+        );
     }
 
     #[test]
@@ -1609,7 +1705,11 @@ mod tests {
         let first = run_test_page(html, Vec::new());
         let label = find(&first.snapshots[0], "label", "");
         let driver = run_test_page(html, vec![Command::DoubleClick(label.index)]);
-        assert!(driver.snapshots[1].text.contains("editing"), "{}", driver.snapshots[1].text);
+        assert!(
+            driver.snapshots[1].text.contains("editing"),
+            "{}",
+            driver.snapshots[1].text
+        );
     }
 
     #[test]
@@ -1624,8 +1724,7 @@ mod tests {
 </script>
 </body></html>"#;
         let first = run_test_page(html, Vec::new());
-        let editor = first
-            .snapshots[0]
+        let editor = first.snapshots[0]
             .elements
             .iter()
             .find(|element| element.input_type == "contenteditable")
@@ -1634,9 +1733,17 @@ mod tests {
         assert_eq!(editor.value, "draft");
         let driver = run_test_page(
             html,
-            vec![Command::SetValue(editor.index, "edited text".to_string(), false)],
+            vec![Command::SetValue(
+                editor.index,
+                "edited text".to_string(),
+                false,
+            )],
         );
-        assert!(driver.snapshots[1].text.contains("input:edited text"), "{}", driver.snapshots[1].text);
+        assert!(
+            driver.snapshots[1].text.contains("input:edited text"),
+            "{}",
+            driver.snapshots[1].text
+        );
     }
 
     #[test]
@@ -1651,7 +1758,6 @@ mod tests {
   });
 </script>
 </body></html>"#;
-        crate::set_rust_dom_force(true);
         let mut driver = TestDriver {
             url: "https://example.test/".to_string(),
             commands: vec![Command::Select(2, 1), Command::Click(1)],
@@ -1660,20 +1766,27 @@ mod tests {
             navigation: None,
             pending_post: None,
         };
-        let outcome = crate::run_interactive_page(
-            html,
-            "https://example.test/",
-            &mut driver,
-            INTERACTIVE_JS,
+        crate::run_interactive_page(html, "https://example.test/", &mut driver, INTERACTIVE_JS)
+            .expect("run Rust DOM page");
+        assert!(
+            driver.snapshots[0].text.contains("[1] Go"),
+            "{:?}",
+            driver.snapshots[0].text
         );
-        crate::set_rust_dom_force(false);
-        outcome.expect("run Rust DOM page");
-        assert!(driver.snapshots[0].text.contains("[1] Go"), "{:?}", driver.snapshots[0].text);
         assert_eq!(
-            driver.snapshots[1].elements.iter().find(|e| e.name == "choice").unwrap().value,
+            driver.snapshots[1]
+                .elements
+                .iter()
+                .find(|e| e.name == "choice")
+                .unwrap()
+                .value,
             "b"
         );
-        assert!(driver.snapshots[2].text.contains("clicked:b"), "{:?}", driver.snapshots[2].text);
+        assert!(
+            driver.snapshots[2].text.contains("clicked:b"),
+            "{:?}",
+            driver.snapshots[2].text
+        );
     }
 
     #[test]
@@ -1693,7 +1806,11 @@ mod tests {
         ];
         for (old, new) in cases {
             let patch = TextPatch::between(old, new);
-            assert_eq!(patch.apply(old), new, "old={old:?} new={new:?} patch={patch:?}");
+            assert_eq!(
+                patch.apply(old),
+                new,
+                "old={old:?} new={new:?} patch={patch:?}"
+            );
         }
     }
 }

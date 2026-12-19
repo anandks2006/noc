@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use rquickjs::{Ctx, Function, Result as QjsResult};
 
-use crate::dom::{compute_style, parse_stylesheet, Document, NodeId, ShadowRootMode, Stylesheet};
+use crate::dom::{compute_styles, parse_stylesheet, Document, NodeId, ShadowRootMode, Stylesheet};
 
 type SharedDocument = Rc<RefCell<Document>>;
 
@@ -22,9 +22,16 @@ struct RegistryState {
     node_to_handle: HashMap<NodeId, usize>,
 }
 
+#[derive(Default)]
+struct ComputedStyleCache {
+    revision: (u64, u64),
+    styles: HashMap<usize, String>,
+}
+
 struct HandleRegistry {
     document: SharedDocument,
     stylesheet: RefCell<Stylesheet>,
+    computed_styles: RefCell<ComputedStyleCache>,
     state: RefCell<RegistryState>,
 }
 
@@ -41,6 +48,7 @@ impl HandleRegistry {
         Self {
             document,
             stylesheet: RefCell::new(parse_stylesheet(css)),
+            computed_styles: RefCell::new(ComputedStyleCache::default()),
             state: RefCell::new(state),
         }
     }
@@ -297,16 +305,10 @@ pub fn install_dom_bindings_with_css(
         NodeProto.__nextSibling__ = function () { var h = __rust_next_sibling__(this.__handle__); return h < 0 ? null : __wrap__(h); };
         NodeProto.__previousSibling__ = function () { var h = __rust_previous_sibling__(this.__handle__); return h < 0 ? null : __wrap__(h); };
         NodeProto.__children__ = function () {
-            var handles = __rust_children__(this.__handle__);
-            var result = [];
-            for (var i = 0; i < handles.length; i++) result.push(__wrap__(handles[i]));
-            return result;
+            return __make_node_list__(__rust_children__(this.__handle__));
         };
         NodeProto.__childNodes__ = function () {
-            var handles = __rust_child_nodes__(this.__handle__);
-            var result = [];
-            for (var i = 0; i < handles.length; i++) result.push(__wrap__(handles[i]));
-            return result;
+            return __make_node_list__(__rust_child_nodes__(this.__handle__));
         };
         NodeProto.__textContent__ = function () { return __rust_text_content__(this.__handle__); };
         NodeProto.__setTextContent__ = function (value) {
@@ -377,11 +379,17 @@ pub fn install_dom_bindings_with_css(
             var handle = __rust_query_selector__(this.__handle__, String(selector));
             return handle < 0 ? null : __wrap__(handle);
         };
-        NodeProto.querySelectorAll = function (selector) {
-            var handles = __rust_query_selector_all__(this.__handle__, String(selector));
+        function __make_node_list__(handles) {
             var result = [];
             for (var i = 0; i < handles.length; i++) result.push(__wrap__(handles[i]));
+            result.item = function (index) {
+                index = Number(index);
+                return index >= 0 && index < this.length ? this[index] : null;
+            };
             return result;
+        }
+        NodeProto.querySelectorAll = function (selector) {
+            return __make_node_list__(__rust_query_selector_all__(this.__handle__, String(selector)));
         };
 
         ElementProto.__tagName__ = function () { return __rust_tag_name__(this.__handle__); };
@@ -395,6 +403,13 @@ pub fn install_dom_bindings_with_css(
             __queue_mutation__(this, { type: 'attributes', target: this, attributeName: String(name), oldValue: oldValue === undefined ? null : oldValue });
         };
         ElementProto.hasAttribute = function (name) { return __rust_has_attribute__(this.__handle__, String(name)); };
+        ElementProto.hasAttributes = function () { return __rust_attribute_names__(this.__handle__).length > 0; };
+        ElementProto.getAttributeNames = function () { return __rust_attribute_names__(this.__handle__).slice(); };
+        ElementProto.getAttributeNode = function (name) {
+            name = String(name);
+            if (!this.hasAttribute(name)) return null;
+            return { nodeType: 2, nodeName: name, name: name, localName: name, value: this.getAttribute(name), nodeValue: this.getAttribute(name), ownerElement: this, specified: true };
+        };
         ElementProto.removeAttribute = function (name) {
             var oldValue = __rust_get_attribute__(this.__handle__, String(name));
             __rust_remove_attribute__(this.__handle__, String(name));
@@ -417,10 +432,7 @@ pub fn install_dom_bindings_with_css(
             return handle < 0 ? null : __wrap__(handle);
         };
         DocumentProto.__querySelectorAll__ = function (selector) {
-            var handles = __rust_query_selector_all__(this.__handle__, String(selector));
-            var result = [];
-            for (var i = 0; i < handles.length; i++) result.push(__wrap__(handles[i]));
-            return result;
+            return __make_node_list__(__rust_query_selector_all__(this.__handle__, String(selector)));
         };
         DocumentProto.__body__ = function () { return __wrap__(__rust_body__()); };
         DocumentProto.__head__ = function () { return __wrap__(__rust_head__()); };
@@ -441,7 +453,19 @@ pub fn install_dom_bindings_with_css(
             }
             return node.cloneNode(!!deep);
         };
+        DocumentProto.adoptNode = function (node) {
+            if (!node || typeof node.nodeType !== 'number') {
+                throw new TypeError('adoptNode: not a Node');
+            }
+            if (node.parentNode) node.parentNode.removeChild(node);
+            return node;
+        };
         DocumentProto.createComment = function (text) { return __wrap__(__rust_create_comment__(String(text))); };
+        Document.prototype.adoptNode = DocumentProto.adoptNode;
+        Document.prototype.importNode = DocumentProto.importNode;
+        Document.prototype.createElement = DocumentProto.createElement;
+        Document.prototype.createTextNode = DocumentProto.createTextNode;
+        Document.prototype.createComment = DocumentProto.createComment;
         DocumentProto.getElementById = DocumentProto.__getElementById__;
         DocumentProto.querySelector = DocumentProto.__querySelector__;
         DocumentProto.querySelectorAll = DocumentProto.__querySelectorAll__;
@@ -867,6 +891,14 @@ pub fn install_dom_bindings_with_css(
             if (__runtime_scripts_started__[key]) return;
             if (!node.isConnected) return;
             __runtime_scripts_started__[key] = true;
+            function finish(ok, error) {
+                if (!ok && error && typeof console !== 'undefined' && console.error) {
+                    console.error('[script load error]', error);
+                }
+                try {
+                    node.dispatchEvent(new Event(ok ? 'load' : 'error', { bubbles: false }));
+                } catch (e) {}
+            }
             var type = String(node.getAttribute('type') || '').trim().toLowerCase();
             if (type && type !== 'text/javascript' && type !== 'application/javascript'
                 && type !== 'module' && type !== 'text/ecmascript') return;
@@ -875,25 +907,50 @@ pub fn install_dom_bindings_with_css(
                 var code = node.textContent;
                 if (code && code.trim()) {
                     try { (0, eval)(code); } catch (e) {
-                        if (typeof console !== 'undefined' && console.error) console.error(e);
+                        finish(false, e);
+                        return;
                     }
                 }
+                finish(true);
                 return;
             }
             var url;
             try { url = new URL(src, __document_base_for_url__()).href; } catch (e) { url = src; }
             if (typeof __native_load_script__ === 'function' && type !== 'module') {
                 __native_load_script__(url, function (ok, body) {
-                    if (!ok) return;
-                    try { (0, eval)(body); } catch (e) {
-                        if (typeof console !== 'undefined' && console.error) console.error(e);
+                    if (!ok) {
+                        finish(false, body);
+                        return;
                     }
+                    try { (0, eval)(body); } catch (e) {
+                        finish(false, e);
+                        return;
+                    }
+                    finish(true);
                 });
             }
+        }
+        function __maybe_dispatch_resource_load__(node) {
+            if (!node || node.nodeType !== 1 || !node.isConnected) return;
+            var tag = __element_tag__(node);
+            if (tag !== 'link') return;
+            var href = node.getAttribute('href');
+            if (!href) return;
+            var rel = String(node.getAttribute('rel') || '').toLowerCase();
+            if (rel === 'preconnect' || rel === 'dns-prefetch') return;
+            if (node.__noc_resource_load_scheduled__) return;
+            node.__noc_resource_load_scheduled__ = true;
+            function fire() {
+                if (!node.isConnected) return;
+                try { node.dispatchEvent(new Event('load', { bubbles: false })); } catch (e) {}
+            }
+            if (typeof setTimeout === 'function') setTimeout(fire, 0);
+            else Promise.resolve().then(fire);
         }
         function __maybe_execute_runtime_scripts__(node) {
             if (!node) return;
             __maybe_execute_runtime_script__(node);
+            __maybe_dispatch_resource_load__(node);
             var children = node.childNodes;
             for (var i = 0; i < children.length; i++) __maybe_execute_runtime_scripts__(children[i]);
         }
@@ -1440,6 +1497,17 @@ pub fn install_dom_bindings_with_css(
                 if (__element_tag__(this) !== 'form') return [];
                 var list = __controls_in__(this);
                 list.item = function (i) { return this[i] || null; };
+                list.namedItem = function (name) {
+                    name = String(name);
+                    for (var i = 0; i < this.length; i++) {
+                        var control = this[i];
+                        if ((control.id && control.id === name)
+                            || (control.getAttribute && control.getAttribute('name') === name)) {
+                            return control;
+                        }
+                    }
+                    return null;
+                };
                 return list;
             },
             configurable: true
@@ -1610,6 +1678,150 @@ pub fn install_dom_bindings_with_css(
             },
             configurable: true
         });
+        Object.defineProperty(NodeProto, 'firstElementChild', {
+            get: function () { var kids = this.children; return kids.length ? kids[0] : null; },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, 'lastElementChild', {
+            get: function () { var kids = this.children; return kids.length ? kids[kids.length - 1] : null; },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, 'childElementCount', {
+            get: function () { return this.children.length; },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, 'nextElementSibling', {
+            get: function () {
+                var sibling = this.nextSibling;
+                while (sibling && sibling.nodeType !== 1) sibling = sibling.nextSibling;
+                return sibling || null;
+            },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, 'previousElementSibling', {
+            get: function () {
+                var sibling = this.previousSibling;
+                while (sibling && sibling.nodeType !== 1) sibling = sibling.previousSibling;
+                return sibling || null;
+            },
+            configurable: true
+        });
+        ElementProto.setAttributeNS = function (namespace, name, value) {
+            var text = String(name);
+            var local = text.indexOf(':') >= 0 ? text.slice(text.indexOf(':') + 1) : text;
+            this.setAttribute(local, String(value));
+        };
+        ElementProto.getAttributeNS = function (namespace, name) {
+            var text = String(name);
+            var local = text.indexOf(':') >= 0 ? text.slice(text.indexOf(':') + 1) : text;
+            return this.getAttribute(local);
+        };
+        ElementProto.removeAttributeNS = function (namespace, name) {
+            var text = String(name);
+            var local = text.indexOf(':') >= 0 ? text.slice(text.indexOf(':') + 1) : text;
+            this.removeAttribute(local);
+        };
+        ElementProto.hasAttributeNS = function (namespace, name) {
+            var text = String(name);
+            var local = text.indexOf(':') >= 0 ? text.slice(text.indexOf(':') + 1) : text;
+            return this.hasAttribute(local);
+        };
+        Object.defineProperty(ElementProto, 'namespaceURI', {
+            get: function () {
+                if (typeof __rust_namespace_uri__ === 'function') {
+                    return __rust_namespace_uri__(this.__handle__) || 'http://www.w3.org/1999/xhtml';
+                }
+                return 'http://www.w3.org/1999/xhtml';
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'prefix', { get: function () { return null; }, configurable: true });
+        ElementProto.scrollIntoView = function () {};
+        ElementProto.scrollTo = function () {};
+        ElementProto.scrollBy = function () {};
+        ElementProto.scroll = function () {};
+        ElementProto.setPointerCapture = function () {};
+        ElementProto.releasePointerCapture = function () {};
+        ElementProto.hasPointerCapture = function () { return false; };
+        ElementProto.requestPointerLock = function () { return Promise.resolve(); };
+        NodeProto.isSameNode = function (other) { return this === other; };
+        NodeProto.isEqualNode = function (other) { return this === other; };
+        NodeProto.compareDocumentPosition = function (other) {
+            if (!other || this === other) return 0;
+            function rootOf(n) { var c = n; while (c.parentNode) c = c.parentNode; return c; }
+            if (rootOf(this) !== rootOf(other)) return 1 | 32;
+            if (this.contains(other)) return 16 | 4;
+            if (other.contains(this)) return 8 | 2;
+            var pathA = []; for (var a = this; a; a = a.parentNode) pathA.unshift(a);
+            var pathB = []; for (var b = other; b; b = b.parentNode) pathB.unshift(b);
+            var i = 0;
+            while (i < pathA.length && i < pathB.length && pathA[i] === pathB[i]) i++;
+            var parent = pathA[i - 1];
+            if (!parent) return 1 | 32;
+            var siblings = parent.childNodes;
+            var indexA = siblings.indexOf(pathA[i]);
+            var indexB = siblings.indexOf(pathB[i]);
+            return indexA < indexB ? 4 : 2;
+        };
+        DocumentProto.elementFromPoint = function () { return null; };
+        DocumentProto.elementsFromPoint = function () { return []; };
+        DocumentProto.createAttribute = function (name) {
+            name = String(name);
+            return { nodeType: 2, nodeName: name, name: name, localName: name, value: '', nodeValue: '', ownerElement: null, specified: true };
+        };
+
+        ElementProto.insertAdjacentHTML = function (position, html) {
+            position = String(position).toLowerCase();
+            var template = document.createElement('template');
+            template.innerHTML = String(html);
+            var fragment = template.content;
+            if (position === 'beforebegin') {
+                if (this.parentNode) this.parentNode.insertBefore(fragment, this);
+            } else if (position === 'afterbegin') {
+                var reference = this.firstChild;
+                while (fragment.firstChild) this.insertBefore(fragment.firstChild, reference);
+            } else if (position === 'beforeend') {
+                while (fragment.firstChild) this.appendChild(fragment.firstChild);
+            } else if (position === 'afterend') {
+                if (this.parentNode) this.parentNode.insertBefore(fragment, this.nextSibling);
+            } else {
+                throw new Error('insertAdjacentHTML: invalid position');
+            }
+        };
+        ElementProto.insertAdjacentElement = function (position, element) {
+            position = String(position).toLowerCase();
+            if (position === 'beforebegin') {
+                if (this.parentNode) this.parentNode.insertBefore(element, this);
+            } else if (position === 'afterbegin') {
+                this.insertBefore(element, this.firstChild);
+            } else if (position === 'beforeend') {
+                this.appendChild(element);
+            } else if (position === 'afterend') {
+                if (this.parentNode) this.parentNode.insertBefore(element, this.nextSibling);
+            }
+            return element;
+        };
+        ElementProto.insertAdjacentText = function (position, text) {
+            this.insertAdjacentElement(position, document.createTextNode(String(text)));
+        };
+        NodeProto.getElementsByTagName = function (tag) {
+            tag = String(tag);
+            if (tag === '*') return this.querySelectorAll('*');
+            return this.querySelectorAll(tag.toLowerCase());
+        };
+        NodeProto.getElementsByClassName = function (names) {
+            var classes = String(names).trim().split(/\s+/).filter(function (part) { return part.length > 0; });
+            if (!classes.length) return [];
+            var selector = classes.map(function (name) { return '.' + name; }).join('');
+            return this.querySelectorAll(selector);
+        };
+        NodeProto.getElementsByName = function (name) {
+            var all = this.querySelectorAll('[name]');
+            name = String(name);
+            var out = [];
+            for (var i = 0; i < all.length; i++) if (all[i].getAttribute('name') === name) out.push(all[i]);
+            return out;
+        };
         ElementProto.getBoundingClientRect = function () {
             return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
         };
@@ -1838,7 +2050,10 @@ pub fn install_dom_bindings_with_css(
         var __template_contents__ = {};
         Object.defineProperty(ElementProto, 'content', {
             get: function () {
-                if (__element_tag__(this) !== 'template') return undefined;
+                if (__element_tag__(this) !== 'template') {
+                    var value = this.getAttribute('content');
+                    return value === null ? '' : value;
+                }
                 var key = this.__handle__;
                 if (!__template_contents__[key]) {
                     var fragment = document.createDocumentFragment();
@@ -1847,6 +2062,9 @@ pub fn install_dom_bindings_with_css(
                     __template_contents__[key] = fragment;
                 }
                 return __template_contents__[key];
+            },
+            set: function (value) {
+                if (__element_tag__(this) !== 'template') this.setAttribute('content', String(value));
             },
             configurable: true
         });
@@ -2149,9 +2367,80 @@ pub fn install_dom_bindings_with_css(
         }
         PromiseRejectionEvent.prototype = Object.create(Event.prototype);
         PromiseRejectionEvent.prototype.constructor = PromiseRejectionEvent;
+        function PointerEvent(type, options) {
+            options = options || {};
+            MouseEvent.call(this, type, options);
+            this.pointerId = options.pointerId === undefined ? 0 : Number(options.pointerId);
+            this.width = options.width === undefined ? 1 : Number(options.width);
+            this.height = options.height === undefined ? 1 : Number(options.height);
+            this.pressure = options.pressure === undefined ? 0 : Number(options.pressure);
+            this.tangentialPressure = options.tangentialPressure === undefined ? 0 : Number(options.tangentialPressure);
+            this.tiltX = options.tiltX === undefined ? 0 : Number(options.tiltX);
+            this.tiltY = options.tiltY === undefined ? 0 : Number(options.tiltY);
+            this.pointerType = options.pointerType === undefined ? '' : String(options.pointerType);
+            this.isPrimary = !!options.isPrimary;
+        }
+        PointerEvent.prototype = Object.create(MouseEvent.prototype);
+        PointerEvent.prototype.constructor = PointerEvent;
+        function WheelEvent(type, options) {
+            options = options || {};
+            MouseEvent.call(this, type, options);
+            this.deltaX = options.deltaX === undefined ? 0 : Number(options.deltaX);
+            this.deltaY = options.deltaY === undefined ? 0 : Number(options.deltaY);
+            this.deltaZ = options.deltaZ === undefined ? 0 : Number(options.deltaZ);
+            this.deltaMode = options.deltaMode === undefined ? 0 : Number(options.deltaMode);
+        }
+        WheelEvent.prototype = Object.create(MouseEvent.prototype);
+        WheelEvent.prototype.constructor = WheelEvent;
+        function DragEvent(type, options) {
+            options = options || {};
+            MouseEvent.call(this, type, options);
+            this.dataTransfer = options.dataTransfer === undefined ? null : options.dataTransfer;
+        }
+        DragEvent.prototype = Object.create(MouseEvent.prototype);
+        DragEvent.prototype.constructor = DragEvent;
+        function ClipboardEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.clipboardData = options.clipboardData === undefined ? null : options.clipboardData;
+        }
+        ClipboardEvent.prototype = Object.create(Event.prototype);
+        ClipboardEvent.prototype.constructor = ClipboardEvent;
+        function CompositionEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.data = options.data === undefined ? '' : String(options.data);
+        }
+        CompositionEvent.prototype = Object.create(Event.prototype);
+        CompositionEvent.prototype.constructor = CompositionEvent;
+        function AnimationEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.animationName = options.animationName === undefined ? '' : String(options.animationName);
+            this.elapsedTime = options.elapsedTime === undefined ? 0 : Number(options.elapsedTime);
+            this.pseudoElement = options.pseudoElement === undefined ? '' : String(options.pseudoElement);
+        }
+        AnimationEvent.prototype = Object.create(Event.prototype);
+        AnimationEvent.prototype.constructor = AnimationEvent;
+        function TransitionEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.propertyName = options.propertyName === undefined ? '' : String(options.propertyName);
+            this.elapsedTime = options.elapsedTime === undefined ? 0 : Number(options.elapsedTime);
+            this.pseudoElement = options.pseudoElement === undefined ? '' : String(options.pseudoElement);
+        }
+        TransitionEvent.prototype = Object.create(Event.prototype);
+        TransitionEvent.prototype.constructor = TransitionEvent;
         globalThis.Event = Event;
         globalThis.CustomEvent = CustomEvent;
         globalThis.MouseEvent = MouseEvent;
+        globalThis.PointerEvent = PointerEvent;
+        globalThis.WheelEvent = WheelEvent;
+        globalThis.DragEvent = DragEvent;
+        globalThis.ClipboardEvent = ClipboardEvent;
+        globalThis.CompositionEvent = CompositionEvent;
+        globalThis.AnimationEvent = AnimationEvent;
+        globalThis.TransitionEvent = TransitionEvent;
         globalThis.KeyboardEvent = KeyboardEvent;
         globalThis.FocusEvent = FocusEvent;
         globalThis.InputEvent = InputEvent;
@@ -2287,6 +2576,15 @@ pub fn install_dom_bindings_with_css(
         } catch (e) {}
 
         var document = __wrap__(__rust_document_root__());
+        // Parsed scripts are executed by the pipeline in document order. Mark
+        // them so moving/re-inserting their DOM nodes (for example React's
+        // Suspense/hydration swap) never re-executes them as runtime scripts.
+        try {
+            var __parsed_script_nodes__ = document.querySelectorAll('script');
+            for (var __psi__ = 0; __psi__ < __parsed_script_nodes__.length; __psi__++) {
+                __runtime_scripts_started__[__parsed_script_nodes__[__psi__].__handle__] = true;
+            }
+        } catch (e) {}
         document.body;
     "#)?;
     Ok(())
@@ -2308,7 +2606,8 @@ pub fn install_dom_bindings_for_html(
 fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> QjsResult<()> {
     macro_rules! native {
         ($name:expr, $closure:expr) => {
-            ctx.globals().set($name, Function::new(ctx.clone(), $closure)?)?;
+            ctx.globals()
+                .set($name, Function::new(ctx.clone(), $closure)?)?;
         };
     }
 
@@ -2338,7 +2637,9 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
                 return String::new();
             };
             match node.kind() {
-                crate::dom::node::NodeKind::Element(element) => element.tag_name.to_ascii_uppercase(),
+                crate::dom::node::NodeKind::Element(element) => {
+                    element.tag_name.to_ascii_uppercase()
+                }
                 crate::dom::node::NodeKind::Text(_) => "#text".to_string(),
                 crate::dom::node::NodeKind::Comment(_) => "#comment".to_string(),
                 crate::dom::node::NodeKind::Document => "#document".to_string(),
@@ -2355,7 +2656,11 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
             let Some(id) = registry.node_for(handle as usize) else {
                 return String::new();
             };
-            registry.document.borrow().text_content(id).unwrap_or_default()
+            registry
+                .document
+                .borrow()
+                .text_content(id)
+                .unwrap_or_default()
         }
     });
 
@@ -2431,7 +2736,12 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
             let Some(id) = registry.node_for(handle as usize) else {
                 return -1.0;
             };
-            let sibling = registry.document.borrow().previous_sibling(id).ok().flatten();
+            let sibling = registry
+                .document
+                .borrow()
+                .previous_sibling(id)
+                .ok()
+                .flatten();
             match sibling {
                 Some(sibling_id) => registry.handle_for(sibling_id) as f64,
                 None => -1.0,
@@ -2497,7 +2807,10 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
             ) else {
                 return;
             };
-            let _ = registry.document.borrow_mut().append_child(parent_id, child_id);
+            let _ = registry
+                .document
+                .borrow_mut()
+                .append_child(parent_id, child_id);
         }
     });
 
@@ -2510,7 +2823,10 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
             ) else {
                 return;
             };
-            let _ = registry.document.borrow_mut().remove_child(parent_id, child_id);
+            let _ = registry
+                .document
+                .borrow_mut()
+                .remove_child(parent_id, child_id);
         }
     });
 
@@ -2596,6 +2912,25 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_namespace_uri__", {
+        let registry = registry.clone();
+        move |handle: f64| -> String {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return String::new();
+            };
+            registry
+                .document
+                .borrow()
+                .node(id)
+                .ok()
+                .and_then(|node| match node.kind() {
+                    crate::dom::node::NodeKind::Element(element) => Some(element.namespace.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        }
+    });
+
     native!("__rust_tag_name__", {
         let registry = registry.clone();
         move |handle: f64| -> String {
@@ -2676,10 +3011,7 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
             let Some(id) = registry.node_for(handle as usize) else {
                 return;
             };
-            let _ = registry
-                .document
-                .borrow_mut()
-                .remove_attribute(id, &name);
+            let _ = registry.document.borrow_mut().remove_attribute(id, &name);
         }
     });
 
@@ -2892,7 +3224,10 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
             } else {
                 ShadowRootMode::Open
             };
-            let created = registry.document.borrow_mut().create_shadow_root(host, mode);
+            let created = registry
+                .document
+                .borrow_mut()
+                .create_shadow_root(host, mode);
             match created {
                 Ok(root_id) => registry.handle_for(root_id) as f64,
                 Err(_) => -1.0,
@@ -2962,13 +3297,43 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
     native!("__rust_computed_style_json__", {
         let registry = registry.clone();
         move |handle: f64| -> String {
-            let Some(id) = registry.node_for(handle as usize) else {
+            if registry.node_for(handle as usize).is_none() {
                 return "{}".to_string();
+            }
+            let revision = {
+                let document = registry.document.borrow();
+                let stylesheet = registry.stylesheet.borrow();
+                (document.revision(), stylesheet.revision())
             };
-            let document = registry.document.borrow();
-            let stylesheet = registry.stylesheet.borrow();
-            let style = compute_style(&document, &stylesheet, id, (1200, 800));
-            serde_json::to_string(style.properties()).unwrap_or_else(|_| "{}".to_string())
+            let needs_recompute = registry.computed_styles.borrow().revision != revision;
+            if needs_recompute {
+                let serialized = {
+                    let document = registry.document.borrow();
+                    let stylesheet = registry.stylesheet.borrow();
+                    let styles = compute_styles(&document, &stylesheet, (1200, 800));
+                    let mut serialized = HashMap::with_capacity(styles.len());
+                    for (node_id, style) in styles {
+                        let style_handle = registry.handle_for(node_id);
+                        serialized.insert(
+                            style_handle,
+                            serde_json::to_string(style.properties())
+                                .unwrap_or_else(|_| "{}".to_string()),
+                        );
+                    }
+                    serialized
+                };
+                *registry.computed_styles.borrow_mut() = ComputedStyleCache {
+                    revision,
+                    styles: serialized,
+                };
+            }
+            registry
+                .computed_styles
+                .borrow()
+                .styles
+                .get(&(handle as usize))
+                .cloned()
+                .unwrap_or_else(|| "{}".to_string())
         }
     });
 
@@ -3090,8 +3455,20 @@ fn serialize_node(document: &Document, id: NodeId, out: &mut String) {
             out.push('>');
             let void = matches!(
                 element.tag_name.as_str(),
-                "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link"
-                    | "meta" | "param" | "source" | "track" | "wbr"
+                "area"
+                    | "base"
+                    | "br"
+                    | "col"
+                    | "embed"
+                    | "hr"
+                    | "img"
+                    | "input"
+                    | "link"
+                    | "meta"
+                    | "param"
+                    | "source"
+                    | "track"
+                    | "wbr"
             );
             if !void {
                 out.push_str(&serialize_children(document, id));

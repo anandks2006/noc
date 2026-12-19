@@ -280,6 +280,83 @@ var console = {
 //   performance.now()      -> monotonic milliseconds from the Rust `Instant` bridge
 //   performance.mark(name) -> records {name, startTime} only; it deliberately has
 //                             no real User Timing / navigation-timing semantics.
+var __performance_measures__ = [];
+var __performance_resources__ = [];
+var __performance_navigation__ = null;
+function __performance_navigation_entry__() {
+    if (__performance_navigation__ === null) {
+        var entry = {
+            name: String(location.href),
+            entryType: 'navigation',
+            startTime: 0,
+            duration: performance.now(),
+            initiatorType: 'navigation',
+            type: 'navigate',
+            redirectCount: 0,
+            nextHopProtocol: 'h2',
+            workerStart: 0,
+            redirectStart: 0,
+            redirectEnd: 0,
+            fetchStart: 0,
+            domainLookupStart: 0,
+            domainLookupEnd: 0,
+            connectStart: 0,
+            connectEnd: 0,
+            secureConnectionStart: 0,
+            requestStart: 0,
+            responseStart: 0,
+            responseEnd: 0,
+            domLoading: 0,
+            domInteractive: 0,
+            domContentLoadedEventStart: 0,
+            domContentLoadedEventEnd: 0,
+            domComplete: 0,
+            loadEventStart: 0,
+            loadEventEnd: 0,
+            transferSize: 0,
+            encodedBodySize: 0,
+            decodedBodySize: 0,
+            responseStatus: 200,
+            serverTiming: []
+        };
+        try { Object.defineProperty(entry, 'toJSON', { value: function () { return entry; }, enumerable: false }); } catch (e) {}
+        __performance_navigation__ = entry;
+    }
+    return __performance_navigation__;
+}
+function __perf_record_resource__(name, initiatorType, options) {
+    options = options || {};
+    var start = options.startTime === undefined ? performance.now() : options.startTime;
+    var duration = options.duration === undefined ? 0 : options.duration;
+    var entry = {
+        name: String(name || ''),
+        entryType: 'resource',
+        startTime: start,
+        duration: duration,
+        initiatorType: String(initiatorType || 'other'),
+        nextHopProtocol: 'h2',
+        workerStart: 0,
+        redirectStart: 0,
+        redirectEnd: 0,
+        fetchStart: start,
+        domainLookupStart: start,
+        domainLookupEnd: start,
+        connectStart: start,
+        connectEnd: start,
+        secureConnectionStart: start,
+        requestStart: start,
+        responseStart: start + duration,
+        responseEnd: start + duration,
+        transferSize: options.transferSize === undefined ? 0 : options.transferSize,
+        encodedBodySize: options.encodedBodySize === undefined ? 0 : options.encodedBodySize,
+        decodedBodySize: options.decodedBodySize === undefined ? 0 : options.decodedBodySize,
+        responseStatus: options.responseStatus === undefined ? 200 : options.responseStatus,
+        deliveryType: '',
+        serverTiming: []
+    };
+    __performance_resources__.push(entry);
+    return entry;
+}
 var performance = {
     get timeOrigin() {
         if (__perf_time_origin__ === null) {
@@ -288,19 +365,54 @@ var performance = {
         return __perf_time_origin__;
     },
     now: function () { return __perf_now__(); },
-    mark: function (name) {
+    mark: function (name, options) {
         var entry = {
             name: String(name),
             entryType: 'mark',
             startTime: performance.now(),
             duration: 0
         };
+        if (options && options.detail !== undefined) entry.detail = options.detail;
         __performance_marks__.push(entry);
         return entry;
     },
-    getEntriesByName: function (name) {
-        return __performance_marks__.filter(function (m) { return m.name === String(name); });
+    getEntriesByName: function (name, type) {
+        name = String(name);
+        var out = [];
+        if (!type || type === 'mark') out = out.concat(__performance_marks__.filter(function (m) { return m.name === name; }));
+        if (!type || type === 'measure') out = out.concat(__performance_measures__.filter(function (m) { return m.name === name; }));
+        if (!type || type === 'resource') out = out.concat(__performance_resources__.filter(function (m) { return m.name === name; }));
+        if (!type || type === 'navigation') {
+            var nav = __performance_navigation_entry__();
+            if (nav.name === name) out.push(nav);
+        }
+        return out;
     },
+    getEntriesByType: function (type) {
+        type = String(type);
+        if (type === 'mark') return __performance_marks__.slice();
+        if (type === 'measure') return __performance_measures__.slice();
+        if (type === 'resource') return __performance_resources__.slice();
+        if (type === 'navigation') return [__performance_navigation_entry__()];
+        return [];
+    },
+    getEntries: function () {
+        return __performance_marks__.slice()
+            .concat(__performance_measures__)
+            .concat(__performance_resources__)
+            .concat([__performance_navigation_entry__()]);
+    },
+    measure: function (name, startMark, endMark) {
+        var entry = { name: String(name), entryType: 'measure', startTime: performance.now(), duration: 0 };
+        __performance_measures__.push(entry);
+        return entry;
+    },
+    clearMeasures: function (name) {
+        if (name === undefined) { __performance_measures__ = []; }
+        else { __performance_measures__ = __performance_measures__.filter(function (m) { return m.name !== String(name); }); }
+    },
+    clearResourceTimings: function () { __performance_resources__ = []; },
+    setResourceTimingBufferSize: function () {},
     clearMarks: function (name) {
         if (name === undefined) { __performance_marks__ = []; }
         else { __performance_marks__ = __performance_marks__.filter(function (m) { return m.name !== String(name); }); }
@@ -1105,3 +1217,69 @@ function TextEncoderStream() {
         }
     };
 }
+
+// Minimal TextDecoderStream plus common ReadableStream helpers.
+ReadableStream.prototype.tee = function () {
+    var reader = this.getReader();
+    var branch1 = new ReadableStream({});
+    var branch2 = new ReadableStream({});
+    var c1 = branch1._state.controller;
+    var c2 = branch2._state.controller;
+    (function pump() {
+        reader.read().then(function (res) {
+            if (res.done) { c1.close(); c2.close(); return; }
+            c1.enqueue(res.value);
+            c2.enqueue(res.value);
+            pump();
+        }, function (e) { c1.error(e); c2.error(e); });
+    })();
+    return [branch1, branch2];
+};
+if (typeof Symbol !== 'undefined' && Symbol.asyncIterator) {
+    ReadableStream.prototype[Symbol.asyncIterator] = function () {
+        var reader = this.getReader();
+        return {
+            next: function () { return reader.read(); },
+            return: function () { if (reader.cancel) reader.cancel(); return Promise.resolve({ done: true, value: undefined }); }
+        };
+    };
+}
+function TextDecoderStream(encoding, options) {
+    if (!(this instanceof TextDecoderStream)) return new TextDecoderStream(encoding, options);
+    var decoder = new TextDecoder(encoding, options);
+    var readable = new ReadableStream({});
+    var controller = readable._state.controller;
+    this.readable = readable;
+    this.writable = {
+        locked: false,
+        getWriter: function () {
+            return {
+                write: function (chunk) {
+                    try {
+                        var bytes = chunk;
+                        if (typeof chunk === 'string') {
+                            var text = chunk;
+                            if (text) controller.enqueue(text);
+                            return Promise.resolve();
+                        }
+                        var out = decoder.decode(bytes, { stream: true });
+                        if (out) controller.enqueue(out);
+                        return Promise.resolve();
+                    } catch (e) { return Promise.reject(e); }
+                },
+                close: function () {
+                    try {
+                        var tail = decoder.decode();
+                        if (tail) controller.enqueue(tail);
+                        controller.close();
+                        return Promise.resolve();
+                    } catch (e) { return Promise.reject(e); }
+                },
+                abort: function (e) { controller.error(e); return Promise.resolve(); },
+                releaseLock: function () {},
+                get closed() { return Promise.resolve(); }
+            };
+        }
+    };
+}
+globalThis.TextDecoderStream = TextDecoderStream;

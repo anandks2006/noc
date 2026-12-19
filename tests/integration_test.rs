@@ -525,10 +525,7 @@ fn test_node_filter_tree_walker_and_iterator() {
   ].join('|');
 </script></body></html>"#;
         let output = run_pipeline(html).expect("pipeline failed");
-        assert_eq!(
-            output,
-            "a,b|root,a,b|5|4294967295|3|function|function"
-        );
+        assert_eq!(output, "a,b|root,a,b|5|4294967295|3|function|function");
     });
 }
 
@@ -750,8 +747,7 @@ fn test_deep_module_native_recursion_is_catchable() {
                     function descend(n) { return descend.call(null, n + 1); }
                     try { descend(0); } catch (e) { globalThis.__deep_result__ = e.name; }
                 "#;
-                let module =
-                    Module::declare(ctx.clone(), "deep-module", source).expect("declare");
+                let module = Module::declare(ctx.clone(), "deep-module", source).expect("declare");
                 let (_module, promise) = module.eval().expect("module eval");
                 ctx.drain_jobs().expect("drain jobs");
                 let _ = promise.finish::<rquickjs::Value>();
@@ -769,8 +765,10 @@ fn test_deep_module_native_recursion_is_catchable() {
 
 #[test]
 fn test_mutation_observer_child_attributes_character_data() {
-    timed("test_mutation_observer_child_attributes_character_data", || {
-        let html = r#"<html><body><div id="box">hello</div><script>
+    timed(
+        "test_mutation_observer_child_attributes_character_data",
+        || {
+            let html = r#"<html><body><div id="box">hello</div><script>
   var box = document.getElementById('box');
   var text = box.firstChild;
   var log = [];
@@ -797,12 +795,13 @@ fn test_mutation_observer_child_attributes_character_data() {
   box.removeChild(span);
   document.body.innerText = 'after-script';
 </script></body></html>"#;
-        let output = run_pipeline(html).expect("pipeline failed");
-        assert_eq!(
+            let output = run_pipeline(html).expect("pipeline failed");
+            assert_eq!(
             output,
             "async=script|childList:box:+1:-0|attributes:other:data-x:null|attributes:other:data-x:1|characterData:text:hello|childList:box:+0:-1|mo=true|rec=true"
         );
-    });
+        },
+    );
 }
 
 #[test]
@@ -1465,7 +1464,7 @@ fn spawn_module_server() -> (
                 "/page.html" => (
                     "200 OK",
                     "text/html; charset=utf-8",
-                    "<!DOCTYPE html><html><body><script type=\"module\">import './bad.js';</script><script>document.body.innerText = 'errors:' + __noc_errors__.length + ':' + (__noc_errors__[0] ? __noc_errors__[0].message : '');</script></body></html>",
+                    "<!DOCTYPE html><html><body><script type=\"module\">import './bad.js';</script><script>window.addEventListener('load', function () { document.body.innerText = 'errors:' + __noc_errors__.length + ':' + (__noc_errors__[0] ? __noc_errors__[0].message : ''); });</script></body></html>",
                 ),
                 _ => ("200 OK", "text/javascript; charset=utf-8", "export const unknown = true;"),
             };
@@ -1712,13 +1711,13 @@ fn test_interactive_preview_fires_before_settle() {
         preview_text.contains("static shell text"),
         "preview should contain static content, got {preview_text:?}"
     );
-    assert!(ready_after_preview, "on_ready must only run after the preview");
+    assert!(
+        ready_after_preview,
+        "on_ready must only run after the preview"
+    );
 }
 
-fn spawn_static_html_server(
-    html: &'static str,
-    css: Option<&'static str>,
-) -> String {
+fn spawn_static_html_server(html: &'static str, css: Option<&'static str>) -> String {
     use std::io::{Read, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind html server");
@@ -1859,9 +1858,15 @@ fn test_interactive_render_semantic_structure() {
     assert!(snapshot.contains("# Top"), "heading marker: {snapshot}");
     assert!(snapshot.contains("- alpha"), "list marker: {snapshot}");
     assert!(snapshot.contains("1. first"), "numbered list: {snapshot}");
-    assert!(snapshot.contains("Name | Age"), "table header row: {snapshot}");
-    assert!(snapshot.contains("Alice | 42"), "table body row: {snapshot}");
-}
+    assert!(
+        snapshot.contains("Name | Age"),
+        "table header row: {snapshot}"
+    );
+    assert!(
+        snapshot.contains("Alice | 42"),
+        "table body row: {snapshot}"
+    );
+}
 
 #[test]
 fn test_css_combinators_pseudos_and_query_selector() {
@@ -1916,8 +1921,20 @@ ul li:nth-child(2) { display: none; }
 <ul><li>ONE</li><li>NTH</li><li>THREE</li></ul>
 </body></html>"#;
     let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
-    for hidden in ["DESC", "CHILD", "ADJ", "SPECIFIC", "VARHIDDEN", "FIRST", "NTH", "LAST"] {
-        assert!(!output.contains(hidden), "expected {hidden} hidden, got:\n{output}");
+    for hidden in [
+        "DESC",
+        "CHILD",
+        "ADJ",
+        "SPECIFIC",
+        "VARHIDDEN",
+        "FIRST",
+        "NTH",
+        "LAST",
+    ] {
+        assert!(
+            !output.contains(hidden),
+            "expected {hidden} hidden, got:\n{output}"
+        );
     }
     for visible in [
         "NESTEDVISIBLE",
@@ -1929,7 +1946,10 @@ ul li:nth-child(2) { display: none; }
         "THREE",
         "KEEP",
     ] {
-        assert!(output.contains(visible), "expected {visible} visible, got:\n{output}");
+        assert!(
+            output.contains(visible),
+            "expected {visible} visible, got:\n{output}"
+        );
     }
 }
 
@@ -2081,8 +2101,15 @@ fn test_render_image_alt_text_and_placeholder() {
 <p><img alt=""></p>
 </body></html>"#;
     let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
-    assert!(output.contains("[image: a red fox]"), "alt text missing:\n{output}");
-    assert_eq!(output.matches("[image]").count(), 2, "placeholders missing:\n{output}");
+    assert!(
+        output.contains("[image: a red fox]"),
+        "alt text missing:\n{output}"
+    );
+    assert_eq!(
+        output.matches("[image]").count(),
+        2,
+        "placeholders missing:\n{output}"
+    );
 }
 
 #[test]
@@ -2097,13 +2124,18 @@ fn test_interactive_render_image_alt_text() {
         .expect("spawn session thread");
     use noc_spike::interactive::{Command, UiEvent};
     let text = match evt_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(UiEvent::Loaded { snapshot, .. }) | Ok(UiEvent::Preview { snapshot, .. }) => snapshot.text,
+        Ok(UiEvent::Loaded { snapshot, .. }) | Ok(UiEvent::Preview { snapshot, .. }) => {
+            snapshot.text
+        }
         other => panic!("expected a snapshot, got {other:?}"),
     };
     let _ = cmd_tx.send(Command::Quit);
     let _ = handle.join();
     assert!(text.contains("[image: diagram]"), "got:\n{text}");
-    assert!(text.contains("[image: linked]"), "link-only image lost its alt:\n{text}");
+    assert!(
+        text.contains("[image: linked]"),
+        "link-only image lost its alt:\n{text}"
+    );
 }
 
 #[test]
@@ -2166,9 +2198,18 @@ setTimeout(function () {
     assert!(before.contains("CLASSY_TEXT"), "initial snapshot: {before}");
     assert!(before.contains("STYLED_TEXT"), "initial snapshot: {before}");
     let after = after.expect("class/style change must trigger a re-render");
-    assert!(!after.contains("CLASSY_TEXT"), "class change not re-evaluated: {after}");
-    assert!(!after.contains("STYLED_TEXT"), "style change not re-evaluated: {after}");
-    assert!(after.contains("KEEP_TEXT"), "unrelated text disappeared: {after}");
+    assert!(
+        !after.contains("CLASSY_TEXT"),
+        "class change not re-evaluated: {after}"
+    );
+    assert!(
+        !after.contains("STYLED_TEXT"),
+        "style change not re-evaluated: {after}"
+    );
+    assert!(
+        after.contains("KEEP_TEXT"),
+        "unrelated text disappeared: {after}"
+    );
 }
 
 #[test]
@@ -2206,7 +2247,10 @@ fn test_dynamic_import_failure_is_catchable() {
         noc_spike::ModuleBudget::default(),
     );
     let out = result.expect("dynamic import failure must be catchable");
-    assert!(out.starts_with("caught:"), "expected catchable error, got {out}");
+    assert!(
+        out.starts_with("caught:"),
+        "expected catchable error, got {out}"
+    );
 }
 
 #[test]
@@ -2410,7 +2454,10 @@ fn test_message_error_and_rejection_events() {
   ].join('|');
 </script></body></html>"#;
     let output = noc_spike::run_pipeline(html).expect("pipeline failed");
-    assert_eq!(output, "true|message|1|https://example.test|bad|a.js|3|4|why|true");
+    assert_eq!(
+        output,
+        "true|message|1|https://example.test|bad|a.js|3|4|why|true"
+    );
 }
 
 #[test]
@@ -2533,7 +2580,10 @@ fn test_common_element_methods() {
   ].join('|');
 </script></body></html>"#;
     let output = noc_spike::run_pipeline(html).expect("pipeline failed");
-    assert_eq!(output, "false|true|true|true|true|span|true|0|0|true|function");
+    assert_eq!(
+        output,
+        "false|true|true|true|true|span|true|0|0|true|function"
+    );
 }
 
 #[test]
@@ -2594,9 +2644,13 @@ fn test_fetch_post_headers_body_and_response_headers() {
             let mut tmp = [0u8; 4096];
             loop {
                 let n = stream.read(&mut tmp).unwrap_or(0);
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 buf.extend_from_slice(&tmp[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
             }
             let headers = String::from_utf8_lossy(&buf).to_string();
             let path = headers
@@ -2620,11 +2674,16 @@ fn test_fetch_post_headers_body_and_response_headers() {
                 .find_map(|line| line.strip_prefix("content-length:"))
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .unwrap_or(0);
-            let header_end = headers.find("\r\n\r\n").map(|i| i + 4).unwrap_or(headers.len());
+            let header_end = headers
+                .find("\r\n\r\n")
+                .map(|i| i + 4)
+                .unwrap_or(headers.len());
             let mut have = headers.len().saturating_sub(header_end);
             while have < length {
                 let n = stream.read(&mut tmp).unwrap_or(0);
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 buf.extend_from_slice(&tmp[..n]);
                 have += n;
             }
@@ -2642,8 +2701,8 @@ fn test_fetch_post_headers_body_and_response_headers() {
         }
     });
 
-    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
-        .expect("pipeline failed");
+    let output =
+        noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("pipeline failed");
     assert_eq!(output, "true|true|true|201|yes");
 }
 
@@ -2684,10 +2743,12 @@ fn test_fetch_cookie_jar_persists_set_cookie() {
                 let response = "HTTP/1.1 200 OK\r\nSet-Cookie: noc_test_cookie=abc123; Path=/\r\nContent-Length: 3\r\nConnection: close\r\n\r\nset";
                 let _ = stream.write_all(response.as_bytes());
             } else {
-                let has_cookie = request
-                    .to_lowercase()
-                    .contains("noc_test_cookie=abc123");
-                let body = if has_cookie { "cookie=yes" } else { "cookie=no" };
+                let has_cookie = request.to_lowercase().contains("noc_test_cookie=abc123");
+                let body = if has_cookie {
+                    "cookie=yes"
+                } else {
+                    "cookie=no"
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -2698,8 +2759,8 @@ fn test_fetch_cookie_jar_persists_set_cookie() {
         }
     });
 
-    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
-        .expect("pipeline failed");
+    let output =
+        noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("pipeline failed");
     assert_eq!(output, "cookie=yes");
 }
 
@@ -2737,10 +2798,12 @@ fn test_local_storage_persists_across_page_loads() {
     let a_html = r#"<!DOCTYPE html><html><body><script>
   localStorage.setItem('noc_persist_key', 'value123');
   document.body.innerText = 'set';
-</script></body></html>"#.to_string();
+</script></body></html>"#
+        .to_string();
     let b_html = r#"<!DOCTYPE html><html><body><script>
   document.body.innerText = 'stored=' + localStorage.getItem('noc_persist_key');
-</script></body></html>"#.to_string();
+</script></body></html>"#
+        .to_string();
 
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -2753,7 +2816,11 @@ fn test_local_storage_persists_across_page_loads() {
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
                 .unwrap_or("/");
-            let body = if path == "/a.html" { a_html.as_str() } else { b_html.as_str() };
+            let body = if path == "/a.html" {
+                a_html.as_str()
+            } else {
+                b_html.as_str()
+            };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -2763,11 +2830,9 @@ fn test_local_storage_persists_across_page_loads() {
         }
     });
 
-    let first = noc_spike::run_pipeline_from_url(&format!("{base}/a.html"))
-        .expect("page A");
+    let first = noc_spike::run_pipeline_from_url(&format!("{base}/a.html")).expect("page A");
     assert_eq!(first, "set");
-    let second = noc_spike::run_pipeline_from_url(&format!("{base}/b.html"))
-        .expect("page B");
+    let second = noc_spike::run_pipeline_from_url(&format!("{base}/b.html")).expect("page B");
     assert_eq!(second, "stored=value123");
 }
 
@@ -2782,7 +2847,8 @@ fn test_document_cookie_write_reaches_fetch_cookie_jar() {
   document.cookie = 'js_cookie=yes; path=/';
   fetch('/check').then(function (r) { return r.text(); })
     .then(function (text) { document.body.innerText = text; });
-</script></body></html>"#.to_string();
+</script></body></html>"#
+        .to_string();
     let html_for_thread = html.clone();
 
     std::thread::spawn(move || {
@@ -2817,8 +2883,7 @@ fn test_document_cookie_write_reaches_fetch_cookie_jar() {
         }
     });
 
-    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
-        .expect("pipeline");
+    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("pipeline");
     assert_eq!(output, "js-cookie=yes");
 }
 
@@ -3022,8 +3087,8 @@ fn test_cookie_model_matches_browser_visibility_rules() {
         }
     });
 
-    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
-        .expect("root page pipeline");
+    let output =
+        noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("root page pipeline");
     let js_line = output
         .lines()
         .find(|line| line.starts_with("js="))
@@ -3162,10 +3227,16 @@ fn test_native_post_form_submission_end_to_end() {
 
             let (status, extra_headers, body) = match path.as_str() {
                 "/form-post" => ("200 OK", String::new(), form_page("/submit", "FORM_POST")),
-                "/form-redirect" => {
-                    ("200 OK", String::new(), form_page("/submit-redirect", "FORM_REDIRECT"))
-                }
-                "/form-error" => ("200 OK", String::new(), form_page("/submit-error", "FORM_ERROR")),
+                "/form-redirect" => (
+                    "200 OK",
+                    String::new(),
+                    form_page("/submit-redirect", "FORM_REDIRECT"),
+                ),
+                "/form-error" => (
+                    "200 OK",
+                    String::new(),
+                    form_page("/submit-error", "FORM_ERROR"),
+                ),
                 "/submit" => (
                     "200 OK",
                     String::new(),
@@ -3263,19 +3334,23 @@ fn test_native_post_form_submission_end_to_end() {
 
     let log = log.lock().unwrap();
     assert!(
-        log.iter().any(|entry| entry.starts_with("/submit|POST|application/x-www-form-urlencoded|")),
+        log.iter()
+            .any(|entry| entry.starts_with("/submit|POST|application/x-www-form-urlencoded|")),
         "no urlencoded POST observed: {log:?}"
     );
     assert!(
-        log.iter().any(|entry| entry.starts_with("/submit-redirect|POST|")),
+        log.iter()
+            .any(|entry| entry.starts_with("/submit-redirect|POST|")),
         "no redirect POST observed: {log:?}"
     );
     assert!(
-        log.iter().any(|entry| entry.starts_with("/submit-error|POST|")),
+        log.iter()
+            .any(|entry| entry.starts_with("/submit-error|POST|")),
         "no error POST observed: {log:?}"
     );
     assert!(
-        log.iter().any(|entry| entry.starts_with("/after-redirect|GET|")),
+        log.iter()
+            .any(|entry| entry.starts_with("/after-redirect|GET|")),
         "redirect target was not fetched with GET: {log:?}"
     );
 }
@@ -3368,21 +3443,34 @@ fn test_fetch_cors_abort_scheme_and_redirects() {
         let mut buf = [0u8; 4096];
         loop {
             let n = stream.read(&mut buf).unwrap_or(0);
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             data.extend_from_slice(&buf[..n]);
-            if data.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
         }
-        let header_end = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(data.len());
+        let header_end = data
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(data.len());
         let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
-        let length = headers.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok()).flatten()
-        }).unwrap_or(0);
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
         let mut body = data.get(header_end + 4..).unwrap_or(&[]).to_vec();
         while body.len() < length {
             let n = stream.read(&mut buf).unwrap_or(0);
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             body.extend_from_slice(&buf[..n]);
         }
         (headers, body)
@@ -3402,50 +3490,109 @@ fn test_fetch_cors_abort_scheme_and_redirects() {
             let first = headers.lines().next().unwrap_or("");
             let method = first.split_whitespace().next().unwrap_or("GET").to_string();
             let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let origin = headers.lines().find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("origin").then(|| value.trim().to_string())
-            }).unwrap_or_default();
-            let cookie = headers.lines().any(|line| {
-                line.to_ascii_lowercase().contains("noc_cors_cookie=1")
-            });
+            let origin = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("origin")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_default();
+            let cookie = headers
+                .lines()
+                .any(|line| line.to_ascii_lowercase().contains("noc_cors_cookie=1"));
             let acao = format!("Access-Control-Allow-Origin: {origin}\r\n");
             let (status, extra, body) = match (method.as_str(), path.as_str()) {
                 ("OPTIONS", "/preflight") => {
-                    seen_for_thread.lock().unwrap().push("preflight".to_string());
+                    seen_for_thread
+                        .lock()
+                        .unwrap()
+                        .push("preflight".to_string());
                     ("204 No Content", format!("{acao}Access-Control-Allow-Methods: POST\r\nAccess-Control-Allow-Headers: content-type\r\n"), String::new())
                 }
                 ("POST", "/preflight") => ("200 OK", acao.clone(), "pre-ok".to_string()),
                 ("OPTIONS", "/preflight-bad") => {
-                    seen_for_thread.lock().unwrap().push("preflight-bad".to_string());
+                    seen_for_thread
+                        .lock()
+                        .unwrap()
+                        .push("preflight-bad".to_string());
                     ("204 No Content", format!("{acao}Access-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Headers: content-type\r\n"), String::new())
                 }
                 ("GET", "/cors-ok") => ("200 OK", acao.clone(), "ok".to_string()),
                 ("GET", "/cors-bad") => ("200 OK", String::new(), "bad".to_string()),
-                ("GET", "/echo-cookie") => ("200 OK", format!("{acao}Access-Control-Allow-Credentials: true\r\n"), format!("cookie={}", if cookie { "yes" } else { "no" })),
-                ("GET", "/echo-cookie-nocred") => ("200 OK", acao.clone(), format!("cookie={}", if cookie { "yes" } else { "no" })),
+                ("GET", "/echo-cookie") => (
+                    "200 OK",
+                    format!("{acao}Access-Control-Allow-Credentials: true\r\n"),
+                    format!("cookie={}", if cookie { "yes" } else { "no" }),
+                ),
+                ("GET", "/echo-cookie-nocred") => (
+                    "200 OK",
+                    acao.clone(),
+                    format!("cookie={}", if cookie { "yes" } else { "no" }),
+                ),
                 ("GET", "/echo-cookie-raw") => {
-                    let raw = headers.lines().find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("cookie").then(|| value.trim().to_string())
-                    }).unwrap_or_default();
-                    ("200 OK", format!("{acao}Access-Control-Allow-Credentials: true\r\n"), format!("cookies={raw}"))
+                    let raw = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("cookie")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    (
+                        "200 OK",
+                        format!("{acao}Access-Control-Allow-Credentials: true\r\n"),
+                        format!("cookies={raw}"),
+                    )
                 }
                 ("GET", "/slow") => {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     ("200 OK", acao.clone(), "slow".to_string())
                 }
-                ("GET", "/loop") => ("302 Found", format!("{acao}Location: /loop\r\n"), String::new()),
-                ("POST", "/redirect307") => ("307 Temporary Redirect", format!("{acao}Location: {api_base_for_thread}/method\r\n"), String::new()),
-                ("POST", "/redirect-303") => ("303 See Other", format!("{acao}Location: {api_base_for_thread}/method\r\n"), String::new()),
-                ("GET", "/redirect-bad") => ("302 Found", "Location: /cors-bad\r\n".to_string(), String::new()),
-                ("GET", "/redirect-good") => ("302 Found", format!("{acao}Location: /cors-ok\r\n"), String::new()),
+                ("GET", "/loop") => (
+                    "302 Found",
+                    format!("{acao}Location: /loop\r\n"),
+                    String::new(),
+                ),
+                ("POST", "/redirect307") => (
+                    "307 Temporary Redirect",
+                    format!("{acao}Location: {api_base_for_thread}/method\r\n"),
+                    String::new(),
+                ),
+                ("POST", "/redirect-303") => (
+                    "303 See Other",
+                    format!("{acao}Location: {api_base_for_thread}/method\r\n"),
+                    String::new(),
+                ),
+                ("GET", "/redirect-bad") => (
+                    "302 Found",
+                    "Location: /cors-bad\r\n".to_string(),
+                    String::new(),
+                ),
+                ("GET", "/redirect-good") => (
+                    "302 Found",
+                    format!("{acao}Location: /cors-ok\r\n"),
+                    String::new(),
+                ),
                 ("POST", "/method") | ("GET", "/method") => {
-                    let ctype = headers.lines().find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-type").then(|| value.trim().to_string())
-                    }).unwrap_or_default();
-                    ("200 OK", acao.clone(), format!("method={} body={} ct={}", method, String::from_utf8_lossy(&body), ctype))
+                    let ctype = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-type")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    (
+                        "200 OK",
+                        acao.clone(),
+                        format!(
+                            "method={} body={} ct={}",
+                            method,
+                            String::from_utf8_lossy(&body),
+                            ctype
+                        ),
+                    )
                 }
                 _ => ("404 Not Found", String::new(), "missing".to_string()),
             };
@@ -3460,7 +3607,8 @@ fn test_fetch_cors_abort_scheme_and_redirects() {
     let web = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cors web");
     let web_addr = web.local_addr().expect("web addr");
     let web_base = format!("http://127.0.0.1:{}", web_addr.port());
-    let html = format!(r#"<!DOCTYPE html><html><body><script>
+    let html = format!(
+        r#"<!DOCTYPE html><html><body><script>
 async function run() {{
   var out = [];
   document.cookie = 'noc_cors_cookie=1; path=/';
@@ -3510,7 +3658,8 @@ async function run() {{
   document.body.innerText = out.join('|');
 }}
 run();
-</script></body></html>"#);
+</script></body></html>"#
+    );
     let html_for_thread = html.clone();
     std::thread::spawn(move || {
         for stream in web.incoming() {
@@ -3540,8 +3689,14 @@ run();
     assert!(output.contains("nocred:TypeError"), "{output}");
     assert!(output.contains("abort:AbortError"), "{output}");
     assert!(output.contains("loop:error"), "{output}");
-    assert!(output.contains("r307:method=POST body=payload ct=text/plain redir=true"), "{output}");
-    assert!(output.contains("r303:method=GET body= ct= redir=true"), "{output}");
+    assert!(
+        output.contains("r307:method=POST body=payload ct=text/plain redir=true"),
+        "{output}"
+    );
+    assert!(
+        output.contains("r303:method=GET body= ct= redir=true"),
+        "{output}"
+    );
     assert!(output.contains("redirbad:TypeError"), "{output}");
     assert!(output.contains("redirgood:ok redir=true"), "{output}");
     assert!(output.contains("file:TypeError"), "{output}");
@@ -3574,7 +3729,9 @@ fn test_websocket_connect_message_and_close() {
                 .expect("ws handshake");
             if let Some(Ok(Message::Text(text))) = ws.next().await {
                 assert_eq!(text.as_str(), "ping");
-                ws.send(Message::Text("pong".into())).await.expect("ws reply");
+                ws.send(Message::Text("pong".into()))
+                    .await
+                    .expect("ws reply");
             }
             let _ = ws.next().await; // close
         });
@@ -3621,7 +3778,10 @@ fn test_custom_elements_constructor_lifecycle_and_attributes() {
   document.body.appendChild(el);
 </script></body></html>"#;
     let output = run_pipeline(html).expect("custom elements pipeline");
-    assert!(output.contains("count=0 label=alpha ready=yes"), "got: {output}");
+    assert!(
+        output.contains("count=0 label=alpha ready=yes"),
+        "got: {output}"
+    );
 
     let late = r#"<html><body><x-late></x-late><div id="out"></div><script>
   customElements.define('x-late', class extends HTMLElement {
@@ -3707,7 +3867,10 @@ fn test_module_prefetch_fetches_static_imports_in_parallel() {
                     )
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(200));
-                    ("text/javascript", format!("export const value = '{}';", path))
+                    (
+                        "text/javascript",
+                        format!("export const value = '{}';", path),
+                    )
                 };
                 active.fetch_sub(1, Ordering::SeqCst);
                 let response = format!(
@@ -3720,8 +3883,8 @@ fn test_module_prefetch_fetches_static_imports_in_parallel() {
     });
 
     let started = Instant::now();
-    let output = noc_spike::run_pipeline_from_url(&format!("{base}/page.html"))
-        .expect("prefetch pipeline");
+    let output =
+        noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("prefetch pipeline");
     let elapsed = started.elapsed();
     assert_eq!(output, "modules-ok");
     assert!(
@@ -3762,7 +3925,11 @@ fn test_module_source_cache_survives_navigation() {
                 .and_then(|line| line.split_whitespace().nth(1))
                 .unwrap_or("/")
                 .to_string();
-            *counts_for_thread.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+            *counts_for_thread
+                .lock()
+                .unwrap()
+                .entry(path.clone())
+                .or_insert(0) += 1;
             let (content_type, body) = if path == "/mod.js" {
                 (
                     "text/javascript",
@@ -3783,8 +3950,8 @@ fn test_module_source_cache_survives_navigation() {
     });
 
     for page in ["/a.html", "/b.html"] {
-        let output = noc_spike::run_pipeline_from_url(&format!("{base}{page}"))
-            .expect("module cache page");
+        let output =
+            noc_spike::run_pipeline_from_url(&format!("{base}{page}")).expect("module cache page");
         assert_eq!(output, "cached-module");
     }
     let counts = counts.lock().unwrap();
@@ -3960,7 +4127,8 @@ fn test_event_capture_target_and_bubble_order() {
 
 #[test]
 fn test_worker_roundtrip_and_terminate() {
-    let worker_js = "self.onmessage = function (event) { postMessage({ echo: event.data.value + 1 }); };";
+    let worker_js =
+        "self.onmessage = function (event) { postMessage({ echo: event.data.value + 1 }); };";
     let url = spawn_delayed_mock_server(0, worker_js);
     let html = r#"<html><body><div id="out">pending</div>
         <script>

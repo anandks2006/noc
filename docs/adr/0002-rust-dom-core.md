@@ -53,16 +53,15 @@ the DOM API/prototypes are installed from JavaScript; this avoids rquickjs
 `This`/`Ctx` capture-lifetime problems. Wrapper identity is cached per handle,
 and JavaScript DOM mutations update the Rust document directly.
 
-The live page pipeline still uses the JavaScript mock DOM by default; a
-Rust-DOM path exists behind `NOC_RUST_DOM=1` for both the one-shot pipeline and
-the interactive session (the shared `INTERACTIVE_JS` snapshot/command layer
-runs on the Rust bindings). All local test suites (71 lib, 24 bin, 122
-integration, 4 worker) pass under the flag, including the runtime APIs (fetch,
-streams, Blob, Intl, crypto, storage, cookies, Workers), selector engine,
-semantic layout/text projection, and dynamic script execution. The ignored
-React TodoMVC real-site test still fails under the flag (React event bundle
-exception), so the default has not switched and the mock cannot yet be removed.
-Slots/event retargeting and the React compatibility gap remain.
+**Session 54 update:** the legacy JavaScript mock DOM has been removed. The
+live one-shot pipeline and interactive/TUI session now always run on the Rust
+document; `NOC_RUST_DOM`/`NOC_JS_MOCK`/`set_rust_dom_force` no longer exist.
+All local suites (71 lib, 24 bin, 122 integration, 4 worker) and clippy pass,
+and ignored React TodoMVC, Svelte TodoMVC, ChatGPT, and Claude baselines pass
+on the default Rust engine. Text Mode's control-marked snapshot still formats
+lines in `INTERACTIVE_JS` over the Rust DOM/CSS rather than consuming
+`LayoutTree` directly; slots/event retargeting, async streaming decompression,
+and visual/reader modes remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently

@@ -254,7 +254,7 @@ fn format_caught(caught: rquickjs::CaughtError<'_>) -> String {
 
 fn load_existing_mocks(
     ctx: &rquickjs::Ctx<'_>,
-    node_records_js: &str,
+    document: Rc<RefCell<noc_spike::dom::Document>>,
     css_text: &str,
 ) -> rquickjs::Result<()> {
     let globals = ctx.globals();
@@ -304,9 +304,15 @@ fn load_existing_mocks(
         )?;
     }
 
+    noc_spike::dom::install_dom_bindings_with_css(ctx, document, css_text)?;
     let bootstrap = format!(
-        "{}\n{}",
-        noc_spike::dom_mock_js(node_records_js, "", css_text),
+        "{}\n{}\n{}\n{}",
+        include_str!("../src/dom/rust_runtime_shim.js"),
+        include_str!("../src/dom/rust_runtime_compat.js"),
+        r#"
+var __body__ = document.body;
+function __render_visible_text__() { return __inner_text_from_node__(document.body); }
+"#,
         r#"
 var __timer_queue__ = [];
 var __timer_next_id__ = 1;
@@ -626,9 +632,7 @@ fn drain_timers(ctx: &rquickjs::Ctx<'_>, deadline: &Cell<Option<Instant>>) -> St
             continue;
         }
 
-        let next_due: f64 = ctx
-            .eval("__timer_next_due__()")
-            .unwrap_or(f64::INFINITY);
+        let next_due: f64 = ctx.eval("__timer_next_due__()").unwrap_or(f64::INFINITY);
         let v_now: f64 = ctx.eval("__timer_virtual_now__()").unwrap_or(v_start);
         if next_due > horizon {
             return format!(
@@ -771,22 +775,32 @@ fn probe_site(client: &reqwest::blocking::Client, label: &str, url: &str) -> (St
     collect_all_scripts(&dom.document, &mut scripts);
     report.push_str(&format!("- **Scripts Found**: `{}`\n", scripts.len()));
 
-    // Register the actual server-parsed nodes so document.getElementById /
-    // querySelector / getAttribute / dataset / sibling traversal / comment data
-    // see the real page source.
-    let mut node_records = Vec::new();
-    noc_spike::collect_node_records(&dom.document, &mut node_records);
-    let node_records_js = noc_spike::node_records_to_js(&node_records);
+    let rust_document = noc_spike::dom::parse_html(&body).expect("rust dom parse");
+    let rust_node_count = rust_document.node_count();
+    let rust_element_count = {
+        fn count_elements(
+            document: &noc_spike::dom::Document,
+            id: noc_spike::dom::NodeId,
+        ) -> usize {
+            let mut count = matches!(
+                document.node(id).map(|node| node.kind()),
+                Ok(noc_spike::dom::node::NodeKind::Element(_))
+            ) as usize;
+            if let Ok(children) = document.children(id) {
+                for child in children {
+                    count += count_elements(document, *child);
+                }
+            }
+            count
+        }
+        count_elements(&rust_document, rust_document.root())
+    };
+    let rust_doc = Rc::new(RefCell::new(rust_document));
     let mut css_text = String::new();
     noc_spike::collect_styles(&dom.document, &mut css_text);
-    let element_count = node_records
-        .iter()
-        .filter(|n| n.kind == noc_spike::NodeKind::Element)
-        .count();
     report.push_str(&format!(
         "- **DOM Elements Registered**: `{}`\n- **DOM Nodes Registered**: `{}`\n\n",
-        element_count,
-        node_records.len()
+        rust_element_count, rust_node_count
     ));
 
     let rt = Runtime::new().expect("qjs rt");
@@ -823,7 +837,11 @@ fn probe_site(client: &reqwest::blocking::Client, label: &str, url: &str) -> (St
     let mut dom_diag = String::new();
 
     ctx.with(|ctx| {
-        load_existing_mocks(&ctx, &node_records_js, &css_text).expect("load mocks");
+        load_existing_mocks(&ctx, rust_doc.clone(), &css_text).expect("load mocks");
+        let _ = ctx.eval::<(), _>(format!(
+            "__set_location_base__({})",
+            noc_spike::js_string_literal(&final_url)
+        ));
 
         for (idx, item) in scripts.iter().enumerate() {
             phase(&format!("script #{} start", idx + 1));
@@ -878,7 +896,13 @@ fn probe_site(client: &reqwest::blocking::Client, label: &str, url: &str) -> (St
                     .open("probe_scripts.txt")
                     .and_then(|mut f| {
                         use std::io::Write;
-                        writeln!(f, "{} {} {}", idx + 1, item.script_type.as_deref().unwrap_or(""), origin)
+                        writeln!(
+                            f,
+                            "{} {} {}",
+                            idx + 1,
+                            item.script_type.as_deref().unwrap_or(""),
+                            origin
+                        )
                     });
             }
 
@@ -960,7 +984,10 @@ fn probe_site(client: &reqwest::blocking::Client, label: &str, url: &str) -> (St
         }
 
         phase("initial drain start");
-        drain_notes.push(format!("initial: {}", drain_timers(&ctx, timer_deadline.as_ref())));
+        drain_notes.push(format!(
+            "initial: {}",
+            drain_timers(&ctx, timer_deadline.as_ref())
+        ));
         phase("initial drain end");
 
         // All classic/module scripts have run; fire the page lifecycle once.
@@ -973,7 +1000,10 @@ fn probe_site(client: &reqwest::blocking::Client, label: &str, url: &str) -> (St
         let _ = ctx.drain_jobs();
         phase("load end");
         phase("after-load drain start");
-        drain_notes.push(format!("after load: {}", drain_timers(&ctx, timer_deadline.as_ref())));
+        drain_notes.push(format!(
+            "after load: {}",
+            drain_timers(&ctx, timer_deadline.as_ref())
+        ));
         phase("after-load drain end");
         phase("stats start");
         scheduler_stats = ctx

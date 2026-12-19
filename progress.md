@@ -1,4 +1,21 @@
-# NOC Spike — Progress Log
+# NOC Spike - Progress Log
+
+## Status: Session 54 - Rust DOM default, mock removal, ChatGPT/Claude baselines (2026-12-19)
+
+---
+
+## Session 54 - 2026-12-19
+
+Removed the legacy JS mock DOM and made the shared Rust engine pass live ChatGPT/Claude text-mode baselines.
+
+- **Engine default:** deleted DOM_MOCK_TEMPLATE, dom_mock_js, NodeRecord, collect_node_records, node_records_to_js, NodeKind, NOC_RUST_DOM, NOC_JS_MOCK, and set_rust_dom_force; updated examples/tests to Rust DOM directly.
+- **Script/runtime behavior:** browser-like ordering (classic non-deferred, then deferred classic + modules in document order); parsed scripts marked started; dynamic script/link load events; speculationrules/importmap ignored as non-JS; MessagePort macrotask delivery fixed React scheduler; stable interactive control indices for streaming DOM updates.
+- **Live-site compatibility:** History/CSSOM rule globals, standard navigator fields, NodeList .item, form elements.namedItem, HTML media/image/Image gaps, URL setters/object URLs, broader fetch/Response/IDB/event APIs; gzip/deflate/brotli decode for blocking HTTP text/script/module/document loads; browser navigation headers on top-level document fetches (Claude serves its real login form only with them).
+- **Baselines:** added ignored tests/baseline_test.rs probing live chatgpt.com and claude.ai interactive snapshots; both render usable inputs on the default engine.
+- **Tests:** 71 lib + 24 bin + 122 integration + 4 worker pass; clippy clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Remaining gaps:** Text snapshot still formats line text/control markers in JS over Rust DOM/CSS rather than consuming LayoutTree directly; async streaming fetch decompression; visual/reader modes; Shadow DOM slots/retargeting; flex/grid/painting.
+
+---
 
 ## Status: Session 53 - Rust-DOM local test parity + CSS/layout upgrades (2026-12-01)
 
