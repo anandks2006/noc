@@ -227,6 +227,8 @@ for text selection or press `y` to copy the visible viewport.
 | `NOC_PROBE_FULL_STACK` | unset | Set `1` for full probe stack traces |
 | `NOC_APPCONTAINER` | unset | Windows: set `1` to launch page workers through the AppContainer helper |
 | `NOC_LANDLOCK` | enabled | Linux: set `0` to disable Landlock worker write-confinement |
+| `NOC_ADBLOCK` | enabled | Set `0` to disable built-in native tracker/ad blocking |
+| `NOC_BLOCKLIST_FILE` | unset | Extra host/URL-substring block rules, one per line |
 
 ## Tests
 

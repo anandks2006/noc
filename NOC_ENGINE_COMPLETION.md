@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-20 (session 68)
+Last updated: 2026-12-20 (session 69)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -760,6 +760,23 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - Added JS binding test covering title mutation and collection APIs.
 - **Verification:** 103 lib + 27 bin + 128 integration + 7 worker passed on
   Windows; clippy and fmt clean.
+
+## Session 69 changes (native engine-level ad/tracker blocking)
+
+- Added `src/adblock.rs`: built-in offline tracker/ad host rules, URL-substring
+  rules (for path-specific pixels like `facebook.com/tr`), optional user rules
+  from `NOC_BLOCKLIST_FILE`, and `NOC_ADBLOCK=0` opt-out.
+- Enforcement runs in Rust before network I/O across document navigation,
+  scripts/modules/stylesheets (`http_get_text_cached`), async `fetch()`,
+  worker `fetch()`, and WebSocket connections.
+- Added unit tests for blocked trackers, path-specific pixels, and allowed
+  normal URLs; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines still
+  pass with blocking enabled.
+- **Verification:** 104 lib + 27 bin + 128 integration + 7 worker passed on
+  Windows; clippy and fmt clean; ignored real-site/baseline suites pass.
+- This closes the PRD native ad/tracker blocking non-negotiable. Remaining
+  security work: default-on AppContainer policy/ACL handling, Linux namespaces,
+  and OS certificate-store audit.
 
 ## Subsystem A - Networking
 

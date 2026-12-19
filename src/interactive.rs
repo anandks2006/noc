@@ -291,6 +291,9 @@ fn fetch_document(url: &str, post: Option<&FormRequest>) -> Result<(String, Stri
             return Ok((url.to_string(), std::fs::read_to_string(path)?));
         }
     }
+    if let Some(reason) = crate::adblock::blocked_reason(url) {
+        anyhow::bail!("blocked by NOC tracker filter ({reason}): {url}");
+    }
     let client = crate::shared_blocking_client();
     let request = match post {
         Some(post) => {

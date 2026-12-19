@@ -1,6 +1,18 @@
 # NOC Spike - Progress Log
 
-## Status: Session 68 - document title/collections + collection namedItem (2026-12-20)
+## Status: Session 69 - native engine-level ad/tracker blocking (2026-12-20)
+
+---
+
+## Session 69 - 2026-12-20
+
+- **Native ad/tracker blocking:** `src/adblock.rs` with built-in host/substring rules, `NOC_BLOCKLIST_FILE` extra rules and `NOC_ADBLOCK=0` opt-out; enforced before network in documents, scripts/modules/stylesheets, async fetch, worker fetch and WebSockets; unit test.
+- **Verification:** 104 lib + 27 bin + 128 integration + 7 worker pass on Windows; clippy/fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass with blocking enabled.
+- **Still open:** default-on AppContainer policy/ACL handling, Linux namespaces, OS certificate-store audit; broad browser API/CSS/layout/site coverage.
+
+---
+
+## Session 68 - document title/collections + collection namedItem (2026-12-20)
 
 ---
 

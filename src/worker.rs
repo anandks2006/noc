@@ -485,6 +485,14 @@ fn worker_context(
                     let method = reqwest::Method::from_bytes(method.as_bytes())
                         .unwrap_or(reqwest::Method::GET);
                     let target = resolve_worker_url(&base_url, &target);
+                    if let Some(reason) = crate::adblock::blocked_reason(&target) {
+                        return serde_json::json!({
+                            "ok": false,
+                            "status": 0,
+                            "error": format!("blocked by NOC tracker filter ({reason})")
+                        })
+                        .to_string();
+                    }
                     let mut request = client.request(method, &target);
                     if !body.is_empty() {
                         request = request.body(body);

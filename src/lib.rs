@@ -68,6 +68,7 @@ use rquickjs::{
     Context, Ctx, Error as QjsError, Function, Module, Persistent, Result as QjsResult, Runtime,
 };
 
+pub mod adblock;
 pub mod dom;
 pub mod eink;
 pub mod interactive;
@@ -922,6 +923,11 @@ fn http_get_text_cached_in(
     url: &str,
     cache: &std::sync::Mutex<HttpCache>,
 ) -> anyhow::Result<String> {
+    if let Some(reason) = crate::adblock::blocked_reason(url) {
+        return Err(anyhow::anyhow!(
+            "blocked by NOC tracker filter ({reason}): {url}"
+        ));
+    }
     let key = cache_key(url);
     let cached = cache.lock().ok().and_then(|cache| cache.read(&key));
     if let Some((meta, body)) = &cached {
@@ -4159,6 +4165,15 @@ fn run_pipeline_inner_ext(
                             let tx = tx.clone();
                             let stream_handle = handle.clone();
                             handle.spawn(async move {
+                                if let Some(reason) = crate::adblock::blocked_reason(&url) {
+                                    let _ = tx.send(LoopMsg::FetchHeaders {
+                                        id,
+                                        result: Err(format!(
+                                            "TypeError: blocked by NOC tracker filter ({reason})"
+                                        )),
+                                    });
+                                    return;
+                                }
                                 let cookie_url = url::Url::parse(&url).ok();
                                 let mut request = client.request(method, &url);
                                 if use_cookies {
@@ -4360,6 +4375,16 @@ fn run_pipeline_inner_ext(
                             let send_event = |json: String| {
                                 let _ = tx.send(LoopMsg::WebSocketEvent { id, json });
                             };
+                            if let Some(reason) = crate::adblock::blocked_reason(&url) {
+                                send_event(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "message": format!("blocked by NOC tracker filter ({reason})")
+                                    })
+                                    .to_string(),
+                                );
+                                return;
+                            }
                             let mut request = match url.as_str().into_client_request() {
                                 Ok(request) => request,
                                 Err(e) => {
