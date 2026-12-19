@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 47)
+Last updated: 2026-12-01 (session 48)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -41,7 +41,7 @@ engine and visual/reader modes.
 | HTML parsing / document construction | 70% | Partial | html5ever bootstrap, runtime `innerHTML` fragments, clone/import, templates, runtime script execution. JS DOM is authoritative after bootstrap. |
 | JavaScript runtime | 75% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget, dedicated classic Workers. No SharedWorker/module workers; bytecode cache blocked by rquickjs API. |
 | DOM | 70% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM. Incomplete slots/shadow-aware selectors, some IDL attributes. |
-| Rust DOM core (new) | 25% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion. Not yet bound to QuickJS or used by the live engine. |
+| Rust DOM core (new) | 40% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion, and working QuickJS handle-based bindings (identity cache, core DOM methods). Not yet used by the live engine; events/observers/custom elements/shadow not ported. |
 | Rust CSS style engine (new) | 20% | Partial | Parser, selectors via Rust DOM, cascade/specificity, inheritance, initial values, inline styles, media queries. No full property set, layout consumption, or live-engine integration. |
 | CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
 | Shared layout engine | 10% | Partial | New Rust layout tree with block/inline text wrapping, basic box model, geometry, invalidation, and a text-line consumer. No flexbox/grid/positioning/fragmentation or live-engine integration. |
@@ -213,6 +213,23 @@ style computation, layout, text-renderer migration, visual/reader modes.
   assertions.
 - Not done: flexbox/grid, advanced positioning, fragmentation, real text
   measurement, renderer integration, incremental layout.
+
+## Session 48 changes (Phase 3 QuickJS DOM bindings)
+
+- **`src/dom/js_bindings.rs`:** handle-based QuickJS bindings for the Rust DOM.
+  Native functions take integer handles; wrappers cache identity per handle;
+  Node/Element/Document prototypes and accessors are installed from JavaScript.
+- Supported in the spike: createElement/createTextNode/createDocumentFragment,
+  appendChild/removeChild/insertBefore/replaceChild/remove, cloneNode, contains,
+  textContent get/set, attributes, id/className, nodeType/nodeName, parent/child/
+  sibling/children/childNodes getters, querySelector/querySelectorAll,
+  getElementById, body/head/documentElement, `instanceof` Node/Element/Document.
+- Tests: JS mutations reach the Rust document; wrapper identity survives;
+  parsed HTML queries/attributes/text; body identity and child lists; remove and
+  fragment insertion.
+- Still pending: live-engine switchover, Phase 4 (events, MutationObserver,
+  Custom Elements, Shadow DOM on the Rust core), and Phase 7 (Text Mode
+  consuming the layout tree).
 
 ## Subsystem A - Networking
 
@@ -432,7 +449,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  54 lib + 24 noc bin + 122 integration + 4 worker passed
+  59 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean

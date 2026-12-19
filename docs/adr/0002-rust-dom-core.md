@@ -1,6 +1,6 @@
 # ADR 0002 — Rust-authoritative DOM core and shared layout direction
 
-- Status: Accepted (Phase 1/2 implemented; Phase 3 bindings deferred; live engine not migrated)
+- Status: Accepted (Phases 1, 2, 5, 6 implemented; Phase 3 bindings landed as a handle-based spike; live engine not migrated; Phases 4/7 pending)
 - Date: 2026-12-01
 
 ## Context
@@ -47,11 +47,16 @@ layout are ready.
 
 ## Phase 3 note
 
-Phase 3 was attempted with an experimental QuickJS binding module, but it was
-removed from compilation rather than shipping partially working code. The
-rquickjs accessor and identity-caching APIs need a cleaner handle-based binding
-spike before the live engine can be switched. The Rust DOM core and CSS/layout
-engines remain independently testable and ready for that work.
+Phase 3 is now implemented as a handle-based binding spike in
+`src/dom/js_bindings.rs`. Native Rust functions take integer node handles and
+the DOM API/prototypes are installed from JavaScript; this avoids rquickjs
+`This`/`Ctx` capture-lifetime problems. Wrapper identity is cached per handle,
+and JavaScript DOM mutations update the Rust document directly.
+
+The live page pipeline still uses the JavaScript mock DOM. The next steps are
+Phase 4 (events, MutationObserver, Custom Elements, Shadow DOM on the Rust
+core) and Phase 7 (Text Mode consuming the shared layout), followed by a
+behind-a-flag live-engine switchover and comparison run.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently

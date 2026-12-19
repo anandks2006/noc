@@ -237,6 +237,11 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   `LayoutTree::to_text_lines()` is a first Text Mode consumer. Flexbox/grid,
   advanced positioning, fragmentation, real text measurement, and renderer
   integration are not implemented.
+- **Rust DOM QuickJS bindings (Phase 3 spike).** `src/dom/js_bindings.rs`
+  exposes the Rust DOM to QuickJS through handle-based native functions and
+  JavaScript-installed prototypes/accessors. Wrapper identity is cached per
+  handle; mutations go straight into the Rust document. Not yet wired into the
+  live page pipeline.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.

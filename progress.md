@@ -1,6 +1,25 @@
 # NOC Spike — Progress Log
 
-## Status: Session 47 - Rust shared layout engine (Phase 6) (2026-12-01)
+## Status: Session 48 - QuickJS DOM bindings (Phase 3 spike) (2026-12-01)
+
+---
+
+## Session 48 - 2026-12-01
+
+Landed Phase 3 QuickJS DOM bindings as a handle-based spike.
+
+- **src/dom/js_bindings.rs:** native Rust functions take integer node handles; Node/Element/Document prototypes and accessors are installed from JavaScript; wrapper identity is cached per handle; JavaScript mutations update the Rust document.
+- Supported: createElement/createTextNode/createDocumentFragment, append/remove/insertBefore/replaceChild/remove, cloneNode, contains, textContent, attributes, id/className, nodeType/nodeName, parent/child/sibling/children/childNodes, querySelector/querySelectorAll, getElementById, body/head/documentElement, instanceof.
+- Tests: JS mutations reach Rust; identity survives; parsed HTML queries/attributes/text; body identity/child lists; remove and fragment insertion.
+- Still pending: live-engine switchover, Phase 4 (events, MutationObserver, Custom Elements, Shadow DOM on Rust), Phase 7 (Text Mode consuming layout).
+
+Verification:
+`text
+cargo test --offline -j 1
+  59 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+`
 
 ---
 
@@ -2492,6 +2511,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 - **Session 3**: Real wall-clock `setTimeout`/`clearTimeout` with `Instant` (`6 passed, 0 failed`).
 - **Session 2**: Refactored to `src/lib.rs` + `src/main.rs`; `createElement`/`appendChild`/`querySelector` (`4 passed, 0 failed`).
 - **Session 1**: Initial `noc-spike` proof of concept (`static.html` and `dynamic.html`).
+
+
 
 
 
