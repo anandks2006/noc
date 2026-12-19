@@ -105,6 +105,16 @@ impl Stylesheet {
         parse_stylesheet(css)
     }
 
+    /// Append another stylesheet's rules, preserving cascade order.
+    pub fn extend(&mut self, other: Stylesheet) {
+        let offset = self.rules.len();
+        for mut rule in other.rules {
+            rule.source_order = rule.source_order.saturating_add(offset);
+            self.rules.push(rule);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn rules_for(
         &self,
         document: &Document,
@@ -408,14 +418,36 @@ const INITIAL_VALUES: &[(&str, &str)] = &[
     ("opacity", "1"),
 ];
 
-pub fn compute_styles(
+fn collect_style_text(document: &Document, root: NodeId) -> String {
+    let mut out = String::new();
+    let mut stack = vec![root];
+    while let Some(current) = stack.pop() {
+        let Ok(node) = document.node(current) else {
+            continue;
+        };
+        if let super::node::NodeKind::Element(element) = node.kind() {
+            if element.tag_name == "style" {
+                if let Ok(text) = document.text_content(current) {
+                    out.push('\n');
+                    out.push_str(&text);
+                }
+                continue;
+            }
+        }
+        for child in node.children().iter().rev() {
+            stack.push(*child);
+        }
+    }
+    out
+}
+
+fn match_rules_for_tree(
     document: &Document,
     stylesheet: &Stylesheet,
+    root: NodeId,
+    host: Option<NodeId>,
     viewport: (u32, u32),
-) -> HashMap<NodeId, ComputedStyle> {
-    // Match each selector once, then reuse the node -> rule-index map while
-    // walking the tree. The previous per-node querySelectorAll made style
-    // computation quadratic on large real-world documents.
+) -> HashMap<NodeId, Vec<usize>> {
     let mut rule_matches: HashMap<NodeId, Vec<usize>> = HashMap::new();
     for (index, rule) in stylesheet.rules.iter().enumerate() {
         if !rule
@@ -427,7 +459,7 @@ pub fn compute_styles(
             continue;
         }
         for selector in &rule.selectors {
-            if let Ok(nodes) = document.query_selector_all(document.root(), selector) {
+            if let Ok(nodes) = document.query_selector_all(root, selector) {
                 for node_id in nodes {
                     let entry = rule_matches.entry(node_id).or_default();
                     if !entry.contains(&index) {
@@ -435,10 +467,13 @@ pub fn compute_styles(
                     }
                 }
             }
-            for (_, shadow_root) in document.shadow_root_pairs() {
-                if let Ok(nodes) = document.query_selector_all(shadow_root, selector) {
-                    for node_id in nodes {
-                        let entry = rule_matches.entry(node_id).or_default();
+            if selector.to_ascii_lowercase().contains(":host") {
+                if let Some(host_id) = host {
+                    if document
+                        .matches_selector(host_id, selector)
+                        .unwrap_or(false)
+                    {
+                        let entry = rule_matches.entry(host_id).or_default();
                         if !entry.contains(&index) {
                             entry.push(index);
                         }
@@ -447,24 +482,50 @@ pub fn compute_styles(
             }
         }
     }
+    rule_matches
+}
+
+pub fn compute_styles(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    viewport: (u32, u32),
+) -> HashMap<NodeId, ComputedStyle> {
+    // Match each selector once, then reuse the node -> rule-index map while
+    // walking the tree. The previous per-node querySelectorAll made style
+    // computation quadratic on large real-world documents.
+    let mut document_sheet = stylesheet.clone();
+    if let Some(adopted) = document.adopted_styles(document.root()) {
+        document_sheet.extend(parse_stylesheet(adopted));
+    }
     let mut styles = HashMap::new();
+    let document_matches =
+        match_rules_for_tree(document, &document_sheet, document.root(), None, viewport);
     compute_node_style(
         document,
         document.root(),
         None,
-        stylesheet,
-        &rule_matches,
+        &document_sheet,
+        &document_matches,
         &mut styles,
     );
-    // Shadow trees are not regular children of their hosts; style them with
-    // the host as the inheritance parent and collect their own matches.
+    // Shadow trees are styled by their own `<style>` elements and adopted
+    // stylesheets only (document styles do not leak across the shadow
+    // boundary); the host is the inheritance parent.
     for (host, shadow_root) in document.shadow_root_pairs() {
+        let mut scoped_css = collect_style_text(document, shadow_root);
+        if let Some(adopted) = document.adopted_styles(shadow_root) {
+            scoped_css.push('\n');
+            scoped_css.push_str(adopted);
+        }
+        let scoped_sheet = parse_stylesheet(&scoped_css);
+        let scoped_matches =
+            match_rules_for_tree(document, &scoped_sheet, shadow_root, Some(host), viewport);
         compute_node_style(
             document,
             shadow_root,
             Some(host),
-            stylesheet,
-            &rule_matches,
+            &scoped_sheet,
+            &scoped_matches,
             &mut styles,
         );
     }

@@ -100,6 +100,9 @@ pub struct Document {
     /// Shadow host -> shadow root mapping. Shadow roots are not regular
     /// children of their host, so this keeps shadow traversal explicit.
     shadow_roots: HashMap<NodeId, NodeId>,
+    /// Constructable/adopted stylesheet text keyed by document root or shadow
+    /// root. Scoped to that tree during style computation.
+    adopted_styles: HashMap<NodeId, String>,
 }
 
 struct Snapshot {
@@ -127,6 +130,7 @@ impl Document {
             interactive_kinds: HashMap::new(),
             next_interactive_index: 0,
             shadow_roots: HashMap::new(),
+            adopted_styles: HashMap::new(),
         };
         let root = document.alloc(NodeKind::Document)?;
         document.root = root;
@@ -898,6 +902,26 @@ impl Document {
 
     pub fn shadow_root_for_host(&self, host: NodeId) -> Option<NodeId> {
         self.shadow_roots.get(&host).copied()
+    }
+
+    /// Set the concatenated constructable/adopted stylesheet CSS for a tree
+    /// root (document root or shadow root).
+    pub fn set_adopted_styles(&mut self, root: NodeId, css: String) -> Result<()> {
+        self.node(root)?;
+        let changed = self.adopted_styles.get(&root) != Some(&css);
+        if css.is_empty() {
+            self.adopted_styles.remove(&root);
+        } else {
+            self.adopted_styles.insert(root, css);
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn adopted_styles(&self, root: NodeId) -> Option<&str> {
+        self.adopted_styles.get(&root).map(String::as_str)
     }
 
     /// All `(host, shadow_root)` pairs currently attached to elements.

@@ -1,6 +1,17 @@
 # NOC Spike - Progress Log
 
-## Status: Session 58 - slotchange, IDB rollback, repeat/minmax grid, :host/::part (2026-12-19)
+## Status: Session 59 - shadow CSS scoping, constructable sheets, grid areas/spans, flex alignment (2026-12-19)
+
+---
+
+## Session 59 - 2026-12-19
+
+- **Shadow CSS scoping + constructable stylesheets:** shadow roots styled only by their own `<style>` elements and `adoptedStyleSheets` (document styles no longer leak; host inherits in). Added `Document::set_adopted_styles/adopted_styles`, `Stylesheet::extend`, JS `CSSStyleSheet` (`replaceSync`/`replace`/`insertRule`/`deleteRule`/`cssRules`) and `adoptedStyleSheets` accessors on Document/ShadowRoot with native sync. Unit tests for scoped shadow styles and sheet sync.
+- **Grid areas/column spans:** quoted `grid-template-areas`, `grid-area` rectangles, `grid-column`/`grid-row` start + `span N`, occupancy-aware sparse auto-placement, spanned track widths/gaps; geometry test.
+- **Flex alignment:** row `justify-content` (center/end/space-between/space-around) and `align-items` (center/end) with line/container height; geometry test.
+- **E-ink export helper:** `src/eink.rs` deterministic word wrap and `render_eink_article` for device-agnostic export; unit tests.
+- **Verification:** 93 lib + 27 bin + 127 integration + 5 worker pass; clippy/fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open:** service workers, true bfcache/multi-tab, OS AppContainer/Landlock confinement, graphical Servo/pixel Visual mode, grid auto-fit/dense/row spans, physical e-ink hardware transport.
 
 ---
 

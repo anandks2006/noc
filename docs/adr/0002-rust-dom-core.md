@@ -87,10 +87,12 @@ style computation (with host inheritance) are implemented; CSS Grid basic
 px/`fr`/auto tracks + gaps and row-major auto placement landed; IndexedDB now
 has indexes/cursors/range and unique queries. **Session 58 update:** slotchange
 scheduling, IDB transaction/upgrade rollback, grid `repeat`/`minmax` tracks,
-and basic `:host`/`::part` matching landed. Remaining convergence gaps: JS
-still supplies `ElementInfo` metadata, full CSS Grid areas/spans, full shadow
-CSS scoping, graphical pixel rendering, browser-state projects (service
-workers/bfcache), and OS confinement remain follow-up work.
+and basic `:host`/`::part` matching landed. **Session 59 update:** shadow CSS scoping and constructable/adopted
+stylesheets, grid areas/column spans, flex justify/align, and a device-agnostic
+e-ink export helper landed. Remaining convergence gaps: JS still supplies
+`ElementInfo` metadata, grid auto-fit/dense/row spans, graphical pixel
+rendering, browser-state projects (service workers/bfcache), OS confinement,
+and physical e-ink transport remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently

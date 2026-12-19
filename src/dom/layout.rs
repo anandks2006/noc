@@ -10,6 +10,8 @@
 //! and revision-based invalidation. Flexbox, Grid, advanced positioning, and
 //! fragmentation are later milestones.
 
+use std::collections::HashMap;
+
 use super::css::{compute_style, Stylesheet};
 use super::document::Document;
 use super::node::{NodeId, NodeKind};
@@ -316,9 +318,9 @@ fn layout_node(
                 let row_gap = parse_gap(style.get("gap"), style.get("row-gap"));
                 let reverse = direction.ends_with("reverse");
                 if row {
-                    let mut cursor_x = content_x;
-                    let mut max_height = 0;
-                    for child in &mut block_children {
+                    let mut widths = vec![0i32; block_children.len()];
+                    let mut flow_count = 0usize;
+                    for (index, child) in block_children.iter_mut().enumerate() {
                         if matches!(child.position.as_str(), "absolute" | "fixed") {
                             place_absolute(child, content_x, content_y);
                             continue;
@@ -329,24 +331,73 @@ fn layout_node(
                             intrinsic_outer_width(child).max(1)
                         };
                         child.width = width;
+                        widths[index] = width;
+                        flow_count += 1;
+                    }
+                    let total_width: i32 = widths.iter().sum::<i32>()
+                        + column_gap * flow_count.saturating_sub(1) as i32;
+                    let extra = (content_width - total_width).max(0);
+                    let justify = style
+                        .get("justify-content")
+                        .unwrap_or("flex-start")
+                        .to_ascii_lowercase();
+                    let (start_offset, extra_gap) = match justify.as_str() {
+                        "center" => (extra / 2, 0),
+                        "flex-end" | "end" | "right" => (extra, 0),
+                        "space-between" if flow_count > 1 => (0, extra / (flow_count - 1) as i32),
+                        "space-around" if flow_count > 0 => {
+                            (extra / (flow_count as i32 * 2), extra / flow_count as i32)
+                        }
+                        _ => (0, 0),
+                    };
+                    let effective_gap = column_gap + extra_gap;
+                    let mut cursor_x = content_x + start_offset;
+                    let mut max_height = 0;
+                    for (index, child) in block_children.iter_mut().enumerate() {
+                        if matches!(child.position.as_str(), "absolute" | "fixed") {
+                            continue;
+                        }
                         child.x = cursor_x + child.margin.left;
-                        child.y = content_y + child.margin.top;
-                        apply_relative_offset(child);
-                        cursor_x += width + column_gap;
+                        cursor_x += widths[index] + effective_gap;
                         max_height = max_height.max(child.height + child.margin.vertical());
                     }
+                    let line_height = if specified_height > 0 {
+                        specified_height
+                    } else {
+                        max_height
+                    };
+                    let align = style
+                        .get("align-items")
+                        .unwrap_or("stretch")
+                        .to_ascii_lowercase();
+                    for child in &mut block_children {
+                        if matches!(child.position.as_str(), "absolute" | "fixed") {
+                            continue;
+                        }
+                        let offset = match align.as_str() {
+                            "center" => {
+                                ((line_height - child.height - child.margin.vertical()) / 2).max(0)
+                            }
+                            "flex-end" | "end" | "self-end" => {
+                                (line_height - child.height - child.margin.vertical()).max(0)
+                            }
+                            _ => 0,
+                        };
+                        child.y = content_y + child.margin.top + offset;
+                        apply_relative_offset(child);
+                    }
                     if reverse && !block_children.is_empty() {
-                        let start = content_x;
-                        let end = (cursor_x - column_gap).max(content_x);
+                        let start = content_x + start_offset;
+                        let end = (cursor_x - effective_gap).max(start);
                         for child in &mut block_children {
                             if matches!(child.position.as_str(), "absolute" | "fixed") {
                                 continue;
                             }
-                            let right_edge = child.x + child.width;
-                            child.x = start + end - right_edge;
+                            let right_edge = child.x - child.margin.left + child.width;
+                            child.x = start + end - right_edge + child.margin.left;
                         }
                     }
-                    content_height = max_height.max(1);
+                    content_height = line_height.max(1);
                 } else {
                     if reverse {
                         block_children.reverse();
@@ -397,23 +448,113 @@ fn layout_node(
                         _ => {}
                     }
                 }
-                let row_count = child_ids.len().div_ceil(cols);
-                for (index, child_id) in child_ids.into_iter().enumerate() {
-                    let track_width = tracks.get(index % cols).copied().unwrap_or(content_width);
+                let area_rects = grid_area_rects(style.get("grid-template-areas"));
+                #[derive(Clone, Copy)]
+                struct GridPlan {
+                    child_id: NodeId,
+                    row: Option<usize>,
+                    col: Option<usize>,
+                    col_span: usize,
+                    absolute: bool,
+                }
+                let mut plans: Vec<GridPlan> = Vec::new();
+                let mut occupied: Vec<Vec<bool>> = Vec::new();
+                let mut max_row = 0usize;
+                for child_id in child_ids {
+                    let child_style = compute_style(document, stylesheet, child_id, viewport);
+                    let position = child_style.get("position").unwrap_or("static");
+                    if matches!(position, "absolute" | "fixed") {
+                        plans.push(GridPlan {
+                            child_id,
+                            row: None,
+                            col: None,
+                            col_span: 1,
+                            absolute: true,
+                        });
+                        continue;
+                    }
+                    let (mut col_start, mut col_span) =
+                        parse_grid_line(child_style.get("grid-column"), cols);
+                    let (mut row_start, mut row_span) =
+                        parse_grid_line(child_style.get("grid-row"), usize::MAX);
+                    if let Some(area) = child_style
+                        .get("grid-area")
+                        .and_then(|value| value.split_whitespace().next())
+                    {
+                        if let Some(&(rect_row, rect_col, rect_rows, rect_cols)) =
+                            area_rects.get(area)
+                        {
+                            row_start = Some(rect_row);
+                            col_start = Some(rect_col);
+                            row_span = rect_rows;
+                            col_span = rect_cols;
+                        }
+                    }
+                    col_span = col_span.max(1).min(cols);
+                    row_span = row_span.max(1);
+                    let mut row = row_start.unwrap_or(0);
+                    let mut col = col_start.unwrap_or(0).min(cols.saturating_sub(col_span));
+                    loop {
+                        while occupied.len() < row + row_span {
+                            occupied.push(vec![false; cols]);
+                        }
+                        let fits = !occupied[row..row + row_span]
+                            .iter()
+                            .any(|cells| cells[col..col + col_span].iter().any(|cell| *cell));
+                        if fits {
+                            break;
+                        }
+                        if col_start.is_none() {
+                            col += 1;
+                            if col + col_span > cols {
+                                col = 0;
+                                row += 1;
+                            }
+                        } else {
+                            row += 1;
+                        }
+                    }
+                    for cells in &mut occupied[row..row + row_span] {
+                        for cell in &mut cells[col..col + col_span] {
+                            *cell = true;
+                        }
+                    }
+                    max_row = max_row.max(row + row_span);
+                    plans.push(GridPlan {
+                        child_id,
+                        row: Some(row),
+                        col: Some(col),
+                        col_span,
+                        absolute: false,
+                    });
+                }
+                let row_count = max_row;
+                for plan in &plans {
+                    let track_width = if plan.absolute {
+                        content_width
+                    } else {
+                        let col = plan.col.unwrap_or(0);
+                        let span = plan.col_span.min(cols);
+                        let mut width = 0;
+                        for offset in 0..span {
+                            width += tracks.get(col + offset).copied().unwrap_or(0);
+                        }
+                        width + column_gap * (span.saturating_sub(1) as i32)
+                    };
                     block_children.push(layout_node(
                         document,
                         stylesheet,
-                        child_id,
+                        plan.child_id,
                         track_width,
                         viewport,
                     ));
                 }
                 let mut row_heights = vec![0i32; row_count];
-                for (index, child) in block_children.iter().enumerate() {
-                    if matches!(child.position.as_str(), "absolute" | "fixed") {
+                for (plan, child) in plans.iter().zip(block_children.iter()) {
+                    if plan.absolute {
                         continue;
                     }
-                    let row = index / cols;
+                    let row = plan.row.unwrap_or(0);
                     if row < row_heights.len() {
                         row_heights[row] =
                             row_heights[row].max(child.height + child.margin.vertical());
@@ -425,25 +566,28 @@ fn layout_node(
                     x_offsets.push(cursor_x);
                     cursor_x += width + column_gap;
                 }
+                let mut y_offsets = Vec::with_capacity(row_count);
                 let mut cursor_y = content_y;
-                for row in 0..row_count {
-                    for col in 0..cols {
-                        let index = row * cols + col;
-                        let Some(child) = block_children.get_mut(index) else {
-                            continue;
-                        };
-                        if matches!(child.position.as_str(), "absolute" | "fixed") {
-                            place_absolute(child, content_x, content_y);
-                            continue;
-                        }
-                        child.x =
-                            x_offsets.get(col).copied().unwrap_or(content_x) + child.margin.left;
-                        child.y = cursor_y + child.margin.top;
-                        apply_relative_offset(child);
-                    }
-                    cursor_y += row_heights.get(row).copied().unwrap_or(0) + row_gap;
+                for height in &row_heights {
+                    y_offsets.push(cursor_y);
+                    cursor_y += height + row_gap;
                 }
-                content_height = (cursor_y - row_gap - content_y).max(1);
+                for (plan, child) in plans.iter().zip(block_children.iter_mut()) {
+                    if plan.absolute {
+                        place_absolute(child, content_x, content_y);
+                        continue;
+                    }
+                    let row = plan.row.unwrap_or(0);
+                    let col = plan.col.unwrap_or(0);
+                    child.x = x_offsets.get(col).copied().unwrap_or(content_x) + child.margin.left;
+                    child.y = y_offsets.get(row).copied().unwrap_or(content_y) + child.margin.top;
+                    apply_relative_offset(child);
+                }
+                content_height = if row_count == 0 {
+                    1
+                } else {
+                    (y_offsets[row_count - 1] + row_heights[row_count - 1] - content_y).max(1)
+                };
             } else {
                 let mut inline_buffer = String::new();
                 for child_id in children {
@@ -1000,6 +1144,101 @@ fn expand_grid_track_token(token: &str) -> Vec<String> {
     vec![token]
 }
 
+fn parse_grid_areas(value: Option<&str>) -> Vec<Vec<String>> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let mut quote = '"';
+    for ch in value.chars() {
+        if in_quote {
+            if ch == quote {
+                in_quote = false;
+                let row: Vec<String> = current
+                    .split_whitespace()
+                    .map(|cell| cell.to_string())
+                    .collect();
+                if !row.is_empty() {
+                    rows.push(row);
+                }
+                current.clear();
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = true;
+            quote = ch;
+        }
+    }
+    rows
+}
+
+fn grid_area_rects(value: Option<&str>) -> HashMap<String, (usize, usize, usize, usize)> {
+    let rows = parse_grid_areas(value);
+    let mut bounds: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+    for (row, cells) in rows.iter().enumerate() {
+        for (col, name) in cells.iter().enumerate() {
+            if name == "." || name.chars().all(|ch| ch == '.') {
+                continue;
+            }
+            bounds
+                .entry(name.clone())
+                .and_modify(|(min_row, min_col, max_row, max_col)| {
+                    *min_row = (*min_row).min(row);
+                    *min_col = (*min_col).min(col);
+                    *max_row = (*max_row).max(row);
+                    *max_col = (*max_col).max(col);
+                })
+                .or_insert((row, col, row, col));
+        }
+    }
+    bounds
+        .into_iter()
+        .map(|(name, (min_row, min_col, max_row, max_col))| {
+            (
+                name,
+                (
+                    min_row,
+                    min_col,
+                    max_row - min_row + 1,
+                    max_col - min_col + 1,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn parse_grid_line(value: Option<&str>, max_span: usize) -> (Option<usize>, usize) {
+    let Some(value) = value else {
+        return (None, 1);
+    };
+    let parts: Vec<&str> = value.split('/').map(str::trim).collect();
+    let mut start = None;
+    let mut span = 1usize;
+    if let Some(first) = parts.first() {
+        if let Some(rest) = first.strip_prefix("span ") {
+            if let Ok(value) = rest.trim().parse::<usize>() {
+                span = value.max(1);
+            }
+        } else if let Ok(line) = first.parse::<usize>() {
+            start = Some(line.saturating_sub(1));
+        }
+    }
+    if parts.len() > 1 {
+        if let Some(rest) = parts[1].strip_prefix("span ") {
+            if let Ok(value) = rest.trim().parse::<usize>() {
+                span = value.max(1);
+            }
+        } else if let Ok(end) = parts[1].parse::<usize>() {
+            let start_line = start.unwrap_or(0);
+            span = end.saturating_sub(start_line + 1).max(1);
+        }
+    }
+    (start, span.min(max_span.max(1)))
+}
+
 fn parse_grid_tracks(value: Option<&str>, content_width: i32, gap: i32) -> Vec<i32> {
     let mut tokens: Vec<String> =
         split_top_level_whitespace(&value.unwrap_or("1fr").to_ascii_lowercase())
@@ -1425,6 +1664,74 @@ mod tests {
         assert_eq!(grid.children.len(), 2);
         assert_eq!(grid.children[0].width, 8);
         assert_eq!(grid.children[1].x, 10);
+    }
+
+    #[test]
+    fn grid_areas_and_column_spans_place_items() {
+        let html = r#"<html><body>
+            <div id="grid" style="display:grid; grid-template-columns: 10px 20px; grid-template-areas: 'head head' 'side main'; gap:1px; width:31px">
+                <span id="head" style="grid-area:head">H</span>
+                <span id="side" style="grid-area:side">S</span>
+                <span id="main" style="grid-area:main">M</span>
+            </div>
+            <div id="span" style="display:grid; grid-template-columns: 10px 10px 10px; gap:2px; width:34px">
+                <span id="wide" style="grid-column: span 2">W</span>
+                <span id="next">N</span>
+            </div>
+        </body></html>"#;
+        let document = parse_html(html).expect("parse");
+        let tree = layout_document(&document, &Stylesheet::new(), (80, 24));
+        let get = |selector: &str| {
+            let id = document
+                .query_selector(document.root(), selector)
+                .unwrap()
+                .unwrap();
+            find_layout(&tree.root, id).expect("layout node")
+        };
+        let grid = get("#grid");
+        assert_eq!((grid.children[0].x, grid.children[0].y), (0, 0));
+        assert_eq!(grid.children[0].width, 31);
+        assert_eq!((grid.children[1].x, grid.children[1].y), (0, 2));
+        assert_eq!((grid.children[2].x, grid.children[2].y), (11, 2));
+        assert_eq!(grid.children[2].width, 20);
+
+        let span = get("#span");
+        assert_eq!(span.children[0].width, 22);
+        // Sparse auto-placement continues after the 2-column span.
+        assert_eq!((span.children[1].x, span.children[1].y), (24, 0));
+    }
+
+    #[test]
+    fn flex_justify_and_align_items_offset_children() {
+        let html = r#"<html><body>
+            <div id="center" style="display:flex; justify-content:center; align-items:center; width:20px; height:5px">
+                <span id="a" style="width:4px">A</span>
+                <span id="b" style="width:4px">BBBB</span>
+            </div>
+            <div id="between" style="display:flex; justify-content:space-between; gap:1px; width:20px">
+                <span id="x" style="width:4px">X</span>
+                <span id="y" style="width:4px">Y</span>
+            </div>
+        </body></html>"#;
+        let document = parse_html(html).expect("parse");
+        let tree = layout_document(&document, &Stylesheet::new(), (80, 24));
+        let get = |selector: &str| {
+            let id = document
+                .query_selector(document.root(), selector)
+                .unwrap()
+                .unwrap();
+            find_layout(&tree.root, id).expect("layout node")
+        };
+        let center = get("#center");
+        // Two 4px items in a 20px box => 6px leading offset; align center
+        // vertically inside a 5px tall line.
+        assert_eq!(center.children[0].x, 6);
+        assert_eq!(center.children[1].x, 10);
+        assert_eq!(center.children[0].y, 2);
+        let between = get("#between");
+        // 20 - 8 - 1 gap = 11 extra between the two items.
+        assert_eq!(between.children[0].x, 0);
+        assert_eq!(between.children[1].x, 16);
     }
 
     #[test]

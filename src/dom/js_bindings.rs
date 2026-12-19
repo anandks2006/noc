@@ -898,6 +898,89 @@ pub fn install_dom_bindings_with_css(
             configurable: true
         });
 
+        // Constructable stylesheets and adoptedStyleSheets.
+        var __adopted_styles__ = {};
+        function __css_rules_from_text__(css) {
+            var rules = [];
+            var parts = String(css || '').split('}');
+            for (var r = 0; r < parts.length; r++) {
+                var piece = parts[r].trim();
+                if (!piece) continue;
+                rules.push({ cssText: piece + '}', type: 1 });
+            }
+            rules.item = function (index) { return this[index] || null; };
+            return rules;
+        }
+        function CSSStyleSheet() {
+            this._text = '';
+            this._rules = [];
+            this._owners = [];
+        }
+        CSSStyleSheet.prototype.replaceSync = function (css) {
+            this._text = String(css || '');
+            this._rules = __css_rules_from_text__(this._text);
+            for (var i = 0; i < this._owners.length; i++) __sync_adopted_owner__(this._owners[i]);
+        };
+        CSSStyleSheet.prototype.replace = function (css) {
+            this.replaceSync(css);
+            return Promise.resolve(this);
+        };
+        CSSStyleSheet.prototype.insertRule = function (rule, index) {
+            var rules = __css_rules_from_text__(String(rule || ''));
+            var at = index === undefined ? this._rules.length : Math.max(0, Math.min(Number(index) | 0, this._rules.length));
+            if (rules.length) this._rules.splice(at, 0, rules[0]);
+            this._text = this._rules.map(function (r) { return r.cssText; }).join('\n');
+            for (var i = 0; i < this._owners.length; i++) __sync_adopted_owner__(this._owners[i]);
+            return at;
+        };
+        CSSStyleSheet.prototype.deleteRule = function (index) {
+            var at = Number(index) | 0;
+            if (at >= 0 && at < this._rules.length) this._rules.splice(at, 1);
+            this._text = this._rules.map(function (r) { return r.cssText; }).join('\n');
+            for (var i = 0; i < this._owners.length; i++) __sync_adopted_owner__(this._owners[i]);
+        };
+        Object.defineProperty(CSSStyleSheet.prototype, 'cssRules', {
+            get: function () { return this._rules; },
+            configurable: true
+        });
+        Object.defineProperty(CSSStyleSheet.prototype, 'rules', {
+            get: function () { return this._rules; },
+            configurable: true
+        });
+        globalThis.CSSStyleSheet = CSSStyleSheet;
+        function __sync_adopted_owner__(owner) {
+            if (!owner || owner.__handle__ === undefined || typeof __rust_set_adopted_styles__ !== 'function') return;
+            var sheets = __adopted_styles__[owner.__handle__] || [];
+            var css = sheets.map(function (sheet) { return sheet._text || ''; }).join('\n');
+            __rust_set_adopted_styles__(owner.__handle__, css);
+        }
+        function __install_adopted_style_sheets__(proto) {
+            Object.defineProperty(proto, 'adoptedStyleSheets', {
+                get: function () {
+                    if (!__adopted_styles__[this.__handle__]) __adopted_styles__[this.__handle__] = [];
+                    return __adopted_styles__[this.__handle__];
+                },
+                set: function (list) {
+                    var old = __adopted_styles__[this.__handle__] || [];
+                    for (var i = 0; i < old.length; i++) {
+                        var oldIndex = old[i]._owners.indexOf(this);
+                        if (oldIndex >= 0) old[i]._owners.splice(oldIndex, 1);
+                    }
+                    var copy = [];
+                    for (var j = 0; j < (list || []).length; j++) {
+                        var sheet = list[j];
+                        copy.push(sheet);
+                        if (sheet && sheet._owners && sheet._owners.indexOf(this) === -1) sheet._owners.push(this);
+                    }
+                    __adopted_styles__[this.__handle__] = copy;
+                    __sync_adopted_owner__(this);
+                },
+                configurable: true
+            });
+        }
+        __install_adopted_style_sheets__(DocumentProto);
+        __install_adopted_style_sheets__(ShadowRoot.prototype);
+
         // Custom Elements.
         var __custom_elements__ = {};
         var __custom_waiters__ = {};
@@ -3436,6 +3519,16 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_set_adopted_styles__", {
+        let registry = registry.clone();
+        move |handle: f64, css: String| {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return;
+            };
+            let _ = registry.document.borrow_mut().set_adopted_styles(id, css);
+        }
+    });
+
     native!("__rust_all_slots__", {
         let registry = registry.clone();
         move || -> Vec<f64> {
@@ -4146,6 +4239,52 @@ mod tests {
                 Ok::<(), rquickjs::Error>(())
             })
             .expect("context");
+    }
+
+    #[test]
+    fn js_constructable_stylesheets_sync_adopted_styles() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        let shared = context
+            .with(|ctx| {
+                let shared = install_dom_bindings_for_html(&ctx, "<html><body></body></html>")
+                    .expect("install html");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        const docSheet = new CSSStyleSheet();
+                        docSheet.replaceSync('p { color: red; }');
+                        document.adoptedStyleSheets = [docSheet];
+                        const host = document.createElement('div');
+                        document.body.appendChild(host);
+                        const root = host.attachShadow({ mode: 'open' });
+                        const shadowSheet = new CSSStyleSheet();
+                        shadowSheet.replaceSync('p { color: blue; }');
+                        root.adoptedStyleSheets = [shadowSheet];
+                        [
+                            docSheet.cssRules.length,
+                            docSheet.cssRules[0].cssText,
+                            document.adoptedStyleSheets.length,
+                            root.adoptedStyleSheets.length
+                        ].join('|');
+                        "#,
+                    )
+                    .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)));
+                assert_eq!(result, "1|p { color: red;}|1|1");
+                Ok::<_, rquickjs::Error>(shared)
+            })
+            .expect("context");
+        let document = shared.borrow();
+        assert_eq!(
+            document.adopted_styles(document.root()),
+            Some("p { color: red; }")
+        );
+        let host = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .expect("host");
+        let shadow = document.shadow_root_for_host(host).expect("shadow root");
+        assert_eq!(document.adopted_styles(shadow), Some("p { color: blue; }"));
     }
 
     #[test]

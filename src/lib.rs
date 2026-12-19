@@ -69,6 +69,7 @@ use rquickjs::{
 };
 
 pub mod dom;
+pub mod eink;
 pub mod interactive;
 mod worker;
 

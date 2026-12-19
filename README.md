@@ -41,8 +41,9 @@ a single Rust binary with a text UI and hard, visible resource limits?
 - `html5ever` parsing into the live Rust-authoritative DOM (`src/dom/`) with
   elements, text, comments, attributes, dataset, classList, fragments,
   templates, events, observers, custom elements, Shadow DOM slots/assigned
-  nodes and event retargeting, flex/positioning layout subset, and shared
-  CSS/layout/projections.
+  nodes/retargeting/scoped styles/constructable stylesheets, flex/grid/
+  positioning layout subset, and shared CSS/layout/projections plus e-ink
+  export helpers.
 - Inline and external scripts, ES modules (static **and** dynamic `import()`,
   including circular graphs), `import.meta.url`, and a bounded module loader.
 - Single-threaded Tokio event loop with real `setTimeout`/`setInterval`,

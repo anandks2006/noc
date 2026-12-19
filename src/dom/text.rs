@@ -736,10 +736,17 @@ mod tests {
         document.set_text_content(light, "light-text").unwrap();
         document.append_child(root, slot).unwrap();
         document.append_child(root, span).unwrap();
+        let style = document.create_element("style").unwrap();
+        document
+            .set_text_content(
+                style,
+                "span { font-weight: bold; } :host { display: block; } ::part(label) { color: #00ff00; }",
+            )
+            .unwrap();
+        document.append_child(root, style).unwrap();
         document.append_child(host, light).unwrap();
-        let stylesheet = parse_stylesheet(
-            "span { font-weight: bold; } :host { display: block; } ::part(label) { color: #00ff00; }",
-        );
+        // A document-level span rule must not leak into the shadow tree.
+        let stylesheet = parse_stylesheet("span { color: #123456; }");
         let projection = project_text(&document, &stylesheet, (1200, 800));
         assert!(
             projection.text.contains("light-text"),
