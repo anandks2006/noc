@@ -92,10 +92,12 @@ stylesheets, grid areas/column spans, flex justify/align, and a device-agnostic
 e-ink export helper landed. **Session 60 update:** service-worker lifecycle + same-origin GET fetch
 interception subset, grid auto-fit/dense/row spans, `:host-context`/`::slotted`
 and document-level `::part` CSS, and Linux Landlock write restrictions landed.
-Remaining convergence gaps: JS still supplies `ElementInfo` metadata, true
-bfcache/multi-tab JS state suspension, Windows AppContainer confinement,
-graphical pixel rendering, full service-worker offline lifecycle, and physical
-e-ink transport remain follow-up work.
+**Session 63 update:** live per-page QuickJS contexts with suspend/resume
+bfcache, worker Cache Storage/clients/sync/navigationPreload lifecycle, and
+headless PPM pixel output landed. Remaining convergence gaps: Windows
+AppContainer confinement, GUI/Servo window compositor, explicitly persisted
+service-worker registration/cache across restarts, explicit multi-tab UI, and
+physical e-ink transport remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently

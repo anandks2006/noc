@@ -307,6 +307,98 @@ fn page_worker_switches_projections_on_one_live_session() {
 }
 
 #[test]
+fn page_worker_bfcache_preserves_live_js_state_on_back_navigation() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind bfcache server");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}/", addr.port());
+    let hits = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        usize,
+    >::new()));
+    let counter = hits.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            *counter.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+            let html = if path.starts_with("/a") {
+                "<!DOCTYPE html><html><body><button id=\"b\">Keep</button><div id=\"out\">fresh</div><script>window.n=0; document.getElementById('b').addEventListener('click', function(){ document.getElementById('out').innerText='clicked:'+(++window.n); });</script></body></html>"
+            } else {
+                "<!DOCTYPE html><html><body><div id=\"out\">page-b</div></body></html>"
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let url_a = format!("{base}a");
+    let url_b = format!("{base}b");
+    let mut worker = Worker::spawn(&url_a);
+    let first = worker.wait_for_loaded_snapshot();
+    assert!(first.text.contains("fresh"), "{}", first.text);
+    let button = first
+        .elements
+        .iter()
+        .find(|element| element.tag == "button")
+        .expect("button");
+    let button_index = button.index;
+    worker.send(&PageCommand::Click(button_index));
+    let patch = worker.wait_for_event(|event| match event {
+        UiEvent::Patched { text, .. } => Some(text),
+        _ => None,
+    });
+    let after_click = patch.apply(&first.text);
+    assert!(after_click.contains("clicked:1"), "{after_click}");
+
+    worker.send(&PageCommand::Navigate(url_b));
+    let b = worker.wait_for_event(|event| match event {
+        UiEvent::Loaded { snapshot, .. } => Some(snapshot),
+        _ => None,
+    });
+    assert!(b.text.contains("page-b"), "{}", b.text);
+
+    worker.send(&PageCommand::Navigate(url_a));
+    let resumed = worker.wait_for_event(|event| match event {
+        UiEvent::Loaded { snapshot, .. } => Some(snapshot),
+        _ => None,
+    });
+    assert!(
+        resumed.text.contains("clicked:1"),
+        "bfcache should preserve live DOM/JS state: {}",
+        resumed.text
+    );
+    worker.send(&PageCommand::Click(button_index));
+    let patch2 = worker.wait_for_event(|event| match event {
+        UiEvent::Patched { text, .. } => Some(text),
+        _ => None,
+    });
+    let after_second_click = patch2.apply(&resumed.text);
+    assert!(
+        after_second_click.contains("clicked:2"),
+        "resumed JS context should keep window.n: {after_second_click}"
+    );
+    let hits = hits.lock().unwrap();
+    assert_eq!(
+        hits.get("/a").copied().unwrap_or(0),
+        1,
+        "bfcache back navigation must not refetch /a: {hits:?}"
+    );
+    worker.send(&PageCommand::Quit);
+    assert!(worker.wait_exit(Duration::from_secs(10)));
+}
+
+#[test]
 fn page_worker_loads_a_page_over_the_json_protocol() {
     let url = serve_html(
         "<!DOCTYPE html><html><body><h1>worker-ok</h1><script>document.body.innerText = 'worker-ok';</script></body></html>",

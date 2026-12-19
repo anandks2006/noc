@@ -21,9 +21,30 @@ use crate::{
 pub(crate) const WORKER_BOOTSTRAP: &str = r##"
 var self = globalThis;
 var __worker_listeners__ = {};
+var __sw_client_url__ = '';
 var clients = {
     claim: function () { return Promise.resolve(); },
-    matchAll: function () { return Promise.resolve([]); }
+    get: function (id) {
+        if (!__sw_client_url__) return Promise.resolve(undefined);
+        return clients.matchAll().then(function (list) {
+            for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+            return undefined;
+        });
+    },
+    matchAll: function () {
+        if (!__sw_client_url__) return Promise.resolve([]);
+        return Promise.resolve([{
+            id: 'noc-window',
+            url: __sw_client_url__,
+            type: 'window',
+            frameType: 'top-level',
+            focused: true,
+            visibilityState: 'visible',
+            focus: function () { return Promise.resolve(this); },
+            postMessage: function (message) { postMessage({ __noc_sw_client_message__: message }); }
+        }]);
+    },
+    openWindow: function (url) { return Promise.resolve(null); }
 };
 var registration = { scope: '/', installing: null, waiting: null, active: null };
 function skipWaiting() { return Promise.resolve(); }
@@ -85,6 +106,8 @@ function __dispatch_worker_message__(json) {
     try { data = JSON.parse(json); } catch (e) { data = json; }
     if (data && typeof data === 'object' && data.__noc_sw_event__) {
         var swType = String(data.__noc_sw_event__);
+        if (data.scope) registration.scope = String(data.scope);
+        if (data.clientUrl) __sw_client_url__ = String(data.clientUrl);
         if (swType === 'fetch') {
             var request = {
                 url: String(data.url || ''), method: String(data.method || 'GET'),
@@ -121,9 +144,14 @@ function __dispatch_worker_message__(json) {
             });
             return;
         }
-        var lifecycle = __worker_dispatch_type__(swType, {});
-        Promise.all(lifecycle._waits).catch(function (e) {
+        var lifecycleExtra = {};
+        if (swType === 'sync') lifecycleExtra.tag = String(data.tag || '');
+        var lifecycle = __worker_dispatch_type__(swType, lifecycleExtra);
+        Promise.all(lifecycle._waits).then(function () {
+            postMessage({ __noc_sw_done__: swType, id: data.lifecycleId || 0 });
+        }).catch(function (e) {
             __native_worker_log__('[sw waitUntil error] ' + e);
+            postMessage({ __noc_sw_done__: swType, id: data.lifecycleId || 0, error: String(e) });
         });
         return;
     }
@@ -171,6 +199,76 @@ Response.prototype.arrayBuffer = function () {
     var out = new Uint8Array(this._body.length);
     for (var i = 0; i < this._body.length; i++) out[i] = this._body.charCodeAt(i) & 0xff;
     return Promise.resolve(out.buffer);
+};
+Response.prototype.clone = function () {
+    return new Response(this._body, { status: this.status, ok: this.ok });
+};
+var __worker_cache_storage__ = {};
+function __worker_cache_key__(request) {
+    return typeof request === 'string'
+        ? request
+        : (request && request.url !== undefined ? String(request.url) : String(request));
+}
+function __worker_open_cache__(name) {
+    name = String(name);
+    if (!__worker_cache_storage__[name]) __worker_cache_storage__[name] = {};
+    var store = __worker_cache_storage__[name];
+    var cache = {
+        match: function (request) {
+            var entry = store[__worker_cache_key__(request)];
+            if (!entry) return Promise.resolve(undefined);
+            return Promise.resolve(new Response(entry.body, { status: entry.status, ok: entry.ok }));
+        },
+        matchAll: function (request) {
+            return this.match(request).then(function (hit) { return hit ? [hit] : []; });
+        },
+        put: function (request, response) {
+            var key = __worker_cache_key__(request);
+            return Promise.resolve(response && response.text ? response.text() : String(response)).then(function (body) {
+                store[key] = {
+                    body: String(body),
+                    status: response && response.status !== undefined ? Number(response.status) : 200,
+                    ok: response && response.ok !== undefined ? !!response.ok : true
+                };
+                return undefined;
+            });
+        },
+        add: function (request) {
+            var self = this;
+            return fetch(request).then(function (response) { return self.put(request, response); });
+        },
+        addAll: function (requests) {
+            var self = this;
+            return Promise.all(Array.prototype.map.call(requests, function (request) { return self.add(request); }));
+        },
+        delete: function (request) {
+            delete store[__worker_cache_key__(request)];
+            return Promise.resolve(true);
+        },
+        keys: function () {
+            return Promise.resolve(Object.keys(store).map(function (key) { return { url: key }; }));
+        }
+    };
+    return cache;
+}
+var caches = {
+    open: function (name) {
+        var cache = __worker_open_cache__(name);
+        return Promise.resolve(cache);
+    },
+    has: function (name) { return Promise.resolve(Object.prototype.hasOwnProperty.call(__worker_cache_storage__, String(name))); },
+    delete: function (name) { delete __worker_cache_storage__[String(name)]; return Promise.resolve(true); },
+    keys: function () { return Promise.resolve(Object.keys(__worker_cache_storage__).map(function (name) { return { name: name }; })); },
+    match: function (request) {
+        var names = Object.keys(__worker_cache_storage__);
+        var index = 0;
+        function next() {
+            if (index >= names.length) return Promise.resolve(undefined);
+            var cache = __worker_open_cache__(names[index++]);
+            return cache.match(request).then(function (hit) { return hit || next(); });
+        }
+        return next();
+    }
 };
 function fetch(input, init) {
     init = init || {};
@@ -332,6 +430,7 @@ fn worker_context(
     }
     {
         let client = client.clone();
+        let base_url = url.to_string();
         globals.set(
             "__native_worker_fetch__",
             Function::new(
@@ -339,6 +438,7 @@ fn worker_context(
                 move |target: String, method: String, body: String| -> String {
                     let method = reqwest::Method::from_bytes(method.as_bytes())
                         .unwrap_or(reqwest::Method::GET);
+                    let target = resolve_worker_url(&base_url, &target);
                     let mut request = client.request(method, &target);
                     if !body.is_empty() {
                         request = request.body(body);

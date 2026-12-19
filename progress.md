@@ -1,6 +1,19 @@
 # NOC Spike - Progress Log
 
-## Status: Session 62 - headless pixel compositor (2026-12-19)
+## Status: Session 63 - live-context bfcache + service worker cache/clients/sync (2026-12-19)
+
+---
+
+## Session 63 - 2026-12-19
+
+- **Live-context bfcache:** replaced the sequential session loop with a per-page live page thread + orchestrator. Navigating suspends the page thread inside `on_ready` keeping QuickJS/DOM/timers alive; back navigation resumes the cached page context and emits a fresh Loaded snapshot without refetching/reexecuting. Multiple suspended page contexts remain cached; worker test proves click counter `clicked:1` survives back navigation and `/a` is requested once.
+- **Service Worker expansion:** worker-thread Cache Storage (`caches`), `clients` (`claim/get/matchAll/openWindow/postMessage`), awaited install/activate lifecycle, `sync` events, relative worker fetch URLs, `Response.clone`; page `navigationPreload.enable/disable/getState`, `sync.register/getTags`, controller update and SW client messages. Integration test covers cached `/offline` respondWith, navigationPreload, sync, controller, fallthrough and unregister.
+- **Verification:** 96 lib + 27 bin + 128 integration + 6 worker pass; clippy/fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open:** Windows AppContainer/restricted-token confinement, GUI/Servo window compositor (headless PPM exists), persistent SW cache/registration across process restarts, explicit multi-tab UI, physical e-ink hardware transport.
+
+---
+
+## Session 62 - headless pixel compositor (2026-12-19)
 
 ---
 

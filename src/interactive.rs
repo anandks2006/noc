@@ -6,8 +6,9 @@
 //! loop that keeps the page context alive between keypresses.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
@@ -429,16 +430,39 @@ fn resolve_form_action(base: &str, action: &str) -> String {
     }
 }
 
+enum PageControl {
+    Command(Command),
+    Resume,
+    Quit,
+}
+
+enum OrchestratorMsg {
+    Command(Command),
+    Navigate {
+        page_id: u64,
+        url: String,
+        pending_post: Option<FormRequest>,
+    },
+    PageUrl {
+        page_id: u64,
+        requested: String,
+        final_url: String,
+    },
+    PageClosed {
+        page_id: u64,
+    },
+}
+
 struct SessionDriver<'a> {
+    page_id: u64,
     url: String,
-    rx: &'a Receiver<Command>,
+    rx: &'a Receiver<PageControl>,
     tx: &'a SyncSender<UiEvent>,
+    orch_tx: &'a Sender<OrchestratorMsg>,
     /// Last `__dom_version__` reflected in a snapshot we sent.
     last_version: u64,
     /// Throttles background redraws so animation loops cannot saturate the UI.
     last_push: Instant,
-    /// Native POST captured from the page, consumed by `run_session`.
-    pending_post: Option<FormRequest>,
     last_snapshot: Option<Snapshot>,
     revision: u64,
     page_document: Option<Rc<RefCell<crate::dom::Document>>>,
@@ -457,6 +481,22 @@ fn dom_version(ctx: &Ctx<'_>) -> u64 {
 }
 
 impl SessionDriver<'_> {
+    fn suspend_after_navigation(
+        &mut self,
+        url: String,
+        pending_post: Option<FormRequest>,
+        notify: bool,
+    ) {
+        if notify {
+            let _ = self.tx.send(UiEvent::Navigating(url.clone()));
+        }
+        let _ = self.orch_tx.send(OrchestratorMsg::Navigate {
+            page_id: self.page_id,
+            url,
+            pending_post,
+        });
+    }
+
     fn take_snapshot(&self, ctx: &Ctx<'_>) -> Result<Snapshot> {
         snapshot_with_page(
             ctx,
@@ -551,43 +591,76 @@ impl InteractiveDriver for SessionDriver<'_> {
         navigation: &Rc<RefCell<Option<String>>>,
         pump: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        if let Some(next) = navigation.borrow().clone() {
-            let _ = self.tx.send(UiEvent::Navigating(next));
-            return Ok(());
+        let mut suspended = false;
+        if let Some(next) = navigation.borrow_mut().take() {
+            self.suspend_after_navigation(next, None, true);
+            suspended = true;
         }
-        let version = dom_version(ctx);
-        let snap = self.take_snapshot(ctx)?;
-        self.revision = 0;
-        self.last_snapshot = Some(snap.clone());
-        if self
-            .tx
-            .send(UiEvent::Loaded {
-                url: self.url.clone(),
-                snapshot: snap,
-            })
-            .is_err()
-        {
-            return Ok(());
+        if !suspended {
+            let version = dom_version(ctx);
+            let snap = self.take_snapshot(ctx)?;
+            self.revision = 0;
+            self.last_snapshot = Some(snap.clone());
+            if self
+                .tx
+                .send(UiEvent::Loaded {
+                    url: self.url.clone(),
+                    snapshot: snap,
+                })
+                .is_err()
+            {
+                return Ok(());
+            }
+            self.last_version = version;
+            self.last_push = Instant::now();
         }
-        self.last_version = version;
-        self.last_push = Instant::now();
         loop {
+            if suspended {
+                match self.rx.recv() {
+                    Ok(PageControl::Resume) => {
+                        suspended = false;
+                        let version = dom_version(ctx);
+                        let snap = self.take_snapshot(ctx)?;
+                        self.revision = 0;
+                        self.last_snapshot = Some(snap.clone());
+                        if self
+                            .tx
+                            .send(UiEvent::Loaded {
+                                url: self.url.clone(),
+                                snapshot: snap,
+                            })
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                        self.last_version = version;
+                        self.last_push = Instant::now();
+                    }
+                    Ok(PageControl::Quit) | Ok(PageControl::Command(Command::Quit)) | Err(_) => {
+                        return Ok(());
+                    }
+                    Ok(PageControl::Command(_)) => {}
+                }
+                continue;
+            }
             match self.rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(Command::Quit) => return Ok(()),
-                Ok(Command::SetView {
+                Ok(PageControl::Quit) => return Ok(()),
+                Ok(PageControl::Resume) => continue,
+                Ok(PageControl::Command(Command::Quit)) => return Ok(()),
+                Ok(PageControl::Command(Command::SetView {
                     mode,
                     width,
                     height,
-                }) => {
+                })) => {
                     self.view_mode = mode;
                     self.viewport = (width.max(1), height.max(1));
                     self.publish_projection();
                 }
-                Ok(Command::Navigate(url)) => {
-                    *navigation.borrow_mut() = Some(url);
-                    return Ok(());
+                Ok(PageControl::Command(Command::Navigate(url))) => {
+                    self.suspend_after_navigation(url, None, false);
+                    suspended = true;
                 }
-                Ok(command) => {
+                Ok(PageControl::Command(command)) => {
                     let is_focus = matches!(&command, Command::Focus(_));
                     let (summary, request) = run_command(ctx, command)?;
                     if is_focus {
@@ -596,19 +669,20 @@ impl InteractiveDriver for SessionDriver<'_> {
                     if let Some(request) = request {
                         if !request.method.eq_ignore_ascii_case("GET") {
                             let action = resolve_form_action(&self.url, &request.action);
-                            *navigation.borrow_mut() = Some(action.clone());
-                            self.pending_post = Some(FormRequest {
-                                action: action.clone(),
-                                ..request
-                            });
-                            let _ = self.tx.send(UiEvent::Navigating(action));
-                            return Ok(());
+                            self.suspend_after_navigation(
+                                action.clone(),
+                                Some(FormRequest { action, ..request }),
+                                true,
+                            );
+                            suspended = true;
+                            continue;
                         }
                     }
                     pump()?;
-                    if let Some(next) = navigation.borrow().clone() {
-                        let _ = self.tx.send(UiEvent::Navigating(next));
-                        return Ok(());
+                    if let Some(next) = navigation.borrow_mut().take() {
+                        self.suspend_after_navigation(next, None, true);
+                        suspended = true;
+                        continue;
                     }
                     let version = dom_version(ctx);
                     self.publish(ctx, summary, false)?;
@@ -620,9 +694,10 @@ impl InteractiveDriver for SessionDriver<'_> {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     pump()?;
-                    if let Some(next) = navigation.borrow().clone() {
-                        let _ = self.tx.send(UiEvent::Navigating(next));
-                        return Ok(());
+                    if let Some(next) = navigation.borrow_mut().take() {
+                        self.suspend_after_navigation(next, None, true);
+                        suspended = true;
+                        continue;
                     }
                     // Background mutations (timers, fetch callbacks, streamed
                     // updates) redraw without a keypress.
@@ -643,7 +718,6 @@ impl InteractiveDriver for SessionDriver<'_> {
         }
     }
 }
-
 /// Drive a live page session on the current thread. The caller should run this
 /// on a large-stack thread.
 ///
@@ -668,45 +742,187 @@ pub fn run_session(start_url: String, rx: Receiver<Command>, tx: Sender<UiEvent>
 }
 
 /// Drive a live page session with a bounded event channel.
+struct LivePage {
+    tx: Sender<PageControl>,
+    urls: Vec<String>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn spawn_live_page(
+    page_id: u64,
+    url: String,
+    pending_post: Option<FormRequest>,
+    orch_tx: Sender<OrchestratorMsg>,
+    evt_tx: SyncSender<UiEvent>,
+) -> LivePage {
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<PageControl>();
+    let orch = orch_tx.clone();
+    let evt = evt_tx.clone();
+    let thread_url = url.clone();
+    let handle = std::thread::Builder::new()
+        .name(format!("noc-live-page-{page_id}"))
+        .stack_size(crate::PIPELINE_THREAD_STACK_SIZE)
+        .spawn(move || {
+            let (final_url, html) = match fetch_document(&thread_url, pending_post.as_ref()) {
+                Ok(page) => page,
+                Err(e) => {
+                    let _ = evt.send(UiEvent::Error(crate::describe_pipeline_error(&e)));
+                    let _ = orch.send(OrchestratorMsg::PageClosed { page_id });
+                    return;
+                }
+            };
+            let _ = orch.send(OrchestratorMsg::PageUrl {
+                page_id,
+                requested: thread_url.clone(),
+                final_url: final_url.clone(),
+            });
+            let mut driver = SessionDriver {
+                page_id,
+                url: final_url.clone(),
+                rx: &ctrl_rx,
+                tx: &evt,
+                orch_tx: &orch,
+                last_version: 0,
+                last_push: Instant::now(),
+                last_snapshot: None,
+                revision: 0,
+                page_document: None,
+                page_stylesheet: None,
+                view_mode: ViewMode::Text,
+                viewport: (80, 24),
+            };
+            let outcome =
+                crate::run_interactive_page(&html, &final_url, &mut driver, INTERACTIVE_JS);
+            if let Err(e) = outcome {
+                let _ = evt.send(UiEvent::Error(crate::describe_pipeline_error(&e)));
+            }
+            let _ = orch.send(OrchestratorMsg::PageClosed { page_id });
+        })
+        .expect("spawn live page thread");
+    LivePage {
+        tx: ctrl_tx,
+        urls: vec![url],
+        handle: Some(handle),
+    }
+}
+
+fn shutdown_live_pages(pages: &mut HashMap<u64, LivePage>) {
+    for page in pages.values_mut() {
+        let _ = page.tx.send(PageControl::Quit);
+    }
+    for page in pages.values_mut() {
+        if let Some(handle) = page.handle.take() {
+            let _ = handle.join();
+        }
+    }
+    pages.clear();
+}
+
+/// Drive a live session with a per-page live context cache. Navigating away
+/// suspends the current page thread (keeping its QuickJS runtime, Rust DOM,
+/// timers and JS state alive); navigating back resumes that exact context
+/// instead of refetching/re-executing the page.
 pub fn run_session_bounded(start_url: String, rx: Receiver<Command>, tx: SyncSender<UiEvent>) {
-    let mut current = start_url;
-    let mut pending_post: Option<FormRequest> = None;
-    loop {
-        let (final_url, html) = match fetch_document(&current, pending_post.as_ref()) {
-            Ok(page) => page,
-            Err(e) => {
-                let _ = tx.send(UiEvent::Error(crate::describe_pipeline_error(&e)));
+    let (orch_tx, orch_rx) = mpsc::channel::<OrchestratorMsg>();
+    let router_tx = orch_tx.clone();
+    let _router = std::thread::Builder::new()
+        .name("noc-cmd-router".to_string())
+        .spawn(move || {
+            for command in rx {
+                if router_tx.send(OrchestratorMsg::Command(command)).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    let mut pages: HashMap<u64, LivePage> = HashMap::new();
+    let mut url_to_page: HashMap<String, u64> = HashMap::new();
+    let mut next_page_id = 1u64;
+    let first_id = next_page_id;
+    next_page_id += 1;
+    pages.insert(
+        first_id,
+        spawn_live_page(first_id, start_url, None, orch_tx.clone(), tx.clone()),
+    );
+    let mut active_page: Option<u64> = Some(first_id);
+
+    while let Ok(message) = orch_rx.recv() {
+        match message {
+            OrchestratorMsg::Command(Command::Quit) => {
+                shutdown_live_pages(&mut pages);
                 return;
             }
-        };
-        current = final_url;
-        let mut driver = SessionDriver {
-            url: current.clone(),
-            rx: &rx,
-            tx: &tx,
-            last_version: 0,
-            last_push: Instant::now(),
-            pending_post: None,
-            last_snapshot: None,
-            revision: 0,
-            page_document: None,
-            page_stylesheet: None,
-            view_mode: ViewMode::Text,
-            viewport: (80, 24),
-        };
-        let outcome = crate::run_interactive_page(&html, &current, &mut driver, INTERACTIVE_JS);
-        pending_post = driver.pending_post.take();
-        match outcome {
-            Ok(Some(next)) => current = next,
-            Ok(None) => return,
-            Err(e) => {
-                let _ = tx.send(UiEvent::Error(crate::describe_pipeline_error(&e)));
-                return;
+            OrchestratorMsg::Command(command) => {
+                if let Some(page_id) = active_page {
+                    if let Some(page) = pages.get(&page_id) {
+                        if page.tx.send(PageControl::Command(command)).is_err() {
+                            active_page = None;
+                        }
+                    }
+                }
+            }
+            OrchestratorMsg::Navigate {
+                page_id,
+                url,
+                pending_post,
+            } => {
+                if active_page != Some(page_id) {
+                    continue;
+                }
+                if pending_post.is_none() {
+                    if let Some(&cached_id) = url_to_page.get(&url) {
+                        if cached_id != page_id {
+                            if let Some(cached) = pages.get(&cached_id) {
+                                if cached.tx.send(PageControl::Resume).is_ok() {
+                                    active_page = Some(cached_id);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                let new_id = next_page_id;
+                next_page_id += 1;
+                let page = spawn_live_page(new_id, url, pending_post, orch_tx.clone(), tx.clone());
+                pages.insert(new_id, page);
+                active_page = Some(new_id);
+            }
+            OrchestratorMsg::PageUrl {
+                page_id,
+                requested,
+                final_url,
+            } => {
+                if let Some(page) = pages.get_mut(&page_id) {
+                    if !page.urls.contains(&requested) {
+                        page.urls.push(requested.clone());
+                    }
+                    if !page.urls.contains(&final_url) {
+                        page.urls.push(final_url.clone());
+                    }
+                }
+                url_to_page.insert(requested, page_id);
+                url_to_page.insert(final_url, page_id);
+            }
+            OrchestratorMsg::PageClosed { page_id } => {
+                if let Some(page) = pages.remove(&page_id) {
+                    for url in page.urls {
+                        if url_to_page.get(&url) == Some(&page_id) {
+                            url_to_page.remove(&url);
+                        }
+                    }
+                    if let Some(handle) = page.handle {
+                        let _ = handle.join();
+                    }
+                }
+                if active_page == Some(page_id) {
+                    shutdown_live_pages(&mut pages);
+                    return;
+                }
             }
         }
     }
 }
-
 /// Entry point for `noc --page-worker <url>`.
 ///
 /// The child process runs the whole page engine. It reads line-delimited JSON

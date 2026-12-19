@@ -2604,17 +2604,30 @@ fn test_service_worker_registration_and_fetch_intercept() {
     let html = r#"<!DOCTYPE html><html><body><script>
         navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(function (reg) {
             return navigator.serviceWorker.ready.then(function (ready) {
-                return fetch('/intercepted').then(function (res) {
-                    return res.text().then(function (body) {
-                        return fetch('/native').then(function (r2) {
-                            return r2.text().then(function (native) {
-                                return navigator.serviceWorker.getRegistration().then(function (reg) {
-                                    return reg.unregister();
-                                }).then(function () {
-                                    document.body.innerText =
-                                        'sw=' + body + '|status=' + res.status +
-                                        '|native=' + native + '|active=' +
-                                        (ready.active && ready.active.state === 'activated');
+                return ready.navigationPreload.enable().then(function () {
+                    return ready.navigationPreload.getState();
+                }).then(function (preload) {
+                    return ready.sync.register('refresh').then(function () {
+                        return fetch('/offline');
+                    }).then(function (offRes) {
+                        return offRes.text().then(function (offline) {
+                            return fetch('/intercepted').then(function (res) {
+                                return res.text().then(function (body) {
+                                    return fetch('/native').then(function (r2) {
+                                        return r2.text().then(function (native) {
+                                            return navigator.serviceWorker.getRegistration().then(function (reg) {
+                                                var controlled = navigator.serviceWorker.controller === ready.active;
+                                                return reg.unregister().then(function () {
+                                                    document.body.innerText =
+                                                        'sw=' + body + '|status=' + res.status +
+                                                        '|native=' + native + '|offline=' + offline +
+                                                        '|preload=' + preload.enabled + '|sync=true' +
+                                                        '|controlled=' + controlled + '|active=' +
+                                                        (ready.active && ready.active.state === 'activated');
+                                                });
+                                            });
+                                        });
+                                    });
                                 });
                             });
                         });
@@ -2626,9 +2639,18 @@ fn test_service_worker_registration_and_fetch_intercept() {
         });
     </script></body></html>"#;
     let sw = r#"
-        self.addEventListener('install', function (e) { e.waitUntil(Promise.resolve()); });
+        self.addEventListener('install', function (e) {
+            e.waitUntil(caches.open('v1').then(function (cache) { return cache.add('/offline'); }));
+        });
         self.addEventListener('activate', function (e) { e.waitUntil(clients.claim()); });
+        self.addEventListener('sync', function (e) { e.waitUntil(Promise.resolve()); });
         self.addEventListener('fetch', function (e) {
+            if (e.request.url.indexOf('/offline') !== -1) {
+                e.respondWith(caches.match('/offline').then(function (hit) {
+                    return hit || fetch(e.request);
+                }));
+                return;
+            }
             if (e.request.url.indexOf('/intercepted') !== -1) {
                 e.respondWith(new Response('from-sw', { status: 201 }));
             }
@@ -2651,6 +2673,7 @@ fn test_service_worker_registration_and_fetch_intercept() {
                 "/sw.js" => ("application/javascript", sw),
                 "/native" => ("text/plain", "native-ok"),
                 "/intercepted" => ("text/plain", "native-intercepted"),
+                "/offline" => ("text/plain", "offline-ok"),
                 _ => ("text/html", html),
             };
             let response = format!(
@@ -2664,7 +2687,9 @@ fn test_service_worker_registration_and_fetch_intercept() {
     });
     let text = noc_spike::run_pipeline_from_url(&url).expect("pipeline failed");
     assert!(
-        text.contains("sw=from-sw|status=201|native=native-ok|active=true"),
+        text.contains(
+            "sw=from-sw|status=201|native=native-ok|offline=offline-ok|preload=true|sync=true|controlled=true|active=true"
+        ),
         "{text}"
     );
 }

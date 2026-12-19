@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-19 (session 62)
+Last updated: 2026-12-19 (session 63)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -55,7 +55,7 @@ reloading the page.
 | CSS | 51% | Partial | Rust CSS engine drives `LayoutTree` and projections (display flex/inline-flex with justify-content/align-items, grid/inline-grid with px/`fr`/auto/`minmax`/`repeat`/auto-fill/auto-fit/grid-template-areas/grid-column/grid-row spans/dense flow, column/row gaps, position relative/absolute/fixed with offsets); a JS `getComputedStyle` subset remains for page compatibility. No full box-model semantics, pseudo-element painting, or dynamic `:hover`/`:focus`. |
 | Shared layout engine | 80% | Partial | Rust layout tree with block/inline flow, flex row/column (+reverse/gap/justify/align), grid tracks (px/`fr`/auto/`minmax`/`repeat`/auto-fill/auto-fit) with areas/row+column spans/dense flow/gaps, relative/absolute/fixed offsets, visibility and hidden handling, box model/geometry, invalidation, semantic text projection with control placeholders/markers, live form values, shadow/slot flattened children, terminal-cell Visual painting, and Rust Reader extraction over the shared Rust DOM/CSS. No full positioning/fragmentation or pixel painting. |
 | E-ink export helper | 45% | Partial | `src/eink.rs` provides deterministic word wrap and `render_eink_article` plain-text export for device adapters; TUI `--eink`/`e` profile renders 72 columns. No physical hardware transport/protocol. |
-| Browser state | 78% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, IndexedDB object stores with indexes/cursors/range queries/unique/autoIncrement basics, transaction snapshot/abort rollback and upgrade rollback, Cache API, dedicated classic Workers, and a Service Worker subset (registration, install/activate lifecycle in a worker thread, same-origin GET fetch interception via `respondWith`, ready/unregister). No bfcache/multi-tab, SW offline cache/navigation preload/background sync. |
+| Browser state | 85% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, IndexedDB object stores with indexes/cursors/range queries/unique/autoIncrement basics, transaction snapshot/abort rollback and upgrade rollback, Cache API, dedicated classic Workers, per-page live QuickJS context cache with suspended bfcache pages (multiple live contexts retained; back resumes state without refetch), and a Service Worker subset with registration, awaited install/activate lifecycle, worker-thread Cache Storage, same-origin GET `respondWith` interception, navigationPreload state, sync registration/events, and basic clients/controller/postMessage. No explicit multi-tab UI or fully persistent SW registration across process restarts. |
 | Security | 61% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy, Linux Landlock write-restriction (profile/temp paths, Landlock ABI v1+). No Windows AppContainer, Linux namespaces, or Windows restricted-token confinement. |
 | Resource management | 46% | Partial | Heap/time/module/request limits, worker kill, source cache, visual projection row cap, project/session limits. No cache eviction policy, idle worker eviction, downloads, media. |
 | Text mode | 88% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown, and in-place switching to Visual/Reader over the same page worker; Rust `text.rs` produces Text lines/control markers from the shared DOM/CSS/registry; JS only scans controls and supplies metadata. Live unauthenticated ChatGPT homepage and Claude login form pass ignored baselines. |
@@ -651,6 +651,33 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - **Verification:** 96 lib + 27 bin + 128 integration + 5 worker passed; clippy
   and fmt clean.
 
+## Session 63 changes (live-context bfcache, persistent SW cache/clients/sync)
+
+- **True live-context bfcache / multi-page contexts.** `run_session_bounded` now
+  runs each page in its own live page thread with a page-control channel and
+  orchestrator. Navigating away suspends the current page thread inside
+  `SessionDriver::on_ready` (QuickJS runtime, Rust DOM, JS globals, timers and
+  form state remain alive); navigating back resumes the exact context and emits
+  a fresh Loaded snapshot without refetching/re-executing. Multiple suspended
+  pages remain live in the page cache. Added worker test proving back
+  navigation preserves a click counter (`clicked:1` -> back -> `clicked:2`) and
+  issues only one HTTP request for `/a`.
+- **Service Worker lifecycle expansion.** Worker bootstrap now has Cache Storage
+  (`caches.open/match/put/add/addAll/delete/keys`), `clients.claim/get/matchAll/
+  openWindow/client.postMessage`, awaited install/activate lifecycle replies,
+  `sync` event dispatch with tags, relative URL resolution for worker `fetch`,
+  and `Response.clone`. Page registration now waits for install/activate
+  completion, exposes `navigationPreload.enable/disable/getState`, `sync.register/
+  getTags`, updates `controller` on activation, and dispatches SW client
+  messages. Integration test covers cached `/offline` served through `respondWith`,
+  navigationPreload state, sync, controller, normal fetch fallthrough and unregister.
+- **Verification:** 96 lib + 27 bin + 128 integration + 6 worker passed; clippy
+  and fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open:** Windows AppContainer/restricted-token confinement; GUI/Servo
+  window compositor (headless PPM pixel output exists); fully persistent SW
+  cache/registration across process restarts; explicit multi-tab UI; physical
+  e-ink hardware transport (PBM/text exports exist).
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -915,7 +942,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  96 lib + 27 noc bin + 128 integration + 5 worker passed
+  96 lib + 27 noc bin + 128 integration + 6 worker passed
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
 cargo fmt --all -- --check

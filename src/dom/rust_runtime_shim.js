@@ -837,6 +837,25 @@ function __noc_worker_deliver__(id, json) {
         worker._swOnReply(data);
         return;
     }
+    if (worker._swOnDone && data && data.__noc_sw_done__ !== undefined) {
+        var doneCb = worker._swOnDone;
+        worker._swOnDone = null;
+        doneCb(data);
+        return;
+    }
+    if (data && data.__noc_sw_client_message__ !== undefined) {
+        var swEvent = { type: 'message', data: data.__noc_sw_client_message__, target: navigator.serviceWorker, currentTarget: navigator.serviceWorker };
+        if (typeof navigator.serviceWorker.onmessage === 'function') {
+            try { navigator.serviceWorker.onmessage.call(navigator.serviceWorker, swEvent); } catch (e) {}
+        }
+        var swListeners = navigator.serviceWorker._listeners && navigator.serviceWorker._listeners.message;
+        if (swListeners) {
+            for (var sli = 0; sli < swListeners.length; sli++) {
+                try { swListeners[sli].call(navigator.serviceWorker, swEvent); } catch (e) {}
+            }
+        }
+        return;
+    }
     var event = { type: 'message', data: data, target: worker, currentTarget: worker };
     worker.dispatchEvent(event);
     if (typeof worker.onmessage === 'function') {
@@ -903,12 +922,33 @@ ServiceWorker.prototype.postMessage = function (message) {
     if (this._worker) this._worker.postMessage(message);
 };
 function ServiceWorkerRegistration(scriptURL, scope, worker) {
+    var self = this;
     this.scriptURL = scriptURL;
     this.scope = scope;
     this.installing = null;
     this.waiting = null;
     this.active = null;
     this._worker = worker;
+    this._preloadEnabled = false;
+    this.navigationPreload = {
+        enable: function () { self._preloadEnabled = true; return Promise.resolve(); },
+        disable: function () { self._preloadEnabled = false; return Promise.resolve(); },
+        getState: function () {
+            return Promise.resolve({
+                enabled: self._preloadEnabled,
+                headerValue: self._preloadEnabled ? 'true' : ''
+            });
+        }
+    };
+    this.sync = {
+        register: function (tag) {
+            if (self._worker) {
+                self._worker.postMessage({ __noc_sw_event__: 'sync', tag: String(tag), scope: self.scope, clientUrl: location.href });
+            }
+            return Promise.resolve();
+        },
+        getTags: function () { return Promise.resolve([]); }
+    };
 }
 ServiceWorkerRegistration.prototype.unregister = function () {
     try { if (this._worker) this._worker.terminate(); } catch (e) {}
@@ -941,18 +981,30 @@ function __service_worker_register__(url, options) {
         try {
             localStorage.setItem('__noc_sw_registration__', JSON.stringify({ scriptURL: absolute, scope: scope }));
         } catch (e) {}
-        setTimeout(function () { worker.postMessage({ __noc_sw_event__: 'install' }); }, 0);
-        setTimeout(function () {
-            worker.postMessage({ __noc_sw_event__: 'activate' });
+        function finishActivate() {
             sw.state = 'activated';
             registration.installing = null;
             registration.active = sw;
+            __service_worker_container__.controller = sw;
             if (__sw_state__.readyResolve) {
                 var resolve = __sw_state__.readyResolve;
                 __sw_state__.readyResolve = null;
                 resolve(registration);
             }
-        }, 10);
+        }
+        function sendLifecycle(type, next) {
+            worker._swOnDone = function () { next(); };
+            worker.postMessage({
+                __noc_sw_event__: type,
+                scope: scope,
+                clientUrl: typeof location !== 'undefined' ? location.href : ''
+            });
+        }
+        setTimeout(function () {
+            sendLifecycle('install', function () {
+                sendLifecycle('activate', finishActivate);
+            });
+        }, 0);
         return registration;
     });
 }
@@ -987,8 +1039,18 @@ var __service_worker_container__ = {
     getRegistrations: function () {
         return Promise.resolve(__sw_state__.registration ? [__sw_state__.registration] : []);
     },
-    addEventListener: function () {},
-    removeEventListener: function () {},
+    addEventListener: function (type, fn) {
+        if (!this._listeners) this._listeners = {};
+        if (!this._listeners[type]) this._listeners[type] = [];
+        this._listeners[type].push(fn);
+    },
+    removeEventListener: function (type, fn) {
+        var list = this._listeners && this._listeners[type];
+        if (!list) return;
+        var index = list.indexOf(fn);
+        if (index >= 0) list.splice(index, 1);
+    },
+    onmessage: null,
     controller: null,
     ready: null
 };
