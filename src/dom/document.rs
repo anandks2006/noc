@@ -1123,7 +1123,13 @@ fn collect_selector_matches(
 
 fn all_descendants(document: &Document, root: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
-    let mut stack = document.children(root).unwrap_or(&[]).to_vec();
+    let mut stack: Vec<NodeId> = document
+        .children(root)
+        .unwrap_or(&[])
+        .iter()
+        .rev()
+        .copied()
+        .collect();
     while let Some(node) = stack.pop() {
         out.push(node);
         if let Ok(children) = document.children(node) {

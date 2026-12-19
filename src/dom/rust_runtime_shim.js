@@ -1,7 +1,6 @@
-// Minimal browser globals for the Rust-DOM pipeline path.
+// Browser runtime globals for the Rust-DOM pipeline path.
 // The DOM itself is installed by src/dom/js_bindings.rs; this file supplies the
-// globals that the page pipeline and ordinary scripts expect before fetch/CSS/
-// layout integration is complete.
+// non-DOM environment the page pipeline and ordinary scripts expect.
 
 var window = globalThis;
 var self = globalThis;
@@ -9,6 +8,23 @@ var top = globalThis;
 var parent = globalThis;
 var frames = globalThis;
 
+var innerWidth = 1200;
+var innerHeight = 800;
+var outerWidth = 1200;
+var outerHeight = 800;
+var devicePixelRatio = 1;
+var scrollX = 0;
+var scrollY = 0;
+var pageXOffset = 0;
+var pageYOffset = 0;
+var screen = { width: 1200, height: 800, availWidth: 1200, availHeight: 800, colorDepth: 24, pixelDepth: 24 };
+var visualViewport = {
+    width: 1200, height: 800, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
+    onresize: null, onscroll: null,
+    addEventListener: function () {}, removeEventListener: function () {}, dispatchEvent: function () { return true; }
+};
+
+// ── Window events ──────────────────────────────────────────────────────────
 var __window_listeners__ = {};
 function __window_listener_list__(type) {
     if (!__window_listeners__[type]) __window_listeners__[type] = [];
@@ -17,16 +33,34 @@ function __window_listener_list__(type) {
 globalThis.addEventListener = function (type, fn, options) {
     if (!fn) return;
     type = String(type);
+    var capture = options === true || !!(options && options.capture);
     var list = __window_listener_list__(type);
-    for (var i = 0; i < list.length; i++) if (list[i].fn === fn) return;
-    list.push({ fn: fn, once: !!(options && options.once) });
+    for (var i = 0; i < list.length; i++) {
+        if (list[i].fn === fn && list[i].capture === capture) return;
+    }
+    list.push({ fn: fn, capture: capture, once: !!(options && options.once) });
 };
-globalThis.removeEventListener = function (type, fn) {
-    var list = __window_listener_list__(String(type));
-    for (var i = list.length - 1; i >= 0; i--) if (list[i].fn === fn) list.splice(i, 1);
+globalThis.removeEventListener = function (type, fn, options) {
+    type = String(type);
+    var capture = options === true || !!(options && options.capture);
+    var list = __window_listener_list__(type);
+    for (var i = list.length - 1; i >= 0; i--) {
+        if (list[i].fn === fn && list[i].capture === capture) list.splice(i, 1);
+    }
 };
-globalThis.dispatchEvent = function (event) {
+function __dispatch_window_event__(event) {
     if (!event || !event.type) return true;
+    event.target = window;
+    event.currentTarget = window;
+    event.eventPhase = 2;
+    event._stop = false;
+    event._stopImmediate = false;
+    var inline = window['on' + event.type];
+    if (typeof inline === 'function') {
+        try { inline.call(window, event); } catch (e) {
+            if (typeof console !== 'undefined' && console.error) console.error(e);
+        }
+    }
     var list = __window_listener_list__(event.type).slice();
     for (var i = 0; i < list.length; i++) {
         var entry = list[i];
@@ -35,99 +69,24 @@ globalThis.dispatchEvent = function (event) {
             var index = current.indexOf(entry);
             if (index >= 0) current.splice(index, 1);
         }
-        try { entry.fn.call(globalThis, event); } catch (e) {}
+        try {
+            if (typeof entry.fn === 'function') entry.fn.call(window, event);
+            else if (entry.fn && typeof entry.fn.handleEvent === 'function') entry.fn.handleEvent(event);
+        } catch (e) {
+            if (typeof console !== 'undefined' && console.error) console.error(e);
+        }
         if (event._stopImmediate) break;
     }
+    event.currentTarget = null;
+    event.eventPhase = 0;
     return !event.defaultPrevented;
-};
-
-var location = {
-    href: 'https://example.invalid/',
-    origin: 'https://example.invalid',
-    protocol: 'https:',
-    hostname: 'example.invalid',
-    host: 'example.invalid',
-    port: '',
-    pathname: '/',
-    search: '',
-    hash: '',
-    toString: function () { return this.href; }
-};
-
-function __resolve_document_url__(value) {
-    if (value === undefined || value === null) return '';
-    try {
-        return new URL(String(value), location.href).href;
-    } catch (e) {
-        return String(value);
-    }
+}
+globalThis.dispatchEvent = __dispatch_window_event__;
+function __fire_window_event__(type) {
+    try { __dispatch_window_event__(new Event(type, { bubbles: false })); } catch (e) {}
 }
 
-function __set_location_base__(href) {
-    try {
-        var u = new URL(String(href), location.href);
-        location.href = u.href;
-        location.origin = u.origin;
-        location.protocol = u.protocol;
-        location.hostname = u.hostname;
-        location.host = u.host;
-        location.port = u.port;
-        location.pathname = u.pathname;
-        location.search = u.search;
-        location.hash = u.hash;
-    } catch (e) {}
-}
-
-var navigator = {
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 NOC/0.1',
-    language: 'en-US',
-    languages: ['en-US', 'en'],
-    platform: 'Win32',
-    onLine: true,
-    cookieEnabled: true,
-    hardwareConcurrency: 4,
-    webdriver: false
-};
-
-var __noc_errors__ = [];
-function __noc_record_error__(url, message) {
-    __noc_errors__.push({ url: String(url || ''), message: String(message || '') });
-    if (typeof __console_log__ === 'function') {
-        __console_log__('[module error] ' + (url || '') + ': ' + message);
-    }
-}
-
-var console = {
-    log: function () { if (typeof __console_log__ === 'function') __console_log__(Array.prototype.join.call(arguments, ' ')); },
-    info: function () { if (typeof __console_log__ === 'function') __console_log__('[info] ' + Array.prototype.join.call(arguments, ' ')); },
-    warn: function () { if (typeof __console_log__ === 'function') __console_log__('[warn] ' + Array.prototype.join.call(arguments, ' ')); },
-    error: function () { if (typeof __console_log__ === 'function') __console_log__('[error] ' + Array.prototype.join.call(arguments, ' ')); }
-};
-
-var __noc_pending_modules__ = [];
-function __watch_module_promise__(url, promise) {
-    var entry = { url: String(url || ''), settled: false, rejected: false };
-    __noc_pending_modules__.push(entry);
-    Promise.resolve(promise).then(function () { entry.settled = true; }, function (e) {
-        entry.settled = true;
-        entry.rejected = true;
-        __noc_record_error__(url, e && e.message ? e.message : String(e));
-    });
-}
-function __noc_pending_module_count__() {
-    var pending = 0;
-    for (var i = 0; i < __noc_pending_modules__.length; i++) if (!__noc_pending_modules__[i].settled) pending++;
-    return pending;
-}
-
-function __fire_dom_content_loaded__() {
-    try { document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); } catch (e) {}
-}
-function __fire_load__() {
-    try { window.dispatchEvent(new Event('load', { bubbles: false })); } catch (e) {}
-}
-
-// URLSearchParams / URL (same implementation as the legacy mock).
+// ── URL / URLSearchParams ──────────────────────────────────────────────────
 function __usp_decode__(s) {
     s = String(s).replace(/\+/g, ' ');
     try { return decodeURIComponent(s); } catch (e) { return s; }
@@ -312,3 +271,460 @@ Object.defineProperties(URL.prototype, {
 });
 URL.prototype.toString = function () { return this._href; };
 URL.prototype.toJSON = function () { return this._href; };
+
+// ── Location and history ───────────────────────────────────────────────────
+function __blank_location__(href) {
+    return {
+        href: href,
+        origin: 'https://example.invalid',
+        protocol: 'https:',
+        hostname: 'example.invalid',
+        host: 'example.invalid',
+        port: '',
+        pathname: '/',
+        search: '',
+        hash: ''
+    };
+}
+var __location_state__ = __blank_location__('https://example.invalid/');
+function __apply_location_url__(value) {
+    try {
+        var u = new URL(String(value), __location_state__.href);
+        __location_state__.href = u.href;
+        __location_state__.origin = u.origin;
+        __location_state__.protocol = u.protocol;
+        __location_state__.hostname = u.hostname;
+        __location_state__.host = u.host;
+        __location_state__.port = u.port;
+        __location_state__.pathname = u.pathname;
+        __location_state__.search = u.search;
+        __location_state__.hash = u.hash;
+    } catch (e) {}
+}
+function __set_location_base__(href) {
+    __apply_location_url__(href);
+    __history_state__.entries = [];
+    __history_state__.index = 0;
+    __history_state__.length = 1;
+    __history_state__.state = null;
+    __history_ensure__();
+}
+function __resolve_document_url__(value) {
+    if (value === undefined || value === null) return '';
+    try {
+        return new URL(String(value), location.href).href;
+    } catch (e) {
+        return String(value);
+    }
+}
+
+var __history_state__ = { state: null, length: 1, entries: [], index: 0 };
+function __history_ensure__() {
+    var hs = __history_state__;
+    if (!hs.entries.length) {
+        hs.entries = [{ state: hs.state, url: __location_state__.href }];
+        hs.index = 0;
+        hs.length = 1;
+    }
+}
+function __history_update__(state, title, url, replace) {
+    var hs = __history_state__;
+    __history_ensure__();
+    hs.state = state === undefined ? null : state;
+    if (url !== undefined && url !== null) {
+        try { __apply_location_url__(new URL(String(url), __location_state__.href).href); } catch (e) {}
+    }
+    var entry = { state: hs.state, url: __location_state__.href };
+    if (replace) {
+        hs.entries[hs.index] = entry;
+    } else {
+        hs.entries = hs.entries.slice(0, hs.index + 1);
+        hs.entries.push(entry);
+        hs.index = hs.entries.length - 1;
+    }
+    hs.length = hs.entries.length;
+}
+function __history_go__(delta) {
+    var hs = __history_state__;
+    __history_ensure__();
+    delta = Number(delta);
+    if (!isFinite(delta)) return false;
+    var target = hs.index + Math.trunc(delta);
+    if (target < 0 || target >= hs.entries.length) return false;
+    var oldHash = __location_state__.hash;
+    hs.index = target;
+    hs.state = hs.entries[target].state;
+    __apply_location_url__(hs.entries[target].url);
+    if (oldHash !== __location_state__.hash) {
+        __fire_window_event__('hashchange');
+    }
+    var pop = new Event('popstate', { bubbles: false });
+    pop.state = hs.state;
+    try { __dispatch_window_event__(pop); } catch (e) {}
+    return true;
+}
+
+function __navigate__(value) {
+    var before = __location_state__.href;
+    var u;
+    try {
+        u = new URL(String(value), before);
+    } catch (e) {
+        return;
+    }
+    var old = new URL(before);
+    if (old.protocol === u.protocol && old.host === u.host && old.pathname === u.pathname && old.search === u.search) {
+        if (old.hash === u.hash) return;
+        __apply_location_url__(u.href);
+        __history_update__(__history_state__.state, '', u.href, false);
+        var hashEvent = new Event('hashchange', { bubbles: false });
+        hashEvent.oldURL = before;
+        hashEvent.newURL = u.href;
+        try { __dispatch_window_event__(hashEvent); } catch (e) {}
+        var pop = new Event('popstate', { bubbles: false });
+        pop.state = __history_state__.state;
+        try { __dispatch_window_event__(pop); } catch (e) {}
+        return;
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:' && u.protocol !== 'file:') {
+        if (typeof __console_log__ === 'function') {
+            __console_log__('[navigation blocked] unsupported scheme ' + u.protocol);
+        }
+        return;
+    }
+    __apply_location_url__(u.href);
+    if (typeof __native_navigate__ === 'function') __native_navigate__(u.href);
+    __fire_window_event__('navigate');
+}
+
+var location = {
+    get href() { return __location_state__.href; },
+    set href(value) { __navigate__(value); },
+    get origin() { return __location_state__.origin; },
+    get protocol() { return __location_state__.protocol; },
+    get hostname() { return __location_state__.hostname; },
+    get host() { return __location_state__.host; },
+    get port() { return __location_state__.port; },
+    get pathname() { return __location_state__.pathname; },
+    get search() { return __location_state__.search; },
+    get hash() { return __location_state__.hash; },
+    set hash(value) {
+        var text = String(value);
+        if (text && text.charAt(0) !== '#') text = '#' + text;
+        if (text === '#') text = '';
+        __navigate__(text);
+    },
+    assign: function (value) { __navigate__(value); },
+    replace: function (value) {
+        var before = __location_state__.href;
+        try {
+            var u = new URL(String(value), before);
+            __apply_location_url__(u.href);
+            __history_update__(__history_state__.state, '', u.href, true);
+            if (typeof __native_navigate__ === 'function') __native_navigate__(u.href);
+        } catch (e) {}
+    },
+    reload: function () { __fire_window_event__('reload'); },
+    toString: function () { return this.href; }
+};
+
+var history = {
+    get state() { return __history_state__.state; },
+    get length() { return __history_state__.length; },
+    scrollRestoration: 'auto',
+    pushState: function (state, title, url) { __history_update__(state, title, url, false); },
+    replaceState: function (state, title, url) { __history_update__(state, title, url, true); },
+    go: function (delta) { __history_go__(delta === undefined ? 0 : delta); },
+    back: function () { __history_go__(-1); },
+    forward: function () { __history_go__(1); }
+};
+
+// ── Environment ────────────────────────────────────────────────────────────
+var navigator = {
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 NOC/0.1',
+    language: 'en-US',
+    languages: ['en-US', 'en'],
+    platform: 'Win32',
+    onLine: true,
+    cookieEnabled: true,
+    hardwareConcurrency: 4,
+    webdriver: false
+};
+
+var __noc_errors__ = [];
+function __noc_record_error__(url, message) {
+    __noc_errors__.push({ url: String(url || ''), message: String(message || '') });
+    if (typeof __console_log__ === 'function') {
+        __console_log__('[module error] ' + (url || '') + ': ' + message);
+    }
+}
+
+var console = {
+    log: function () { if (typeof __console_log__ === 'function') __console_log__(Array.prototype.join.call(arguments, ' ')); },
+    info: function () { if (typeof __console_log__ === 'function') __console_log__(Array.prototype.join.call(arguments, ' ')); },
+    warn: function () { if (typeof __console_log__ === 'function') __console_log__('[warn] ' + Array.prototype.join.call(arguments, ' ')); },
+    error: function () { if (typeof __console_log__ === 'function') __console_log__('[error] ' + Array.prototype.join.call(arguments, ' ')); },
+    debug: function () { if (typeof __console_log__ === 'function') __console_log__(Array.prototype.join.call(arguments, ' ')); }
+};
+
+// ── Timers and scheduling ──────────────────────────────────────────────────
+function setTimeout(callback, delay) {
+    return __native_set_timeout__(callback, delay === undefined || delay === null ? 0 : delay);
+}
+function setInterval(callback, delay) {
+    return __native_set_interval__(callback, delay === undefined || delay === null ? 0 : delay);
+}
+function requestAnimationFrame(cb) { return setTimeout(cb, 16); }
+function cancelAnimationFrame(id) { clearTimeout(id); }
+function queueMicrotask(callback) { Promise.resolve().then(function () { callback(); }); }
+function requestIdleCallback(callback) {
+    return setTimeout(function () {
+        callback({ didTimeout: false, timeRemaining: function () { return 50; } });
+    }, 1);
+}
+function cancelIdleCallback(id) { clearTimeout(id); }
+
+var performance = {
+    timeOrigin: Date.now(),
+    now: function () { return typeof __perf_now__ === 'function' ? __perf_now__() : Date.now(); },
+    mark: function () { return undefined; },
+    measure: function () { return undefined; },
+    clearMarks: function () {},
+    clearMeasures: function () {},
+    getEntries: function () { return []; },
+    getEntriesByName: function () { return []; },
+    getEntriesByType: function () { return []; },
+    timing: {
+        navigationStart: 0, unloadEventStart: 0, unloadEventEnd: 0,
+        redirectStart: 0, redirectEnd: 0, fetchStart: 0,
+        domainLookupStart: 0, domainLookupEnd: 0,
+        connectStart: 0, connectEnd: 0, secureConnectionStart: 0,
+        requestStart: 0, responseStart: 0, responseEnd: 0,
+        domLoading: 0, domInteractive: 0, domContentLoadedEventStart: 0,
+        domContentLoadedEventEnd: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0
+    }
+};
+
+// ── Storage ────────────────────────────────────────────────────────────────
+function __make_local_storage__() {
+    var memory = {};
+    var hasNative = typeof __storage_get__ === 'function';
+    return {
+        getItem: function (key) {
+            key = String(key);
+            if (hasNative) { var value = __storage_get__(key); return value === undefined ? null : value; }
+            return Object.prototype.hasOwnProperty.call(memory, key) ? memory[key] : null;
+        },
+        setItem: function (key, value) {
+            key = String(key);
+            value = String(value);
+            if (hasNative) {
+                if (!__storage_set__(key, value)) {
+                    var error = new Error('QuotaExceededError: localStorage quota exceeded');
+                    error.name = 'QuotaExceededError';
+                    throw error;
+                }
+            } else {
+                memory[key] = value;
+            }
+        },
+        removeItem: function (key) {
+            key = String(key);
+            if (hasNative) __storage_remove__(key);
+            else delete memory[key];
+        },
+        clear: function () {
+            if (hasNative) __storage_clear__();
+            else memory = {};
+        },
+        key: function (index) {
+            var keys;
+            if (hasNative) {
+                try { keys = JSON.parse(__storage_keys__()); } catch (e) { keys = []; }
+            } else {
+                keys = Object.keys(memory);
+            }
+            index = Number(index);
+            return (index >= 0 && index < keys.length && index === Math.floor(index)) ? keys[index] : null;
+        },
+        get length() {
+            if (hasNative) {
+                try { return JSON.parse(__storage_keys__()).length; } catch (e) { return 0; }
+            }
+            return Object.keys(memory).length;
+        }
+    };
+}
+var localStorage = __make_local_storage__();
+var sessionStorage = __make_local_storage__();
+
+// ── Computed style / matchMedia ────────────────────────────────────────────
+var __BLOCK_TAGS__ = {
+    body: 1, div: 1, p: 1, section: 1, article: 1, header: 1, footer: 1,
+    main: 1, nav: 1, aside: 1, ul: 1, ol: 1, li: 1, h1: 1, h2: 1, h3: 1,
+    h4: 1, h5: 1, h6: 1, form: 1, fieldset: 1, table: 1, thead: 1, tbody: 1,
+    tfoot: 1, tr: 1, td: 1, th: 1, blockquote: 1, pre: 1, figure: 1,
+    figcaption: 1, address: 1, hr: 1, dl: 1, dt: 1, dd: 1, details: 1,
+    summary: 1, dialog: 1
+};
+var __computed_cache__ = { revision: -1, styles: {} };
+function __computed_style__(element) {
+    if (!element || element.__handle__ === undefined) {
+        return { display: 'inline', visibility: 'visible' };
+    }
+    var revision = typeof __rust_document_revision__ === 'function'
+        ? __rust_document_revision__()
+        : -1;
+    if (__computed_cache__.revision !== revision) {
+        __computed_cache__ = { revision: revision, styles: {} };
+    }
+    var key = element.__handle__;
+    if (!__computed_cache__.styles[key]) {
+        var raw = '{}';
+        try {
+            if (typeof __rust_computed_style_json__ === 'function') {
+                raw = __rust_computed_style_json__(key) || '{}';
+            }
+        } catch (e) { raw = '{}'; }
+        var parsed = JSON.parse(raw);
+        if (!parsed.display) {
+            var tag = String(element.tagName || '').toLowerCase();
+            parsed.display = __BLOCK_TAGS__[tag] === 1 ? 'block' : 'inline';
+        }
+        if (!parsed.visibility) parsed.visibility = 'visible';
+        __computed_cache__.styles[key] = parsed;
+    }
+    return __computed_cache__.styles[key];
+}
+function __media_query_matches__(query) {
+    var q = String(query || '').toLowerCase();
+    var width = typeof innerWidth === 'number' ? innerWidth : 1200;
+    var min = q.match(/min-width\s*:\s*(\d+(?:\.\d+)?)px/);
+    if (min) return width >= parseFloat(min[1]);
+    var max = q.match(/max-width\s*:\s*(\d+(?:\.\d+)?)px/);
+    if (max) return width <= parseFloat(max[1]);
+    if (q.indexOf('prefers-color-scheme: light') >= 0) return true;
+    if (q.indexOf('prefers-color-scheme: dark') >= 0) return false;
+    if (q.indexOf('prefers-reduced-motion') >= 0) return false;
+    if (q.indexOf('(orientation: landscape)') >= 0) return width >= innerHeight;
+    if (q.indexOf('(orientation: portrait)') >= 0) return width < innerHeight;
+    return false;
+}
+function matchMedia(query) {
+    return {
+        matches: __media_query_matches__(query),
+        media: String(query),
+        onchange: null,
+        addListener: function () {},
+        removeListener: function () {},
+        addEventListener: function () {},
+        removeEventListener: function () {},
+        dispatchEvent: function () { return true; }
+    };
+}
+function getComputedStyle(element, _pseudoElement) {
+    var computed = __computed_style__(element || document.documentElement);
+    return new Proxy(computed, {
+        get: function (target, prop) {
+            if (prop === 'getPropertyValue') {
+                return function (name) {
+                    var key = String(name).replace(/([A-Z])/g, function (m) { return '-' + m.toLowerCase(); });
+                    return target[key] === undefined ? '' : String(target[key]);
+                };
+            }
+            if (prop === 'getPropertyPriority') return function () { return ''; };
+            if (prop === 'item') {
+                return function (index) { var keys = Object.keys(target); return keys[index] || ''; };
+            }
+            if (prop === 'length') return Object.keys(target).length;
+            if (typeof prop === 'string') {
+                var key = prop.replace(/([A-Z])/g, function (m) { return '-' + m.toLowerCase(); });
+                if (target[key] !== undefined) return target[key];
+            }
+            return target[prop];
+        }
+    });
+}
+window.getComputedStyle = getComputedStyle;
+
+// ── Document environment properties ────────────────────────────────────────
+var __ready_state__ = 'loading';
+try {
+    Object.defineProperty(document, 'readyState', {
+        get: function () { return __ready_state__; },
+        configurable: true
+    });
+    Object.defineProperty(document, 'URL', {
+        get: function () { return location.href; },
+        configurable: true
+    });
+    Object.defineProperty(document, 'documentURI', {
+        get: function () { return location.href; },
+        configurable: true
+    });
+    Object.defineProperty(document, 'baseURI', {
+        get: function () {
+            var base = document.querySelector('base[href]');
+            var href = base ? base.getAttribute('href') : null;
+            try { return new URL(href || location.href, location.href).href; } catch (e) { return location.href; }
+        },
+        configurable: true
+    });
+    Object.defineProperty(document, 'location', {
+        get: function () { return location; },
+        set: function (value) { __navigate__(value); },
+        configurable: true
+    });
+    Object.defineProperty(document, 'defaultView', {
+        get: function () { return window; },
+        configurable: true
+    });
+} catch (e) {}
+
+// ── Module and lifecycle hooks ─────────────────────────────────────────────
+var __noc_pending_modules__ = [];
+function __watch_module_promise__(url, promise) {
+    var entry = { url: String(url || ''), settled: false, rejected: false };
+    __noc_pending_modules__.push(entry);
+    Promise.resolve(promise).then(function () { entry.settled = true; }, function (e) {
+        entry.settled = true;
+        entry.rejected = true;
+        __noc_record_error__(url, e && e.message ? e.message : String(e));
+    });
+}
+function __noc_pending_module_count__() {
+    var pending = 0;
+    for (var i = 0; i < __noc_pending_modules__.length; i++) {
+        if (!__noc_pending_modules__[i].settled) pending++;
+    }
+    return pending;
+}
+
+function __enter_script__(src, body) {
+    try {
+        var scripts = document.querySelectorAll('script');
+        for (var i = 0; i < scripts.length; i++) {
+            if (src && scripts[i].getAttribute('src') === src) {
+                document.currentScript = scripts[i];
+                return;
+            }
+            if (!src && body && scripts[i].textContent === body) {
+                document.currentScript = scripts[i];
+                return;
+            }
+        }
+    } catch (e) {}
+}
+function __clear_current_script__() {
+    try { document.currentScript = null; } catch (e) {}
+}
+
+function __fire_dom_content_loaded__() {
+    __ready_state__ = 'interactive';
+    try { document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); } catch (e) {}
+    __fire_window_event__('DOMContentLoaded');
+}
+function __fire_load__() {
+    __ready_state__ = 'complete';
+    try { window.dispatchEvent(new Event('load', { bubbles: false })); } catch (e) {}
+}

@@ -1640,6 +1640,43 @@ mod tests {
     }
 
     #[test]
+    fn rust_dom_interactive_snapshot_and_commands() {
+        let html = r#"<html><body>
+<button id="go">Go</button>
+<select name="choice"><option value="a" selected>A</option><option value="b">B</option></select>
+<div id="out"></div>
+<script>
+  document.getElementById('go').addEventListener('click', function () {
+    document.getElementById('out').innerText = 'clicked:' + document.querySelector('select').value;
+  });
+</script>
+</body></html>"#;
+        crate::set_rust_dom_force(true);
+        let mut driver = TestDriver {
+            url: "https://example.test/".to_string(),
+            commands: vec![Command::Select(2, 1), Command::Click(1)],
+            snapshots: Vec::new(),
+            summaries: Vec::new(),
+            navigation: None,
+            pending_post: None,
+        };
+        let outcome = crate::run_interactive_page(
+            html,
+            "https://example.test/",
+            &mut driver,
+            INTERACTIVE_JS,
+        );
+        crate::set_rust_dom_force(false);
+        outcome.expect("run Rust DOM page");
+        assert!(driver.snapshots[0].text.contains("[1] Go"), "{:?}", driver.snapshots[0].text);
+        assert_eq!(
+            driver.snapshots[1].elements.iter().find(|e| e.name == "choice").unwrap().value,
+            "b"
+        );
+        assert!(driver.snapshots[2].text.contains("clicked:b"), "{:?}", driver.snapshots[2].text);
+    }
+
+    #[test]
     fn text_patch_roundtrips_insert_replace_and_delete() {
         let cases = [
             ("a\nb\nc", "a\nB\nc"),

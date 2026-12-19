@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 51)
+Last updated: 2026-12-01 (session 52)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -41,7 +41,7 @@ engine and visual/reader modes.
 | HTML parsing / document construction | 70% | Partial | html5ever bootstrap, runtime `innerHTML` fragments, clone/import, templates, runtime script execution. JS DOM is authoritative after bootstrap. |
 | JavaScript runtime | 75% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget, dedicated classic Workers. No SharedWorker/module workers; bytecode cache blocked by rquickjs API. |
 | DOM | 70% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM. Incomplete slots/shadow-aware selectors, some IDL attributes. |
-| Rust DOM core (new) | 40% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion, and working QuickJS handle-based bindings (identity cache, core DOM methods). Not yet used by the live engine; events/observers/custom elements/shadow not ported. |
+| Rust DOM core (new) | 55% | Partial | Arena/generational ids, tree ops, attributes, text, clone/import, revision, limits, html5ever conversion, handle-based bindings with events/observers/custom elements/shadow basics, innerHTML/outerHTML/style/classList/dataset/form-control compat, and interactive snapshot layer working behind `NOC_RUST_DOM=1`. Default live engine still uses the JS mock; fetch/module surface, full IDL, slots/retargeting, and layout/text parity remain. |
 | Rust CSS style engine (new) | 20% | Partial | Parser, selectors via Rust DOM, cascade/specificity, inheritance, initial values, inline styles, media queries. No full property set, layout consumption, or live-engine integration. |
 | CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
 | Shared layout engine | 10% | Partial | New Rust layout tree with block/inline text wrapping, basic box model, geometry, invalidation, and a text-line consumer. No flexbox/grid/positioning/fragmentation or live-engine integration. |
@@ -275,6 +275,36 @@ style computation, layout, text-renderer migration, visual/reader modes.
   driver. The TUI/reader/worker session still uses the JS mock DOM. Fetch,
   modules, and the full browser API surface are not yet complete in Rust mode.
 
+## Session 52 changes (Rust DOM interactive compatibility layer)
+
+- **Interactive session works on the Rust DOM behind `NOC_RUST_DOM=1`.**
+  `run_pipeline_inner_ext` now enables the Rust DOM for interactive drivers too.
+  The shared `INTERACTIVE_JS` snapshot/command layer runs against the Rust
+  bindings without a separate interactive implementation.
+- **Binding compatibility additions:** `innerHTML`/`outerHTML` (Rust-side
+  fragment parse and serialization), `innerText`, `style`/`setProperty`,
+  `classList`, `dataset`, reflected URL/string/boolean attributes, form control
+  properties (`value`, `defaultValue`, `checked`, `selected`, `selectedIndex`,
+  `options`, `form`, `elements`, `type`, `isContentEditable`), `focus`/`blur`/
+  `click`, `matches`/`closest`, `MouseEvent`/`KeyboardEvent`/`FocusEvent`/
+  `InputEvent`, inline `on*` handler properties, and legacy `_tag`/`_parent`/
+  `_children`/`_text` accessors used by the interactive renderer.
+- **Runtime shim:** window events with target/phase, `location`/`history`
+  (same-document hash navigation, `pushState`/`replaceState`, `go/back/forward`,
+  `hashchange`/`popstate`), `document.readyState`/`URL`/`baseURI`/`location`,
+  timers, `performance.now`, local/session storage, and Rust-computed
+  `getComputedStyle`/`__computed_style__` backed by the page stylesheet.
+- **Rust DOM fix:** element-scoped `querySelectorAll` now returns descendants in
+  document order (previously root-level children were visited in reverse).
+- **Tests:** all 11 interactive unit tests pass with `NOC_RUST_DOM=1`; a
+  permanent unit test drives the Rust-DOM interactive snapshot/command loop.
+  Under `NOC_RUST_DOM=1`, 55 of 122 integration tests pass; the remaining
+  failures are missing shared runtime/API pieces (fetch, streams, Blob, Intl,
+  full observers/TreeWalker, HTML interface constructors, exact mock text
+  formatting), so the default engine is still the JS mock.
+- **Honest scope:** `NOC_RUST_DOM=1` is not yet a complete browser pipeline.
+  Default behavior is unchanged.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -493,7 +523,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  66 lib + 24 noc bin + 122 integration + 4 worker passed
+  69 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean

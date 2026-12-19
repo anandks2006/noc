@@ -24,7 +24,7 @@ pub mod parse;
 
 pub use css::{ComputedStyle, CssRule, MediaCondition, Stylesheet, compute_style, compute_styles, parse_stylesheet};
 pub use document::{DomError, Document, Limits};
-pub use js_bindings::install_dom_bindings;
+pub use js_bindings::{install_dom_bindings, install_dom_bindings_with_css};
 pub use layout::{Edges, LayoutNode, LayoutTree, layout_document};
 pub use node::{
     Attribute, Attributes, DocumentTypeData, ElementData, NodeId, NodeKind, ShadowRootData,

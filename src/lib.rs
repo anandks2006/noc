@@ -115,7 +115,7 @@ fn rust_dom_enabled() -> bool {
 }
 
 #[cfg(test)]
-fn set_rust_dom_force(active: bool) {
+pub(crate) fn set_rust_dom_force(active: bool) {
     RUST_DOM_FORCE.with(|c| c.set(active));
 }
 
@@ -8715,7 +8715,7 @@ fn run_pipeline_inner_ext(
     // interactive command. Give them the larger load budget; the guard is
     // dropped once the load event has fired.
     let initial_load_phase = InitialLoadPhaseGuard::enter();
-    let rust_dom = rust_dom_enabled() && driver.is_none();
+    let rust_dom = rust_dom_enabled();
     let rust_doc: Option<Rc<RefCell<crate::dom::Document>>> = if rust_dom {
         let document = crate::dom::parse_html(html)
             .map_err(|error| anyhow::anyhow!("Rust DOM parse failed: {error}"))?;
@@ -10628,9 +10628,10 @@ WebSocket.prototype.close = function (code, reason) {
 };
 "#;
             let bootstrap = if let Some(document) = &rust_doc {
-                crate::dom::install_dom_bindings(&ctx, document.clone()).map_err(|error| {
-                    anyhow::anyhow!("Rust DOM binding install failed: {error}")
-                })?;
+                crate::dom::install_dom_bindings_with_css(&ctx, document.clone(), &css_text)
+                    .map_err(|error| {
+                        anyhow::anyhow!("Rust DOM binding install failed: {error}")
+                    })?;
                 format!(
                     "{}\n{}",
                     include_str!("dom/rust_runtime_shim.js"),
@@ -11307,3 +11308,4 @@ mod rust_dom_pipeline_tests {
         assert!(rendered.contains("hello-rust-dom"), "rendered was {rendered:?}");
     }
 }
+

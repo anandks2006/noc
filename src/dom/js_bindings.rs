@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use rquickjs::{Ctx, Function, Result as QjsResult};
 
-use crate::dom::{Document, NodeId, ShadowRootMode};
+use crate::dom::{compute_style, parse_stylesheet, Document, NodeId, ShadowRootMode, Stylesheet};
 
 type SharedDocument = Rc<RefCell<Document>>;
 
@@ -24,11 +24,12 @@ struct RegistryState {
 
 struct HandleRegistry {
     document: SharedDocument,
+    stylesheet: RefCell<Stylesheet>,
     state: RefCell<RegistryState>,
 }
 
 impl HandleRegistry {
-    fn new(document: SharedDocument) -> Self {
+    fn new(document: SharedDocument, css: &str) -> Self {
         let root = document.borrow().root();
         let mut state = RegistryState {
             next_handle: 1,
@@ -39,6 +40,7 @@ impl HandleRegistry {
         state.node_to_handle.insert(root, 0);
         Self {
             document,
+            stylesheet: RefCell::new(parse_stylesheet(css)),
             state: RefCell::new(state),
         }
     }
@@ -61,7 +63,17 @@ impl HandleRegistry {
 }
 
 pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResult<()> {
-    let registry = Rc::new(HandleRegistry::new(document));
+    install_dom_bindings_with_css(ctx, document, "")
+}
+
+/// Install the Rust DOM bindings with the page stylesheet available to
+/// `getComputedStyle`/`__computed_style__`.
+pub fn install_dom_bindings_with_css(
+    ctx: &Ctx<'_>,
+    document: SharedDocument,
+    css: &str,
+) -> QjsResult<()> {
+    let registry = Rc::new(HandleRegistry::new(document, css));
     register_native_functions(ctx, registry)?;
 
     ctx.eval::<(), _>(r#"
@@ -176,7 +188,10 @@ pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResul
         };
 
         ElementProto.__tagName__ = function () { return __rust_tag_name__(this.__handle__); };
-        ElementProto.getAttribute = function (name) { return __rust_get_attribute__(this.__handle__, String(name)); };
+        ElementProto.getAttribute = function (name) {
+            var value = __rust_get_attribute__(this.__handle__, String(name));
+            return value === undefined ? null : value;
+        };
         ElementProto.setAttribute = function (name, value) {
             __rust_set_attribute__(this.__handle__, String(name), String(value));
             __queue_mutation__(this, { type: 'attributes', target: this, attributeName: String(name) });
@@ -357,6 +372,53 @@ pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResul
         }
         CustomEvent.prototype = Object.create(Event.prototype);
         CustomEvent.prototype.constructor = CustomEvent;
+        function MouseEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.button = options.button || 0;
+            this.buttons = options.buttons || 0;
+            this.detail = options.detail || 0;
+            this.clientX = options.clientX || 0;
+            this.clientY = options.clientY || 0;
+            this.screenX = options.screenX || 0;
+            this.screenY = options.screenY || 0;
+            this.ctrlKey = !!options.ctrlKey;
+            this.shiftKey = !!options.shiftKey;
+            this.altKey = !!options.altKey;
+            this.metaKey = !!options.metaKey;
+        }
+        MouseEvent.prototype = Object.create(Event.prototype);
+        MouseEvent.prototype.constructor = MouseEvent;
+        function KeyboardEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.key = options.key === undefined ? '' : String(options.key);
+            this.code = options.code === undefined ? '' : String(options.code);
+            this.keyCode = options.keyCode === undefined ? 0 : Number(options.keyCode);
+            this.which = options.which === undefined ? this.keyCode : Number(options.which);
+            this.ctrlKey = !!options.ctrlKey;
+            this.shiftKey = !!options.shiftKey;
+            this.altKey = !!options.altKey;
+            this.metaKey = !!options.metaKey;
+            this.repeat = !!options.repeat;
+        }
+        KeyboardEvent.prototype = Object.create(Event.prototype);
+        KeyboardEvent.prototype.constructor = KeyboardEvent;
+        function FocusEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.relatedTarget = options.relatedTarget || null;
+        }
+        FocusEvent.prototype = Object.create(Event.prototype);
+        FocusEvent.prototype.constructor = FocusEvent;
+        function InputEvent(type, options) {
+            options = options || {};
+            Event.call(this, type, options);
+            this.data = options.data === undefined ? null : options.data;
+            this.inputType = options.inputType || '';
+        }
+        InputEvent.prototype = Object.create(Event.prototype);
+        InputEvent.prototype.constructor = InputEvent;
 
         // MutationObserver. Mutation methods call __queue_mutation__; records
         // are delivered in a microtask.
@@ -594,6 +656,600 @@ pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResul
             __call_disconnected__(this);
             __base_remove__.call(this);
         };
+
+        // Browser compatibility layer: properties, forms, style, selectors and
+        // legacy internal names used by the shared interactive snapshot layer.
+        var __active_element__ = null;
+        var __form_state__ = {};
+        function __state_for__(handle) {
+            if (!__form_state__[handle]) __form_state__[handle] = {};
+            return __form_state__[handle];
+        }
+        function __kebab_case__(name) {
+            return String(name).replace(/([A-Z])/g, function (m) { return '-' + m.toLowerCase(); });
+        }
+        function __camel_case__(name) {
+            return String(name).replace(/-([a-z])/g, function (m, c) { return c.toUpperCase(); });
+        }
+        function __parse_style_map__(text) {
+            var map = {};
+            var parts = String(text || '').split(';');
+            for (var i = 0; i < parts.length; i++) {
+                var part = parts[i].trim();
+                if (!part) continue;
+                var colon = part.indexOf(':');
+                if (colon < 0) continue;
+                var key = part.slice(0, colon).trim().toLowerCase();
+                var value = part.slice(colon + 1).trim();
+                if (key) map[key] = value;
+            }
+            return map;
+        }
+        function __serialize_style_map__(map) {
+            var out = [];
+            for (var key in map) {
+                if (Object.prototype.hasOwnProperty.call(map, key) && map[key] !== '' && map[key] !== null && map[key] !== undefined) {
+                    out.push(key + ': ' + map[key]);
+                }
+            }
+            return out.join('; ');
+        }
+        var __style_apis__ = {};
+        var __style_api_proto__ = {
+            getPropertyValue: function (name) {
+                var map = __parse_style_map__(this.__owner_el__.getAttribute('style') || '');
+                var key = __kebab_case__(name).toLowerCase();
+                return map[key] === undefined ? '' : map[key];
+            },
+            getPropertyPriority: function (name) {
+                var value = this.getPropertyValue(name);
+                return /!important\s*$/.test(value) ? 'important' : '';
+            },
+            setProperty: function (name, value, priority) {
+                var el = this.__owner_el__;
+                var key = __kebab_case__(name).toLowerCase();
+                var map = __parse_style_map__(el.getAttribute('style') || '');
+                if (value === null || value === undefined || value === '') {
+                    delete map[key];
+                } else {
+                    var text = String(value);
+                    if (priority === 'important' && !/!important\s*$/i.test(text)) text += ' !important';
+                    map[key] = text;
+                }
+                el.setAttribute('style', __serialize_style_map__(map));
+            },
+            removeProperty: function (name) {
+                var el = this.__owner_el__;
+                var key = __kebab_case__(name).toLowerCase();
+                var map = __parse_style_map__(el.getAttribute('style') || '');
+                var old = map[key] === undefined ? '' : map[key];
+                delete map[key];
+                el.setAttribute('style', __serialize_style_map__(map));
+                return old;
+            },
+            item: function (index) {
+                var map = __parse_style_map__(this.__owner_el__.getAttribute('style') || '');
+                var keys = Object.keys(map);
+                return keys[index] || '';
+            }
+        };
+        function __style_api__(el) {
+            var key = el.__handle__;
+            if (__style_apis__[key]) return __style_apis__[key];
+            var api = Object.create(__style_api_proto__);
+            api.__owner_el__ = el;
+            Object.defineProperty(api, 'cssText', {
+                get: function () { return el.getAttribute('style') || ''; },
+                set: function (value) { el.setAttribute('style', String(value)); }
+            });
+            Object.defineProperty(api, 'length', {
+                get: function () { return Object.keys(__parse_style_map__(el.getAttribute('style') || '')).length; }
+            });
+            __style_apis__[key] = api;
+            return api;
+        }
+        var __STYLE_PROPS__ = ['display','visibility','color','backgroundColor','backgroundImage','width','height','minWidth','minHeight','maxWidth','maxHeight','margin','marginTop','marginRight','marginBottom','marginLeft','padding','paddingTop','paddingRight','paddingBottom','paddingLeft','border','borderWidth','borderColor','borderStyle','position','top','left','right','bottom','fontSize','fontWeight','fontFamily','fontStyle','lineHeight','textAlign','textDecoration','overflow','opacity','zIndex','flex','flexDirection','justifyContent','alignItems','gap','transform','cursor','whiteSpace','boxSizing'];
+        for (var __spi__ = 0; __spi__ < __STYLE_PROPS__.length; __spi__++) {
+            (function (prop) {
+                Object.defineProperty(ElementProto, ['style' + prop.charAt(0).toUpperCase() + prop.slice(1)], {
+                    get: function () { return this.style.getPropertyValue(__kebab_case__(prop)); },
+                    set: function (value) { this.style.setProperty(__kebab_case__(prop), value); }
+                });
+                Object.defineProperty(__style_api_proto__, prop, {
+                    get: function () { return this.getPropertyValue(__kebab_case__(prop)); },
+                    set: function (value) { this.setProperty(__kebab_case__(prop), value); }
+                });
+            })(__STYLE_PROPS__[__spi__]);
+        }
+        Object.defineProperty(ElementProto, 'style', {
+            get: function () { return __style_api__(this); }
+        });
+
+        function __class_list__(el) {
+            function tokens() {
+                var raw = el.getAttribute('class') || '';
+                return raw.split(/\s+/).filter(function (part) { return part.length > 0; });
+            }
+            function write(items) { el.setAttribute('class', items.join(' ')); }
+            var api = {
+                add: function () {
+                    var items = tokens();
+                    for (var i = 0; i < arguments.length; i++) {
+                        var token = String(arguments[i]);
+                        if (token && items.indexOf(token) === -1) items.push(token);
+                    }
+                    write(items);
+                },
+                remove: function () {
+                    var items = tokens();
+                    for (var i = 0; i < arguments.length; i++) {
+                        var token = String(arguments[i]);
+                        var idx = items.indexOf(token);
+                        if (idx >= 0) items.splice(idx, 1);
+                    }
+                    write(items);
+                },
+                contains: function (token) { return tokens().indexOf(String(token)) >= 0; },
+                toggle: function (token, force) {
+                    token = String(token);
+                    var has = this.contains(token);
+                    if (force === true || (force === undefined && !has)) { this.add(token); return true; }
+                    if (force === false || (force === undefined && has)) { this.remove(token); return false; }
+                    return has;
+                },
+                replace: function (oldToken, newToken) {
+                    var items = tokens();
+                    var idx = items.indexOf(String(oldToken));
+                    if (idx < 0) return false;
+                    items[idx] = String(newToken);
+                    write(items);
+                    return true;
+                },
+                item: function (index) { return tokens()[index] || null; },
+                forEach: function (cb, thisArg) { tokens().forEach(function (t, i) { cb.call(thisArg, t, i, api); }); },
+                toString: function () { return el.getAttribute('class') || ''; }
+            };
+            Object.defineProperty(api, 'length', { get: function () { return tokens().length; } });
+            Object.defineProperty(api, 'value', {
+                get: function () { return el.getAttribute('class') || ''; },
+                set: function (v) { el.setAttribute('class', String(v)); }
+            });
+            var initial = tokens();
+            for (var i = 0; i < initial.length; i++) {
+                (function (index) {
+                    Object.defineProperty(api, index, { get: function () { return tokens()[index]; }, enumerable: true });
+                })(i);
+            }
+            if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+                api[Symbol.iterator] = function () { return tokens()[Symbol.iterator](); };
+            }
+            return api;
+        }
+        Object.defineProperty(ElementProto, 'classList', {
+            get: function () { return __class_list__(this); }
+        });
+
+        function __dataset_proxy__(el) {
+            function attrFor(prop) {
+                return 'data-' + String(prop).replace(/[A-Z]/g, function (m) { return '-' + m.toLowerCase(); });
+            }
+            function propFor(attr) { return __camel_case__(attr.slice(5)); }
+            return new Proxy({}, {
+                get: function (_target, prop) {
+                    if (typeof prop !== 'string') return undefined;
+                    var value = el.getAttribute(attrFor(prop));
+                    return value === null ? undefined : value;
+                },
+                set: function (_target, prop, value) {
+                    el.setAttribute(attrFor(prop), String(value));
+                    return true;
+                },
+                has: function (_target, prop) {
+                    return typeof prop === 'string' && el.hasAttribute(attrFor(prop));
+                },
+                deleteProperty: function (_target, prop) {
+                    el.removeAttribute(attrFor(prop));
+                    return true;
+                },
+                ownKeys: function () {
+                    var keys = [];
+                    var names = __rust_attribute_names__(el.__handle__);
+                    for (var i = 0; i < names.length; i++) {
+                        if (names[i].indexOf('data-') === 0) keys.push(propFor(names[i]));
+                    }
+                    return keys;
+                },
+                getOwnPropertyDescriptor: function (_target, prop) {
+                    if (typeof prop !== 'string' || !el.hasAttribute(attrFor(prop))) return undefined;
+                    return { value: el.getAttribute(attrFor(prop)), writable: true, enumerable: true, configurable: true };
+                }
+            });
+        }
+        Object.defineProperty(ElementProto, 'dataset', {
+            get: function () { return __dataset_proxy__(this); }
+        });
+
+        function __reflect_string__(name, attr, fallback) {
+            Object.defineProperty(ElementProto, name, {
+                get: function () {
+                    var value = this.getAttribute(attr);
+                    if (value === null) return fallback === undefined ? '' : fallback;
+                    return value;
+                },
+                set: function (value) { this.setAttribute(attr, String(value)); },
+                configurable: true
+            });
+        }
+        function __reflect_bool__(name, attr) {
+            Object.defineProperty(ElementProto, name, {
+                get: function () { return this.hasAttribute(attr); },
+                set: function (value) {
+                    if (value) this.setAttribute(attr, '');
+                    else this.removeAttribute(attr);
+                },
+                configurable: true
+            });
+        }
+        function __reflect_url__(name, attr) {
+            Object.defineProperty(ElementProto, name, {
+                get: function () {
+                    var value = this.getAttribute(attr);
+                    if (value === null) return '';
+                    try { return new URL(value, location.href).href; } catch (e) { return value; }
+                },
+                set: function (value) { this.setAttribute(attr, String(value)); },
+                configurable: true
+            });
+        }
+        __reflect_string__('title', 'title');
+        __reflect_string__('lang', 'lang');
+        __reflect_string__('dir', 'dir');
+        __reflect_string__('role', 'role');
+        __reflect_string__('name', 'name');
+        __reflect_string__('placeholder', 'placeholder');
+        __reflect_string__('alt', 'alt');
+        __reflect_string__('rel', 'rel');
+        __reflect_string__('target', 'target');
+        __reflect_url__('href', 'href');
+        __reflect_url__('src', 'src');
+        __reflect_url__('action', 'action');
+        __reflect_bool__('hidden', 'hidden');
+        __reflect_bool__('disabled', 'disabled');
+        __reflect_bool__('required', 'required');
+        __reflect_bool__('readOnly', 'readonly');
+        __reflect_bool__('multiple', 'multiple');
+
+        function __element_tag__(el) { return String(el.tagName || '').toLowerCase(); }
+        function __option_value__(opt) {
+            var value = opt.getAttribute('value');
+            return value === null ? String(opt.textContent || '') : value;
+        }
+        function __select_options__(select) {
+            return select.querySelectorAll('option');
+        }
+        function __select_index__(select) {
+            var st = __state_for__(select.__handle__);
+            var opts = __select_options__(select);
+            if (st.selectedIndex !== undefined) {
+                if (st.selectedIndex < 0 || st.selectedIndex >= opts.length) return opts.length ? 0 : -1;
+                return st.selectedIndex;
+            }
+            for (var i = 0; i < opts.length; i++) {
+                if (opts[i].hasAttribute('selected')) return i;
+            }
+            return opts.length ? 0 : -1;
+        }
+        function __ancestor_form__(el) {
+            var formId = el.getAttribute('form');
+            if (formId) {
+                var byId = document.getElementById(formId);
+                if (byId) return byId;
+            }
+            var p = el.parentNode;
+            while (p) {
+                if (p.nodeType === 1 && __element_tag__(p) === 'form') return p;
+                p = p.parentNode;
+            }
+            return null;
+        }
+        function __controls_in__(root) {
+            var out = [];
+            var all = root.querySelectorAll('input, select, textarea, button');
+            for (var i = 0; i < all.length; i++) out.push(all[i]);
+            return out;
+        }
+
+        Object.defineProperty(ElementProto, 'type', {
+            get: function () {
+                var tag = __element_tag__(this);
+                var value = this.getAttribute('type');
+                if (tag === 'input') return (value === null || value === '') ? 'text' : value.toLowerCase();
+                if (tag === 'button') return (value === null || value === '') ? 'submit' : value.toLowerCase();
+                return value === null ? '' : value;
+            },
+            set: function (value) { this.setAttribute('type', String(value)); },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'value', {
+            get: function () {
+                var tag = __element_tag__(this);
+                var st = __state_for__(this.__handle__);
+                if (tag === 'select') {
+                    var idx = __select_index__(this);
+                    if (idx < 0) return '';
+                    var opts = __select_options__(this);
+                    return __option_value__(opts[idx]);
+                }
+                if (tag === 'option') return __option_value__(this);
+                if (tag === 'textarea') {
+                    if (st.valueDirty) return st.value;
+                    return String(this.textContent || '');
+                }
+                if (tag === 'input' || tag === 'button') {
+                    if (st.valueDirty) return st.value;
+                    var attr = this.getAttribute('value');
+                    return attr === null ? '' : attr;
+                }
+                return this.getAttribute('value') || '';
+            },
+            set: function (value) {
+                var tag = __element_tag__(this);
+                var text = String(value);
+                var st = __state_for__(this.__handle__);
+                if (tag === 'select') {
+                    var opts = __select_options__(this);
+                    var selected = -1;
+                    for (var i = 0; i < opts.length; i++) {
+                        if (__option_value__(opts[i]) === text) { selected = i; break; }
+                    }
+                    st.selectedIndex = selected;
+                    return;
+                }
+                if (tag === 'option') { this.setAttribute('value', text); return; }
+                st.value = text;
+                st.valueDirty = true;
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'defaultValue', {
+            get: function () {
+                if (__element_tag__(this) === 'textarea') return String(this.textContent || '');
+                var attr = this.getAttribute('value');
+                return attr === null ? '' : attr;
+            },
+            set: function (value) {
+                if (__element_tag__(this) === 'textarea') this.textContent = String(value);
+                else this.setAttribute('value', String(value));
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'checked', {
+            get: function () {
+                var st = __state_for__(this.__handle__);
+                if (st.checkedDirty) return st.checked;
+                return this.hasAttribute('checked');
+            },
+            set: function (value) {
+                var st = __state_for__(this.__handle__);
+                st.checked = !!value;
+                st.checkedDirty = true;
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'defaultChecked', {
+            get: function () { return this.hasAttribute('checked'); },
+            set: function (value) {
+                if (value) this.setAttribute('checked', '');
+                else this.removeAttribute('checked');
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'selected', {
+            get: function () {
+                var parent = this.parentNode;
+                while (parent && (parent.nodeType !== 1 || __element_tag__(parent) !== 'select')) parent = parent.parentNode;
+                if (!parent) return this.hasAttribute('selected');
+                var opts = __select_options__(parent);
+                return __select_index__(parent) === opts.indexOf(this);
+            },
+            set: function (value) {
+                var parent = this.parentNode;
+                while (parent && (parent.nodeType !== 1 || __element_tag__(parent) !== 'select')) parent = parent.parentNode;
+                if (!parent) return;
+                var opts = __select_options__(parent);
+                var idx = opts.indexOf(this);
+                if (idx < 0) return;
+                var st = __state_for__(parent.__handle__);
+                if (value) {
+                    st.selectedIndex = idx;
+                } else if (__select_index__(parent) === idx) {
+                    st.selectedIndex = idx > 0 ? idx - 1 : (opts.length > 1 ? 1 : -1);
+                }
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'selectedIndex', {
+            get: function () { return __element_tag__(this) === 'select' ? __select_index__(this) : -1; },
+            set: function (value) {
+                if (__element_tag__(this) !== 'select') return;
+                var idx = Number(value) | 0;
+                var opts = __select_options__(this);
+                if (idx < 0 || idx >= opts.length) idx = -1;
+                __state_for__(this.__handle__).selectedIndex = idx;
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'options', {
+            get: function () {
+                if (__element_tag__(this) !== 'select') return [];
+                var opts = __select_options__(this);
+                var list = opts.slice();
+                list.item = function (i) { return this[i] || null; };
+                return list;
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'text', {
+            get: function () { return String(this.textContent || ''); },
+            set: function (value) { this.textContent = String(value); },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'label', {
+            get: function () {
+                var attr = this.getAttribute('label');
+                return attr === null ? String(this.textContent || '').trim() : attr;
+            },
+            set: function (value) { this.setAttribute('label', String(value)); },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'form', {
+            get: function () {
+                var tag = __element_tag__(this);
+                if (tag === 'form') return this;
+                if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button' || tag === 'fieldset' || tag === 'output') {
+                    return __ancestor_form__(this);
+                }
+                return null;
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'elements', {
+            get: function () {
+                if (__element_tag__(this) !== 'form') return [];
+                var list = __controls_in__(this);
+                list.item = function (i) { return this[i] || null; };
+                return list;
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'isContentEditable', {
+            get: function () {
+                var current = this;
+                while (current && current.nodeType === 1) {
+                    var attr = current.getAttribute('contenteditable');
+                    if (attr !== null) return attr === '' || attr.toLowerCase() === 'true' || attr.toLowerCase() === 'plaintext-only';
+                    current = current.parentNode;
+                }
+                return false;
+            },
+            configurable: true
+        });
+
+        Object.defineProperty(ElementProto, 'innerHTML', {
+            get: function () { return __rust_get_inner_html__(this.__handle__); },
+            set: function (value) {
+                if (__rust_set_inner_html__(this.__handle__, String(value))) {
+                    __queue_mutation__(this, { type: 'childList', target: this, addedNodes: [], removedNodes: [] });
+                }
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'outerHTML', {
+            get: function () { return __rust_get_outer_html__(this.__handle__); },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, 'innerText', {
+            get: function () { return this.textContent || ''; },
+            set: function (value) { this.textContent = String(value); },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, 'nodeValue', {
+            get: function () {
+                var type = this.nodeType;
+                return (type === 3 || type === 8) ? this.textContent : null;
+            },
+            set: function (value) {
+                if (this.nodeType === 3 || this.nodeType === 8) this.textContent = String(value);
+            },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, 'data', {
+            get: function () { return this.textContent || ''; },
+            set: function (value) { this.textContent = String(value); },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, 'parentElement', {
+            get: function () { var p = this.parentNode; return p && p.nodeType === 1 ? p : null; },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, '_tag', {
+            get: function () { return __element_tag__(this); },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, '_parent', {
+            get: function () { return this.parentNode; },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, '_children', {
+            get: function () { return this.childNodes; },
+            configurable: true
+        });
+        Object.defineProperty(NodeProto, '_text', {
+            get: function () {
+                var type = this.nodeType;
+                return (type === 3 || type === 8) ? this.textContent : undefined;
+            },
+            configurable: true
+        });
+
+        NodeProto.focus = function () { __active_element__ = this; };
+        NodeProto.blur = function () { if (__active_element__ === this) __active_element__ = null; };
+        ElementProto.click = function () {
+            this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+        };
+        ElementProto.matches = function (selector) {
+            var root = this.getRootNode ? this.getRootNode() : document;
+            var matches = root.querySelectorAll(String(selector));
+            for (var i = 0; i < matches.length; i++) if (matches[i] === this) return true;
+            return false;
+        };
+        ElementProto.closest = function (selector) {
+            var current = this;
+            while (current && current.nodeType === 1) {
+                if (current.matches(selector)) return current;
+                current = current.parentNode;
+            }
+            return null;
+        };
+        Object.defineProperty(DocumentProto, 'activeElement', {
+            get: function () { return __active_element__ || this.body || null; },
+            configurable: true
+        });
+        DocumentProto.createEvent = function (type) {
+            if (type === 'MouseEvents' || type === 'MouseEvent') return new MouseEvent('');
+            if (type === 'KeyboardEvent') return new KeyboardEvent('');
+            if (type === 'CustomEvent') return new CustomEvent('');
+            return new Event('');
+        };
+        function __define_handler_property__(name, type) {
+            Object.defineProperty(ElementProto, name, {
+                get: function () { return this['__handler_' + type + '__'] || null; },
+                set: function (fn) {
+                    var old = this['__handler_' + type + '__'];
+                    if (old) this.removeEventListener(type, old);
+                    this['__handler_' + type + '__'] = (typeof fn === 'function') ? fn : null;
+                    if (this['__handler_' + type + '__']) this.addEventListener(type, fn);
+                },
+                configurable: true
+            });
+        }
+        __define_handler_property__('onclick', 'click');
+        __define_handler_property__('ondblclick', 'dblclick');
+        __define_handler_property__('oninput', 'input');
+        __define_handler_property__('onchange', 'change');
+        __define_handler_property__('onsubmit', 'submit');
+        __define_handler_property__('onkeydown', 'keydown');
+        __define_handler_property__('onkeyup', 'keyup');
+        __define_handler_property__('onfocus', 'focus');
+        __define_handler_property__('onblur', 'blur');
+        __define_handler_property__('onload', 'load');
+
+        try {
+            Object.defineProperty(globalThis, '__dom_version__', {
+                get: function () { return __rust_document_revision__(); },
+                configurable: true
+            });
+        } catch (e) {}
 
         var document = __wrap__(__rust_document_root__());
         document.body;
@@ -965,6 +1621,20 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_attribute_names__", {
+        let registry = registry.clone();
+        move |handle: f64| -> Vec<String> {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return Vec::new();
+            };
+            registry
+                .document
+                .borrow()
+                .attribute_names(id)
+                .unwrap_or_default()
+        }
+    });
+
     native!("__rust_remove_attribute__", {
         let registry = registry.clone();
         move |handle: f64, name: String| {
@@ -1164,7 +1834,174 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_document_revision__", {
+        let registry = registry.clone();
+        move || -> f64 { registry.document.borrow().revision() as f64 }
+    });
+
+    native!("__rust_set_stylesheet__", {
+        let registry = registry.clone();
+        move |css: String| {
+            *registry.stylesheet.borrow_mut() = parse_stylesheet(&css);
+        }
+    });
+
+    native!("__rust_computed_style_json__", {
+        let registry = registry.clone();
+        move |handle: f64| -> String {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return "{}".to_string();
+            };
+            let document = registry.document.borrow();
+            let stylesheet = registry.stylesheet.borrow();
+            let style = compute_style(&document, &stylesheet, id, (1200, 800));
+            serde_json::to_string(style.properties()).unwrap_or_else(|_| "{}".to_string())
+        }
+    });
+
+    native!("__rust_get_inner_html__", {
+        let registry = registry.clone();
+        move |handle: f64| -> String {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return String::new();
+            };
+            let document = registry.document.borrow();
+            serialize_children(&document, id)
+        }
+    });
+
+    native!("__rust_get_outer_html__", {
+        let registry = registry.clone();
+        move |handle: f64| -> String {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return String::new();
+            };
+            let document = registry.document.borrow();
+            let mut out = String::new();
+            serialize_node(&document, id, &mut out);
+            out
+        }
+    });
+
+    native!("__rust_set_inner_html__", {
+        let registry = registry.clone();
+        move |handle: f64, html: String| -> bool {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return false;
+            };
+            let wrapper = format!("<!doctype html><html><body>{html}</body></html>");
+            let Ok(parsed) = crate::dom::parse_html(&wrapper) else {
+                return false;
+            };
+            let parsed_body = parsed
+                .query_selector(parsed.root(), "body")
+                .ok()
+                .flatten()
+                .unwrap_or(parsed.root());
+            let imported: Vec<NodeId> = parsed
+                .children(parsed_body)
+                .map(|children| children.to_vec())
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|child| {
+                    registry
+                        .document
+                        .borrow_mut()
+                        .import_node(&parsed, child, true)
+                        .ok()
+                })
+                .collect();
+            let mut document = registry.document.borrow_mut();
+            if document.set_text_content(id, "").is_err() {
+                return false;
+            }
+            for child in imported {
+                let _ = document.append_child(id, child);
+            }
+            true
+        }
+    });
+
     Ok(())
+}
+
+fn escape_html_text(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn escape_html_attr(text: &str, out: &mut String) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn serialize_children(document: &Document, id: NodeId) -> String {
+    let mut out = String::new();
+    if let Ok(children) = document.children(id) {
+        for child in children {
+            serialize_node(document, *child, &mut out);
+        }
+    }
+    out
+}
+
+fn serialize_node(document: &Document, id: NodeId, out: &mut String) {
+    use crate::dom::node::NodeKind;
+    let Ok(node) = document.node(id) else {
+        return;
+    };
+    match node.kind() {
+        NodeKind::Element(element) => {
+            out.push('<');
+            out.push_str(&element.tag_name);
+            for attribute in element.attributes.iter() {
+                out.push(' ');
+                out.push_str(&attribute.name);
+                out.push_str("=\"");
+                escape_html_attr(&attribute.value, out);
+                out.push('"');
+            }
+            out.push('>');
+            let void = matches!(
+                element.tag_name.as_str(),
+                "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link"
+                    | "meta" | "param" | "source" | "track" | "wbr"
+            );
+            if !void {
+                out.push_str(&serialize_children(document, id));
+                out.push_str("</");
+                out.push_str(&element.tag_name);
+                out.push('>');
+            }
+        }
+        NodeKind::Text(text) => escape_html_text(text, out),
+        NodeKind::Comment(text) => {
+            out.push_str("<!--");
+            out.push_str(text);
+            out.push_str("-->");
+        }
+        NodeKind::DocumentType(data) => {
+            out.push_str("<!DOCTYPE ");
+            out.push_str(&data.name);
+            out.push('>');
+        }
+        NodeKind::Document | NodeKind::DocumentFragment | NodeKind::ShadowRoot(_) => {
+            out.push_str(&serialize_children(document, id));
+        }
+    }
 }
 
 fn node_type_of(kind: &crate::dom::node::NodeKind) -> i32 {
@@ -1541,6 +2378,97 @@ mod tests {
                     )
                     .expect("eval");
                 assert_eq!(result, "true|true|true|true|true");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+    use rquickjs::{Context, Runtime};
+
+    #[test]
+    fn js_inner_text_html_style_class_dataset_and_form_compat() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(
+                    &ctx,
+                    "<html><body><div id=\"out\" class=\"a b\"></div><select name=\"choice\"><option value=\"a\" selected>A</option><option value=\"b\">B</option></select><input id=\"q\" value=\"hello\"></body></html>",
+                )
+                .expect("install");
+                let value: String = ctx
+                    .eval(
+                        r#"
+                        var out = document.getElementById('out');
+                        out.innerText = 'ready';
+                        out.classList.add('c');
+                        out.dataset.userId = '42';
+                        out.style.setProperty('display', 'none');
+                        var s = document.querySelector('select');
+                        var opts = s.querySelectorAll('option');
+                        var firstOption = opts[0].getAttribute('value') + ':' + opts[0].hasAttribute('selected');
+                        s.selectedIndex = 1;
+                        var q = document.getElementById('q');
+                        q.value = 'changed';
+                        out.innerHTML = '<b>bold</b><i>it</i>';
+                        [
+                            out._tag,
+                            out._parent === document.body,
+                            out._children.length,
+                            out.innerHTML,
+                            out.outerHTML,
+                            out.classList.contains('c'),
+                            out.dataset.userId,
+                            out.getAttribute('style'),
+                            firstOption,
+                            s.selectedIndex,
+                            s.value,
+                            s.options[1].value,
+                            q.value,
+                            q.defaultValue
+                        ].join('|');
+                        "#,
+                    )
+                    .expect("eval");
+                assert_eq!(
+                    value,
+                    "div|true|2|<b>bold</b><i>it</i>|<div id=\"out\" class=\"a b c\" data-user-id=\"42\" style=\"display: none\"><b>bold</b><i>it</i></div>|true|42|display: none|a:true|1|b|b|changed|hello"
+                );
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_interactive_compat_layer_handles_events_forms_and_dom() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(
+                    &ctx,
+                    "<html><body><input id=\"t\"><div id=\"out\"></div><script></script></body></html>",
+                )
+                .expect("install");
+                let value: String = ctx
+                    .eval(
+                        r#"
+                        var t = document.getElementById('t');
+                        var out = document.getElementById('out');
+                        t.addEventListener('keydown', function (e) {
+                            out.innerText = 'key=' + e.key + ' value=' + e.target.value;
+                        });
+                        t.value = 'hello';
+                        t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13 }));
+                        (out.textContent === 'key=Enter value=hello') + '|' + (t.form === null);
+                        "#,
+                    )
+                    .expect("eval");
+                assert_eq!(value, "true|true");
                 Ok::<(), rquickjs::Error>(())
             })
             .expect("context");

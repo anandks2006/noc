@@ -1,6 +1,27 @@
 # NOC Spike — Progress Log
 
-## Status: Session 51 - Rust-DOM pipeline path (2026-12-01)
+## Status: Session 52 - Rust DOM interactive compatibility layer (2026-12-01)
+
+---
+
+## Session 52 - 2026-12-01
+
+Made the interactive session run on the Rust DOM behind `NOC_RUST_DOM=1`.
+
+- **Bindings:** innerHTML/outerHTML (Rust parse/serialize), innerText, style/setProperty, classList, dataset, reflected URL/string/boolean attributes, form control properties, focus/blur/click, matches/closest, MouseEvent/KeyboardEvent/FocusEvent/InputEvent, inline on* handlers, legacy _tag/_parent/_children/_text accessors.
+- **Shim:** window events, location/history incl. hash navigation and history traversal, document.readyState/URL/baseURI/location, timers, performance.now, storage, and Rust-computed getComputedStyle/__computed_style__.
+- **Fix:** element-scoped querySelectorAll now returns document order.
+- **Coverage:** all 11 interactive unit tests pass under NOC_RUST_DOM=1; added a permanent Rust-DOM interactive snapshot/command test. Under NOC_RUST_DOM=1, 55/122 integration tests pass; failures identify missing shared runtime pieces (fetch, streams, Blob, Intl, observers/TreeWalker, HTML interface constructors, exact text formatting). Default engine remains the JS mock.
+
+Verification:
+`text
+cargo test --offline -j 1
+  69 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+$env:NOC_RUST_DOM='1'; cargo test --offline -j 1 --lib interactive::tests -- --test-threads=1
+  11 passed (Rust DOM interactive)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+`
 
 ---
 

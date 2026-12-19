@@ -54,8 +54,11 @@ the DOM API/prototypes are installed from JavaScript; this avoids rquickjs
 and JavaScript DOM mutations update the Rust document directly.
 
 The live page pipeline still uses the JavaScript mock DOM by default; a
-non-interactive Rust-DOM path exists behind `NOC_RUST_DOM=1`. The interactive
-session, fetch/module surface, and Text Mode renderer still need to switch.
+Rust-DOM path exists behind `NOC_RUST_DOM=1` for both the one-shot pipeline and
+the interactive session (the shared `INTERACTIVE_JS` snapshot/command layer
+runs on the Rust bindings). Fetch/streams/Blob/Intl/observers/TreeWalker, full
+IDL interfaces, slots/event retargeting, exact text/layout parity, and the
+default switchover still need to land before the mock can be removed.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently
