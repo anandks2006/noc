@@ -73,6 +73,7 @@ pub mod dom;
 pub mod eink;
 pub mod interactive;
 pub mod pixel;
+pub mod security;
 mod worker;
 
 /// OS thread stack used for the whole pipeline. QuickJS executes deep
@@ -317,22 +318,30 @@ fn js_heap_limit_bytes() -> usize {
 pub fn install_rejection_tracker(rt: &Runtime) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
     let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&count);
-    rt.set_host_promise_rejection_tracker(Some(Box::new(
-        move |_ctx, _promise, reason, handled| {
-            if handled {
-                return;
-            }
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let text = if let Some(string) = reason.as_string() {
-                string.to_string().unwrap_or_default()
-            } else if let Some(exception) = reason.as_exception() {
-                format!("{exception}")
-            } else {
-                format!("{reason:?}")
-            };
+    rt.set_host_promise_rejection_tracker(Some(Box::new(move |ctx, promise, reason, handled| {
+        if handled {
+            return;
+        }
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let text = if let Some(string) = reason.as_string() {
+            string.to_string().unwrap_or_default()
+        } else if let Some(exception) = reason.as_exception() {
+            format!("{exception}")
+        } else {
+            format!("{reason:?}")
+        };
+        // Deliver the browser `unhandledrejection` event to page code
+        // when the DOM shims are installed. The host log remains as the
+        // fallback for pages/tests without listeners.
+        let delivered = ctx
+            .globals()
+            .get::<_, rquickjs::Function>("__noc_dispatch_unhandled_rejection__")
+            .and_then(|dispatch| dispatch.call::<_, bool>((promise, reason)))
+            .unwrap_or(false);
+        if !delivered {
             eprintln!("[js unhandled rejection] {text}");
-        },
-    )));
+        }
+    })));
     count
 }
 
@@ -923,10 +932,8 @@ fn http_get_text_cached_in(
     url: &str,
     cache: &std::sync::Mutex<HttpCache>,
 ) -> anyhow::Result<String> {
-    if let Some(reason) = crate::adblock::blocked_reason(url) {
-        return Err(anyhow::anyhow!(
-            "blocked by NOC tracker filter ({reason}): {url}"
-        ));
+    if let Some(reason) = crate::security::request_blocked_reason(url) {
+        return Err(anyhow::anyhow!("{reason}: {url}"));
     }
     let key = cache_key(url);
     let cached = cache.lock().ok().and_then(|cache| cache.read(&key));
@@ -1430,6 +1437,24 @@ fn max_redirects() -> usize {
         .unwrap_or(10)
 }
 
+/// Redirect policy shared by all Rust HTTP clients: bounds hops and re-checks
+/// the native ad/tracker plus origin/private-network policy on every hop.
+fn browser_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= max_redirects() {
+            return attempt.error(std::io::Error::other("too many redirects"));
+        }
+        let target = attempt.url().as_str();
+        if let Some(reason) = crate::security::request_blocked_reason(target) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ));
+        }
+        attempt.follow()
+    })
+}
+
 fn max_concurrent_fetches() -> usize {
     std::env::var("NOC_FETCH_MAX_CONCURRENT")
         .ok()
@@ -1445,7 +1470,7 @@ pub(crate) fn shared_blocking_client() -> &'static reqwest::blocking::Client {
             .use_rustls_tls()
             .user_agent(BROWSER_USER_AGENT)
             .cookie_provider(std::sync::Arc::clone(cookie_jar()))
-            .redirect(reqwest::redirect::Policy::limited(max_redirects()))
+            .redirect(browser_redirect_policy())
             .build()
             .expect("build shared blocking HTTP client")
     })
@@ -3771,7 +3796,7 @@ fn run_pipeline_inner_ext(
     let http_client_no_cookies = reqwest::Client::builder()
         .use_rustls_tls()
         .user_agent(BROWSER_USER_AGENT)
-        .redirect(reqwest::redirect::Policy::limited(max_redirects()))
+        .redirect(browser_redirect_policy())
         .build()?;
     // `redirect: manual` client. The JS fetch layer follows redirects itself
     // so it can enforce CORS, credential, and method rules per hop. Async fetch
@@ -4165,12 +4190,10 @@ fn run_pipeline_inner_ext(
                             let tx = tx.clone();
                             let stream_handle = handle.clone();
                             handle.spawn(async move {
-                                if let Some(reason) = crate::adblock::blocked_reason(&url) {
+                                if let Some(reason) = crate::security::request_blocked_reason(&url) {
                                     let _ = tx.send(LoopMsg::FetchHeaders {
                                         id,
-                                        result: Err(format!(
-                                            "TypeError: blocked by NOC tracker filter ({reason})"
-                                        )),
+                                        result: Err(format!("TypeError: {reason}")),
                                     });
                                     return;
                                 }
@@ -4375,11 +4398,11 @@ fn run_pipeline_inner_ext(
                             let send_event = |json: String| {
                                 let _ = tx.send(LoopMsg::WebSocketEvent { id, json });
                             };
-                            if let Some(reason) = crate::adblock::blocked_reason(&url) {
+                            if let Some(reason) = crate::security::request_blocked_reason(&url) {
                                 send_event(
                                     serde_json::json!({
                                         "type": "error",
-                                        "message": format!("blocked by NOC tracker filter ({reason})")
+                                        "message": reason
                                     })
                                     .to_string(),
                                 );
@@ -5795,6 +5818,34 @@ function __noc_fetch_base__(input, init) {
             } else if (typeof URLSearchParams !== 'undefined' && request.body instanceof URLSearchParams) {
                 headers['content-type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
                 body = request.body.toString();
+            } else if (typeof FormData !== 'undefined' && request.body instanceof FormData) {
+                var boundary = '----nocform' + Math.random().toString(16).slice(2);
+                var parts = [];
+                function escapePart(text) {
+                    return String(text).replace(/\r?\n/g, ' ').replace(/"/g, '%22');
+                }
+                for (var ei = 0; ei < request.body._entries.length; ei++) {
+                    var entry = request.body._entries[ei];
+                    var name = escapePart(entry[0]);
+                    var value = entry[1];
+                    parts.push('--' + boundary + '\r\n');
+                    if (typeof Blob !== 'undefined' && value instanceof Blob) {
+                        var filename = escapePart(value.name || 'blob');
+                        parts.push('Content-Disposition: form-data; name="' + name
+                            + '"; filename="' + filename + '"\r\n');
+                        parts.push('Content-Type: ' + (value.type || 'application/octet-stream')
+                            + '\r\n\r\n');
+                        parts.push(new TextDecoder('utf-8').decode(value._bytes || new Uint8Array()));
+                        parts.push('\r\n');
+                    } else {
+                        parts.push('Content-Disposition: form-data; name="' + name + '"\r\n\r\n');
+                        parts.push(String(value));
+                        parts.push('\r\n');
+                    }
+                }
+                parts.push('--' + boundary + '--\r\n');
+                body = parts.join('');
+                headers['content-type'] = 'multipart/form-data; boundary=' + boundary;
             } else if (typeof Blob !== 'undefined' && request.body instanceof Blob) {
                 body = new TextDecoder('utf-8').decode(request.body._bytes);
             } else {

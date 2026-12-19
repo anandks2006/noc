@@ -2207,52 +2207,8 @@ fn worker_memory_limit_mb() -> u64 {
         .unwrap_or(DEFAULT_WORKER_MEMORY_MB)
 }
 
-fn host_is_private(host: &str) -> bool {
-    let host = host.trim_matches(['[', ']']);
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-            }
-            std::net::IpAddr::V6(v6) => {
-                let segments = v6.segments();
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || (segments[0] & 0xfe00) == 0xfc00
-                    || (segments[0] & 0xffc0) == 0xfe80
-            }
-        }
-    } else {
-        false
-    }
-}
-
 fn page_url_allowed(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https" | "file") {
-        return false;
-    }
-    if std::env::var_os("NOC_BLOCK_PRIVATE_NETWORK").is_some()
-        && parsed.host_str().is_some_and(host_is_private)
-    {
-        return false;
-    }
-    let allowed = std::env::var("NOC_ALLOWED_ORIGINS").unwrap_or_default();
-    let allowed: Vec<&str> = allowed
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect();
-    if allowed.is_empty() || allowed.contains(&"*") {
-        return true;
-    }
-    let origin = parsed.origin().ascii_serialization();
-    allowed.contains(&origin.as_str())
+    noc_spike::security::navigation_allowed(url, true)
 }
 
 /// Start the worker with a minimal environment. Page code must not inherit

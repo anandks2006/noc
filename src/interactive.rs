@@ -291,8 +291,8 @@ fn fetch_document(url: &str, post: Option<&FormRequest>) -> Result<(String, Stri
             return Ok((url.to_string(), std::fs::read_to_string(path)?));
         }
     }
-    if let Some(reason) = crate::adblock::blocked_reason(url) {
-        anyhow::bail!("blocked by NOC tracker filter ({reason}): {url}");
+    if let Some(reason) = crate::security::request_blocked_reason(url) {
+        anyhow::bail!("{reason}: {url}");
     }
     let client = crate::shared_blocking_client();
     let request = match post {
@@ -1497,15 +1497,23 @@ function __ix_change__(el) {
 }
 function __ix_form_controls__(form) {
     var out = [];
-    function visit(node) {
-        if (!node || node.nodeType !== 1) return;
-        var tag = node._tag;
-        if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {
-            if (node.name && !node.disabled) out.push(node);
+    var controls = form.elements || [];
+    for (var i = 0; i < controls.length; i++) {
+        var node = controls[i];
+        if (!node || !node.name || node.disabled) continue;
+        // Disabled fieldsets disable descendant controls (except their first legend).
+        var p = node.parentNode;
+        var disabled = false;
+        while (p && p !== form) {
+            if (p.nodeType === 1 && p._tag === 'fieldset'
+                && (p.hasAttribute('disabled') || p.disabled)) {
+                disabled = true;
+                break;
+            }
+            p = p.parentNode;
         }
-        for (var i = 0; i < node._children.length; i++) visit(node._children[i]);
+        if (!disabled) out.push(node);
     }
-    visit(form);
     return out;
 }
 function __ix_form_encode__(v) {
@@ -1515,27 +1523,53 @@ function __ix_form_encode__(v) {
 }
 function __ix_submit_form__(form, activator) {
     if (!form) return { summary: 'no form' };
+    var isSubmitter = false;
+    if (activator && activator.form === form) {
+        if (activator._tag === 'button') isSubmitter = (activator.type || 'submit') === 'submit';
+        else if (activator._tag === 'input') {
+            isSubmitter = activator.type === 'submit' || activator.type === 'image';
+        }
+    }
+    if (!isSubmitter) activator = null;
+    var noValidate = form.hasAttribute('novalidate')
+        || (activator && activator.hasAttribute('formnovalidate'));
+    if (!noValidate && form.checkValidity && !form.checkValidity()) {
+        return { summary: 'form invalid' };
+    }
     var ev = new Event('submit', { bubbles: true, cancelable: true });
+    if (activator) ev.submitter = activator;
     form.dispatchEvent(ev);
     if (ev.defaultPrevented) return { summary: 'submit prevented' };
-    var method = String(form.getAttribute('method') || 'GET').toUpperCase();
+    var overrideMethod = activator && activator.getAttribute('formmethod');
+    var overrideAction = activator && activator.getAttribute('formaction');
+    var overrideEnctype = activator && activator.getAttribute('formenctype');
+    var method = String(overrideMethod || form.getAttribute('method') || 'GET').toUpperCase();
     // HTML forms only support GET and POST; anything else behaves as GET.
     if (method !== 'POST') method = 'GET';
-    var action = form.getAttribute('action') || location.href;
-    var enctype = String(form.getAttribute('enctype') || 'application/x-www-form-urlencoded').toLowerCase();
+    var action = overrideAction || form.getAttribute('action') || location.href;
+    var enctype = String(overrideEnctype || form.getAttribute('enctype')
+        || 'application/x-www-form-urlencoded').toLowerCase();
     var controls = __ix_form_controls__(form);
     var pairs = [];
     var fields = [];
+    function addField(name, value) {
+        pairs.push(__ix_form_encode__(name) + '=' + __ix_form_encode__(value));
+        fields.push({ name: name, value: value });
+    }
     for (var i = 0; i < controls.length; i++) {
         var c = controls[i];
         var t = c.type || '';
         if ((t === 'checkbox' || t === 'radio') && !c.checked) continue;
-        if (t === 'submit' && c !== activator) continue;
+        if ((t === 'submit' || t === 'image') && c !== activator) continue;
+        if (t === 'button' || t === 'reset' || t === 'file') continue;
         if (!c.name) continue;
         var v = c.value === undefined || c.value === null ? '' : String(c.value);
         if ((t === 'checkbox' || t === 'radio') && v === '') v = 'on';
-        pairs.push(__ix_form_encode__(c.name) + '=' + __ix_form_encode__(v));
-        fields.push({ name: c.name, value: v });
+        addField(c.name, v);
+        if (t === 'image' && c === activator) {
+            addField(c.name + '.x', '0');
+            addField(c.name + '.y', '0');
+        }
     }
     var body = pairs.join('&');
     var request = { method: method, action: action, enctype: enctype, fields: fields };
@@ -1568,7 +1602,9 @@ function __interactive_click__(index) {
             location.href = href;
             out.summary = 'navigate ' + href;
         }
-    } else if (el._tag === 'button' && el.type === 'submit' && el.form && !ev.defaultPrevented) {
+    } else if (!ev.defaultPrevented && el.form
+        && ((el._tag === 'button' && (el.type || 'submit') === 'submit')
+            || (el._tag === 'input' && (el.type === 'submit' || el.type === 'image')))) {
         out = __ix_submit_form__(el.form, el);
     }
     if (!out.summary) out.summary = 'click ' + (el._tag || '?');
@@ -1637,7 +1673,18 @@ function __interactive_set_value__(index, value, submit) {
         el.dispatchEvent(new KeyboardEvent('keyup', keyInit));
         var form = el.form;
         if (form) {
-            var submitted = __ix_submit_form__(form, null);
+            var defaultSubmitter = null;
+            var formControls = form.elements || [];
+            for (var fi = 0; fi < formControls.length; fi++) {
+                var fc = formControls[fi];
+                if (fc.disabled) continue;
+                if ((fc._tag === 'button' && (fc.type || 'submit') === 'submit')
+                    || (fc._tag === 'input' && fc.type === 'submit')) {
+                    defaultSubmitter = fc;
+                    break;
+                }
+            }
+            var submitted = __ix_submit_form__(form, defaultSubmitter);
             out.summary = submitted.summary;
             out.request = submitted.request;
         } else {
@@ -1651,7 +1698,7 @@ function __interactive_submit__(index) {
     if (!el) return __ix_result__({ summary: 'element not found' });
     var form = el._tag === 'form' ? el : el.form;
     if (!form) return __ix_result__({ summary: 'no form' });
-    return __ix_result__(__ix_submit_form__(form, el.type === 'submit' ? el : null));
+    return __ix_result__(__ix_submit_form__(form, el._tag === 'form' ? null : el));
 }
 function __interactive_history__(delta) {
     var moved = __history_go__(delta);
@@ -1826,6 +1873,83 @@ mod tests {
         assert!(nav.contains("choice=b"), "{nav}");
         assert!(nav.contains("notes=hi"), "{nav}");
         assert!(nav.contains("go=1"), "{nav}");
+    }
+
+    #[test]
+    fn form_submitter_overrides_image_coordinates_and_external_controls() {
+        let html = r#"<html><body>
+<form id="f" action="/default" method="get">
+  <input name="q" value="x">
+  <fieldset disabled><input name="blocked" value="no"></fieldset>
+</form>
+<input name="outside" value="yes" form="f">
+<input type="image" name="pic" src="go.png" form="f"
+       formaction="/alt" formmethod="post" formenctype="multipart/form-data">
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let image = find(&first.snapshots[0], "input", "pic");
+        let driver = run_test_page(html, vec![Command::Click(image.index)]);
+        assert_eq!(
+            driver.navigation.as_deref(),
+            Some("https://example.test/alt")
+        );
+        let post = driver.pending_post.expect("POST request");
+        assert_eq!(post.method, "POST");
+        assert_eq!(post.enctype, "multipart/form-data");
+        let fields: Vec<(String, String)> = post
+            .fields
+            .into_iter()
+            .map(|field| (field.name, field.value))
+            .collect();
+        assert!(
+            fields.contains(&("q".to_string(), "x".to_string())),
+            "{fields:?}"
+        );
+        assert!(
+            fields.contains(&("outside".to_string(), "yes".to_string())),
+            "{fields:?}"
+        );
+        assert!(
+            fields.contains(&("pic.x".to_string(), "0".to_string())),
+            "{fields:?}"
+        );
+        assert!(
+            fields.contains(&("pic.y".to_string(), "0".to_string())),
+            "{fields:?}"
+        );
+        assert!(
+            !fields.iter().any(|(name, _)| name == "blocked"),
+            "{fields:?}"
+        );
+    }
+
+    #[test]
+    fn form_validation_blocks_invalid_values_and_formnovalidate_bypasses() {
+        let html = r#"<html><body>
+<form action="/send" method="get">
+  <input name="email" type="email" required value="not-an-email">
+  <button type="submit" name="go" value="1">Go</button>
+</form>
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let button = find(&first.snapshots[0], "button", "go");
+        let blocked = run_test_page(html, vec![Command::Click(button.index)]);
+        assert!(blocked.navigation.is_none());
+        assert_eq!(blocked.summaries[0].as_deref(), Some("form invalid"));
+
+        let bypass = r#"<html><body>
+<form action="/send" method="get">
+  <input name="email" type="email" required value="not-an-email">
+  <button type="submit" name="go" value="1" formnovalidate>Go</button>
+</form>
+</body></html>"#;
+        let first = run_test_page(bypass, Vec::new());
+        let button = find(&first.snapshots[0], "button", "go");
+        let submitted = run_test_page(bypass, vec![Command::Click(button.index)]);
+        assert!(submitted
+            .navigation
+            .unwrap_or_default()
+            .contains("email=not-an-email"));
     }
 
     #[test]

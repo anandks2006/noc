@@ -436,7 +436,7 @@ pub fn install_dom_bindings_with_css(
         DocumentProto.__createTextNode__ = function (text) { return __wrap__(__rust_create_text__(String(text))); };
         DocumentProto.__createDocumentFragment__ = function () { return __wrap__(__rust_create_document_fragment__()); };
         DocumentProto.__getElementById__ = function (id) {
-            var handle = __rust_get_element_by_id__(String(id));
+            var handle = __rust_get_element_by_id_in__(this.__handle__, String(id));
             return handle < 0 ? null : __wrap__(handle);
         };
         DocumentProto.__querySelector__ = function (selector) {
@@ -446,9 +446,9 @@ pub fn install_dom_bindings_with_css(
         DocumentProto.__querySelectorAll__ = function (selector) {
             return __make_node_list__(__rust_query_selector_all__(this.__handle__, String(selector)));
         };
-        DocumentProto.__body__ = function () { return __wrap__(__rust_body__()); };
-        DocumentProto.__head__ = function () { return __wrap__(__rust_head__()); };
-        DocumentProto.__documentElement__ = function () { return __wrap__(__rust_document_element__()); };
+        DocumentProto.__body__ = function () { return __wrap__(__rust_body_in__(this.__handle__)); };
+        DocumentProto.__head__ = function () { return __wrap__(__rust_head_in__(this.__handle__)); };
+        DocumentProto.__documentElement__ = function () { return __wrap__(__rust_document_element_in__(this.__handle__)); };
 
         DocumentProto.createElement = DocumentProto.__createElement__;
         DocumentProto.createTextNode = DocumentProto.__createTextNode__;
@@ -1640,6 +1640,33 @@ pub fn install_dom_bindings_with_css(
             },
             configurable: true
         });
+        function __empty_file_list__() {
+            var list = [];
+            list.item = function (index) { return this[index] || null; };
+            list.namedItem = function (name) {
+                for (var i = 0; i < this.length; i++) {
+                    if (this[i] && this[i].name === String(name)) return this[i];
+                }
+                return null;
+            };
+            return list;
+        }
+        Object.defineProperty(HTMLInputElement.prototype, 'files', {
+            get: function () {
+                if (!this.__files__) this.__files__ = __empty_file_list__();
+                return this.__files__;
+            },
+            set: function (value) {
+                if (value && typeof value.length === 'number') {
+                    var list = __empty_file_list__();
+                    for (var i = 0; i < value.length; i++) list.push(value[i]);
+                    this.__files__ = list;
+                } else {
+                    this.__files__ = __empty_file_list__();
+                }
+            },
+            configurable: true
+        });
         Object.defineProperty(ElementProto, 'checked', {
             get: function () {
                 var st = __state_for__(this.__handle__);
@@ -1735,7 +1762,12 @@ pub fn install_dom_bindings_with_css(
         Object.defineProperty(ElementProto, 'elements', {
             get: function () {
                 if (__element_tag__(this) !== 'form') return [];
-                var list = __controls_in__(this);
+                var form = this;
+                var list = __controls_in__(form);
+                var all = document.querySelectorAll('input[form], select[form], textarea[form], button[form], fieldset[form], output[form]');
+                for (var i = 0; i < all.length; i++) {
+                    if (all[i].form === form && list.indexOf(all[i]) === -1) list.push(all[i]);
+                }
                 list.item = function (i) { return this[i] || null; };
                 list.namedItem = function (name) {
                     name = String(name);
@@ -1752,6 +1784,126 @@ pub fn install_dom_bindings_with_css(
             },
             configurable: true
         });
+        function __control_supports_validation__(el) {
+            var tag = __element_tag__(el);
+            if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return false;
+            if (el.disabled) return false;
+            if (tag === 'input') {
+                var inputType = el.type;
+                if (inputType === 'hidden' || inputType === 'reset' || inputType === 'button'
+                    || inputType === 'submit' || inputType === 'image') return false;
+            }
+            if ((tag === 'input' || tag === 'textarea') && el.readOnly) return false;
+            return true;
+        }
+        function __validity_state__(el) {
+            var valid = true;
+            var state = {
+                valueMissing: false, typeMismatch: false, patternMismatch: false,
+                tooLong: false, tooShort: false, rangeUnderflow: false,
+                rangeOverflow: false, stepMismatch: false, badInput: false,
+                customError: false, valid: true
+            };
+            if (!__control_supports_validation__(el)) return state;
+            var tag = __element_tag__(el);
+            var type = tag === 'input' ? (el.type || 'text') : tag;
+            var value = String(el.value === undefined || el.value === null ? '' : el.value);
+            if (el.required) {
+                if (type === 'checkbox') {
+                    if (!el.checked) state.valueMissing = true;
+                } else if (type === 'radio') {
+                    var name = el.getAttribute('name') || '';
+                    var group = name
+                        ? document.querySelectorAll('input[type="radio"]')
+                        : [];
+                    var checked = !!el.checked;
+                    for (var gi = 0; gi < group.length && !checked; gi++) {
+                        if ((group[gi].getAttribute('name') || '') === name && group[gi].checked) {
+                            checked = true;
+                        }
+                    }
+                    if (!checked) state.valueMissing = true;
+                } else if (value === '') {
+                    state.valueMissing = true;
+                }
+            }
+            if (type === 'email' && value !== '') {
+                if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) state.typeMismatch = true;
+            } else if (type === 'url' && value !== '') {
+                if (!/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/\S+$/.test(value)) state.typeMismatch = true;
+            } else if (type === 'number' && value !== '') {
+                if (!isFinite(Number(value))) state.badInput = true;
+            }
+            var pattern = el.getAttribute('pattern');
+            if (pattern !== null && pattern !== '' && value !== '') {
+                try {
+                    if (!(new RegExp('^(?:' + pattern + ')$')).test(value)) {
+                        state.patternMismatch = true;
+                    }
+                } catch (e) {}
+            }
+            var minAttr = el.getAttribute('minlength');
+            if (minAttr !== null && minAttr !== '') {
+                var minLength = Number(minAttr);
+                if (isFinite(minLength) && minLength > 0 && value.length < minLength) {
+                    state.tooShort = true;
+                }
+            }
+            var maxAttr = el.getAttribute('maxlength');
+            if (maxAttr !== null && maxAttr !== '') {
+                var maxLength = Number(maxAttr);
+                if (isFinite(maxLength) && maxLength >= 0 && value.length > maxLength) {
+                    state.tooLong = true;
+                }
+            }
+            if (el.__customValidityMessage__) state.customError = true;
+            state.valid = !(state.valueMissing || state.typeMismatch || state.patternMismatch
+                || state.tooLong || state.tooShort || state.rangeUnderflow
+                || state.rangeOverflow || state.stepMismatch || state.badInput
+                || state.customError);
+            return state;
+        }
+        Object.defineProperty(ElementProto, 'validity', {
+            get: function () { return __validity_state__(this); },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'willValidate', {
+            get: function () { return __control_supports_validation__(this); },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'validationMessage', {
+            get: function () {
+                var validity = __validity_state__(this);
+                if (validity.valid) return '';
+                if (validity.customError) return String(this.__customValidityMessage__ || '');
+                if (validity.valueMissing) return 'Please fill out this field.';
+                if (validity.typeMismatch) return 'Please enter a valid value.';
+                if (validity.patternMismatch) return 'Please match the requested format.';
+                if (validity.tooShort) return 'Please lengthen this text.';
+                if (validity.tooLong) return 'Please shorten this text.';
+                return 'Please enter a valid value.';
+            },
+            configurable: true
+        });
+        ElementProto.setCustomValidity = function (message) {
+            this.__customValidityMessage__ = String(message || '');
+        };
+        ElementProto.checkValidity = function () {
+            var tag = __element_tag__(this);
+            if (tag === 'form') {
+                var controls = this.elements;
+                var valid = true;
+                for (var i = 0; i < controls.length; i++) {
+                    if (controls[i].checkValidity && !controls[i].checkValidity()) valid = false;
+                }
+                return valid;
+            }
+            if (!__control_supports_validation__(this)) return true;
+            if (__validity_state__(this).valid) return true;
+            this.dispatchEvent(new Event('invalid', { bubbles: false, cancelable: true }));
+            return false;
+        };
+        ElementProto.reportValidity = function () { return this.checkValidity(); };
         Object.defineProperty(ElementProto, 'isContentEditable', {
             get: function () {
                 var current = this;
@@ -2837,10 +2989,7 @@ pub fn install_dom_bindings_with_css(
                 throw new Error('DOMParser: only text/html is supported');
             }
             var handle = __rust_parse_html_fragment__(String(markup));
-            var doc = Object.create(DocumentProto);
-            doc.__handle__ = handle;
-            Object.defineProperty(doc, 'nodeType', { value: 9, configurable: true });
-            return doc;
+            return __wrap_parsed_document__(handle);
         };
         globalThis.DOMParser = DOMParser;
         function __zero_rect__() {
@@ -2914,6 +3063,36 @@ pub fn install_dom_bindings_with_css(
             var handle = __rust_get_element_by_id_in__(this.__handle__, String(id));
             return handle < 0 ? null : __wrap__(handle);
         };
+        function __wrap_parsed_document__(handle) {
+            if (handle < 0) return null;
+            var doc = Object.create(DocumentProto);
+            doc.__handle__ = handle;
+            Object.defineProperty(doc, 'nodeType', { value: 9, configurable: true });
+            Object.defineProperty(doc, 'nodeName', { value: '#document', configurable: true });
+            return doc;
+        }
+        var __dom_implementation__ = {
+            createHTMLDocument: function (title) {
+                var handle = __rust_create_html_document__(title === undefined ? '' : String(title));
+                return __wrap_parsed_document__(handle);
+            },
+            createDocument: function (namespace, qualifiedName) {
+                var name = String(qualifiedName || 'html').toLowerCase();
+                var handle = __rust_create_html_document__('');
+                var doc = __wrap_parsed_document__(handle);
+                if (name !== 'html' && doc.documentElement) {
+                    var root = doc.documentElement;
+                    var child = doc.createElement(name);
+                    root.replaceChildren(child);
+                }
+                return doc;
+            },
+            hasFeature: function () { return false; }
+        };
+        Object.defineProperty(DocumentProto, 'implementation', {
+            get: function () { return __dom_implementation__; },
+            configurable: true
+        });
 
         function structuredClone(value) {
             var seen = new Map();
@@ -3536,6 +3715,33 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_create_html_document__", {
+        let registry = registry.clone();
+        move |title: String| -> f64 {
+            let escaped = title
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let markup = format!(
+                "<!doctype html><html><head><title>{escaped}</title></head><body></body></html>"
+            );
+            let Ok(parsed) = crate::dom::parse_html(&markup) else {
+                return -1.0;
+            };
+            let mut document = registry.document.borrow_mut();
+            let Ok(fragment) = document.create_document_fragment() else {
+                return -1.0;
+            };
+            if let Some(html_element) = parsed.document_element() {
+                if let Ok(imported) = document.import_node(&parsed, html_element, true) {
+                    let _ = document.append_child(fragment, imported);
+                }
+            }
+            drop(document);
+            registry.handle_for(fragment) as f64
+        }
+    });
+
     native!("__rust_query_selector__", {
         let registry = registry.clone();
         move |handle: f64, selector: String| -> f64 {
@@ -3628,6 +3834,46 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
                 Err(_) => -1.0,
             }
         }
+    });
+
+    fn document_scope(registry: &HandleRegistry, handle: f64) -> NodeId {
+        registry
+            .node_for(handle as usize)
+            .unwrap_or_else(|| registry.document.borrow().root())
+    }
+
+    fn find_or_create_tag_in(registry: &HandleRegistry, handle: f64, tag: &str) -> f64 {
+        let root = document_scope(registry, handle);
+        let existing = find_by_tag(&registry.document.borrow(), root, tag);
+        if let Some(found) = existing {
+            return registry.handle_for(found) as f64;
+        }
+        let created = registry.document.borrow_mut().create_element(tag);
+        match created {
+            Ok(element_id) => {
+                let _ = registry
+                    .document
+                    .borrow_mut()
+                    .append_child(root, element_id);
+                registry.handle_for(element_id) as f64
+            }
+            Err(_) => -1.0,
+        }
+    }
+
+    native!("__rust_body_in__", {
+        let registry = registry.clone();
+        move |handle: f64| -> f64 { find_or_create_tag_in(&registry, handle, "body") }
+    });
+
+    native!("__rust_head_in__", {
+        let registry = registry.clone();
+        move |handle: f64| -> f64 { find_or_create_tag_in(&registry, handle, "head") }
+    });
+
+    native!("__rust_document_element_in__", {
+        let registry = registry.clone();
+        move |handle: f64| -> f64 { find_or_create_tag_in(&registry, handle, "html") }
     });
 
     native!("__rust_attach_shadow__", {
@@ -4530,6 +4776,47 @@ mod tests {
             .expect("host");
         let shadow = document.shadow_root_for_host(host).expect("shadow root");
         assert_eq!(document.adopted_styles(shadow), Some("p { color: blue; }"));
+    }
+
+    #[test]
+    fn js_implementation_create_html_document_and_domparser_document() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        let result: String = context.with(|ctx| {
+            install_dom_bindings_for_html(
+                &ctx,
+                "<html><head><title>Main</title></head><body><main>root</main></body></html>",
+            )
+            .expect("install");
+            ctx.eval::<String, _>(
+                r#"
+                const doc = document.implementation.createHTMLDocument('Sub & Title');
+                doc.body.innerHTML = '<p id="inner">inside</p>';
+                const parsed = new DOMParser().parseFromString(
+                    '<html><head><title>Parsed</title></head><body><p id="p">parsed body</p></body></html>',
+                    'text/html'
+                );
+                [
+                    doc.nodeType,
+                    doc.nodeName,
+                    doc.title,
+                    doc.body !== document.body,
+                    doc.documentElement.tagName,
+                    doc.getElementById('inner').textContent,
+                    parsed.title,
+                    parsed.body.textContent.trim(),
+                    parsed.querySelector('#p').textContent,
+                    document.getElementById('inner'),
+                    document.body.textContent.trim()
+                ].join('|');
+                "#,
+            )
+            .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)))
+        });
+        assert_eq!(
+            result,
+            "9|#document|Sub & Title|true|HTML|inside|Parsed|parsed body|parsed body||root"
+        );
     }
 
     #[test]

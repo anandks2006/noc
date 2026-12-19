@@ -1,6 +1,16 @@
 # NOC Spike - Progress Log
 
-## Status: Session 69 - native engine-level ad/tracker blocking (2026-12-20)
+## Status: Session 70 - native policy on all fetch paths, OS trust store, form validation/FormData, security tests (2026-12-20)
+
+---
+
+## Session 70 - 2026-12-20
+
+- **Security policy in Rust on every path:** new `src/security.rs` centralizes `NOC_ALLOWED_ORIGINS` / `NOC_BLOCK_PRIVATE_NETWORK` checks and applies them to document navigation, scripts/modules/stylesheets (`http_get_text_cached`), CSS `@import`, worker loads/fetches, WebSockets, and every HTTP redirect hop (custom reqwest redirect policy combined with tracker blocking). JS fetch/WebSocket shims retain equivalent checks as defense in depth.
+- **OS certificate store:** reqwest and tokio-tungstenite now enable `rustls-tls-native-roots` alongside bundled webpki roots, so rustls honors the Windows/Linux/macOS trust store (TLS-intercepting proxies) without OpenSSL; direct `rustls-native-certs` audit test verifies trust anchors load.
+- **Text-mode DOM/forms:** `document.implementation.createHTMLDocument` + `document.implementation.createDocument`, handle-aware `DOMParser` subdocument `body`/`head`/`documentElement`/`getElementById`; constraint validation (`validity`, `willValidate`, `validationMessage`, `setCustomValidity`, `checkValidity`, `reportValidity`, form-level validation) gated into interactive submit; `formaction`/`formmethod`/`formenctype`/`formnovalidate`, image submit coordinates, external `form=` controls, disabled fieldsets; `FormData` + multipart fetch encoding + `DataTransfer`/`input.files` basics; unhandled promise rejections now dispatch `PromiseRejectionEvent`/`unhandledrejection` to page listeners.
+- **Verification:** 112 lib + 27 bin + 130 integration + 7 worker passed on Windows; clippy `-D warnings` and fmt clean; new tests cover security policy pure cases, OS trust store loading, subdocuments, form validation/overrides, FormData multipart fetch, and unhandledrejection dispatch.
+- **Still open:** default-on AppContainer/ACL policy, Linux namespaces, broad API/CSS/layout/site coverage, TUI file-picker uploads/download manager, iframes/media/WebGL; anti-bot/CAPTCHA/TLS-fingerprint evasion remains intentionally out of scope.
 
 ---
 

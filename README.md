@@ -289,8 +289,14 @@ progress.md / handover.md  session log and engineering handover
 This is an experimental spike, not a production browser. Pages run in a
 separate worker process with length-prefixed IPC, a scrubbed environment,
 Windows Job Object limits (including no child processes), and Linux rlimits +
-seccomp. That contains crashes and common escapes, but there is still **no
-AppContainer, user/mount namespace, or Landlock path sandbox**: treat the
-worker boundary as strong crash containment plus a partial OS policy layer,
-not a complete sandbox. No license has been chosen yet — add one before
-distributing.
+seccomp. Linux workers also get a best-effort Landlock write restriction
+(profile/temp paths; `NOC_LANDLOCK=0` disables), and Windows can opt into an
+AppContainer worker launcher with `NOC_APPCONTAINER=1` (loopback/profile ACL
+policy is host-dependent, so it is not default-on). Network requests use
+rustls with OS trust-store anchors plus bundled webpki roots, and native
+ad/tracker blocking plus optional `NOC_ALLOWED_ORIGINS` /
+`NOC_BLOCK_PRIVATE_NETWORK` policy are enforced inside the Rust network paths.
+This is still not a complete OS sandbox: Linux user/mount namespaces are not
+implemented, Linux reads remain unrestricted, and AppContainer is opt-in, so
+treat the worker boundary as strong crash containment plus a partial OS policy
+layer. No license has been chosen yet — add one before distributing.

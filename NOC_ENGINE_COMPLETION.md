@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-20 (session 69)
+Last updated: 2026-12-20 (session 70)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -52,19 +52,49 @@ reloading the page.
 | DOM | 84% | Partial | Data-only Rust-backed nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, target-first composedPath with closed-shadow filtering, custom elements, Shadow DOM slots/assignedNodes/assignedElements/getRootNode(composed)/slotchange scheduling, event retargeting, strict shadow CSS scoping with `<style>`/adopted stylesheets, `CSSStyleSheet`/`replaceSync`/`insertRule`/`deleteRule`, `:host`/`::part` matching, live form-control value/checked state synced to Rust. Some IDL attributes and live-collection semantics remain. |
 | Rust DOM core | 93% | Partial | Sole live DOM engine (mock removed): arena/generational ids, tree ops, attributes, text, clone/import/adopt, revision, limits, html5ever conversion, handle-based bindings (events, MutationObserver, custom elements, slots/shadow, HTML interfaces, TreeWalker/NodeIterator, Range/Selection, attributes/relList, template content, HTML parsing, form controls, link resource load events), live form property state, adopted stylesheet state, stable interactive control registry, and compatibility APIs used by React/Claude/ChatGPT. Some IDL/live-collection and full shadow CSS details remain. |
 | Rust CSS style engine (new) | 65% | Partial | Parser, selector engine (combinators, attribute operators, `:is/:not/:where/:has`, nth-child variants, of-type, empty/root, basic `:host`/`::part`), cascade/specificity, inheritance, custom properties with `var()` resolution, inline styles, media queries, UA defaults for hidden/script/style/head, basic color/background/font-weight/text-align/text-decoration exposure to layout, scoped shadow-root style computation (shadow styles + adopted styles only, host inheritance), and constructable stylesheets. No full property set or full CSS Grid semantics. |
-| CSS | 51% | Partial | Rust CSS engine drives `LayoutTree` and projections (display flex/inline-flex with justify-content/align-items, grid/inline-grid with px/`fr`/auto/`minmax`/`repeat`/auto-fill/auto-fit/grid-template-areas/grid-column/grid-row spans/dense flow, column/row gaps, position relative/absolute/fixed with offsets); a JS `getComputedStyle` subset remains for page compatibility. No full box-model semantics, pseudo-element painting, or dynamic `:hover`/`:focus`. |
+| CSS | 55% | Partial | Rust CSS engine drives `LayoutTree` and projections (display flex/inline-flex with justify-content/align-items, grid/inline-grid with px/`fr`/auto/`minmax`/`repeat`/auto-fill/auto-fit/grid-template-areas/grid-column/grid-row spans/dense flow, column/row gaps, position relative/absolute/fixed with offsets, `@import`, and `:hover`/`:focus`/`:focus-within`/`:active` state); a JS `getComputedStyle` subset remains for page compatibility. No full box-model semantics or pseudo-element painting. |
 | Shared layout engine | 80% | Partial | Rust layout tree with block/inline flow, flex row/column (+reverse/gap/justify/align), grid tracks (px/`fr`/auto/`minmax`/`repeat`/auto-fill/auto-fit) with areas/row+column spans/dense flow/gaps, relative/absolute/fixed offsets, visibility and hidden handling, box model/geometry, invalidation, semantic text projection with control placeholders/markers, live form values, shadow/slot flattened children, terminal-cell Visual painting, and Rust Reader extraction over the shared Rust DOM/CSS. No full positioning/fragmentation or pixel painting. |
 | E-ink export helper | 45% | Partial | `src/eink.rs` provides deterministic word wrap and `render_eink_article` plain-text export for device adapters; TUI `--eink`/`e` profile renders 72 columns. No physical hardware transport/protocol. |
-| Browser state | 85% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, IndexedDB object stores with indexes/cursors/range queries/unique/autoIncrement basics, transaction snapshot/abort rollback and upgrade rollback, Cache API, dedicated classic Workers, per-page live QuickJS context cache with suspended bfcache pages (multiple live contexts retained; back resumes state without refetch), and a Service Worker subset with registration, awaited install/activate lifecycle, worker-thread Cache Storage, same-origin GET `respondWith` interception, navigationPreload state, sync registration/events, and basic clients/controller/postMessage. No explicit multi-tab UI or fully persistent SW registration across process restarts. |
-| Security | 68% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy, Linux Landlock write-restriction (profile/temp paths, Landlock ABI v1+), and opt-in Windows AppContainer page-worker launcher (`NOC_APPCONTAINER=1`) with network capabilities and inherited IPC handles. Linux namespaces and default-on AppContainer policy/ACL handling remain incomplete. |
+| Browser state | 87% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, IndexedDB object stores with indexes/cursors/range queries/unique/autoIncrement basics, transaction snapshot/abort rollback and upgrade rollback, Cache API, dedicated classic Workers, per-page live QuickJS context cache with suspended bfcache pages (multiple live contexts retained; back resumes state without refetch), and a Service Worker subset with registration, awaited install/activate lifecycle, worker-thread Cache Storage, same-origin GET `respondWith` interception, navigationPreload state, sync registration/events, basic clients/controller/postMessage, and optional profile persistence of registrations/caches. No explicit multi-tab UI; full W3C SW edge semantics remain approximate. |
+| Security | 74% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, native ad/tracker blocking (`NOC_ADBLOCK`/`NOC_BLOCKLIST_FILE`), shared Rust URL/origin/private-network policy enforced on documents, scripts/modules/stylesheets, CSS imports, worker fetches, WebSockets, and redirect hops, OS trust-store loading via rustls-native-certs plus webpki roots, Linux Landlock write-restriction (profile/temp paths, Landlock ABI v1+), and opt-in Windows AppContainer page-worker launcher (`NOC_APPCONTAINER=1`) with network capabilities and inherited IPC handles. Linux namespaces, default-on AppContainer/ACL policy, and full filesystem-read confinement remain incomplete. |
 | Resource management | 46% | Partial | Heap/time/module/request limits, worker kill, source cache, visual projection row cap, project/session limits. No cache eviction policy, idle worker eviction, downloads, media. |
-| Text mode | 88% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown, and in-place switching to Visual/Reader over the same page worker; Rust `text.rs` produces Text lines/control markers from the shared DOM/CSS/registry; JS only scans controls and supplies metadata. Live unauthenticated ChatGPT homepage and Claude login form pass ignored baselines. |
+| Text mode | 90% | Implemented subset | Wrapping, controls, forms with constraint validation and submitter overrides, `FormData`/multipart fetch, search, yank, history, mouse, Ctrl+C teardown, and in-place switching to Visual/Reader over the same page worker; Rust `text.rs` produces Text lines/control markers from the shared DOM/CSS/registry; JS only scans controls and supplies metadata. Live unauthenticated ChatGPT homepage and Claude login form pass ignored baselines; broad authenticated/site coverage remains incomplete. |
 | Visual mode | 32% | Partial | `noc visual <url>` and `v`: terminal-cell projection of the shared Rust `LayoutTree` (wide-cell-aware text, foreground/background palettes, modifiers, borders, control boxes/markers, scrolling, resize re-projection, click-marker -> shared control activation). Not a graphical/Servo or pixel renderer; no images, CSS Grid, or complex paint. |
 | Reader mode | 45% | Partial | `noc reader <url>` and `r`: deterministic Rust DOM/CSS extraction with positive/negative class/id hints, skipping sidebar/comment/ad chrome, title/byline, headings, paragraphs, lists, quotes, pre, tables, image alt; TUI search and an e-ink profile (`--eink`/`e`, 72-column monochrome-friendly wrap, `READER EINK` status). Not full Readability and no hardware e-ink transport. |
 
 These percentages are not additive and are not a release score. The engine is a
 credible terminal-first prototype with shared text/visual/reader projections,
 not a v1 graphical browser yet.
+
+## Session 70 changes (native policy everywhere, OS trust store, forms/FormData)
+
+- **Native network policy:** `src/security.rs` centralizes
+  `NOC_ALLOWED_ORIGINS` / `NOC_BLOCK_PRIVATE_NETWORK`; enforced in
+  `http_get_text_cached` (scripts/modules/stylesheets/CSS imports/worker
+  loads), document fetches, async fetch spawn, worker fetches, WebSocket
+  connects, and every HTTP redirect hop via a custom reqwest redirect policy
+  that also re-checks tracker blocking. Parent navigation policy delegates to
+  the shared module.
+- **OS certificate store:** reqwest and tokio-tungstenite enable
+  `rustls-tls-native-roots` in addition to bundled webpki roots; no OpenSSL.
+  Direct `rustls-native-certs` audit unit test verifies trust anchors load on
+  Windows; Linux CI exercises the same loader with system CAs.
+- **Subdocuments:** `document.implementation.createHTMLDocument`/
+  `createDocument` and handle-aware `DOMParser` document `body`/`head`/
+  `documentElement`/`getElementById`.
+- **Forms:** constraint validation API (`validity`, `willValidate`,
+  `validationMessage`, `setCustomValidity`, `checkValidity`, `reportValidity`,
+  form-level checks, invalid events), submitter overrides
+  (`formaction`/`formmethod`/`formenctype`/`formnovalidate`), image-submit
+  coordinates, external `form=` controls, disabled-fieldset exclusion, and
+  default submitter on Enter.
+- **FormData/File basics:** `FormData` constructor/methods/iterators,
+  multipart fetch body encoding with boundaries/filenames, minimal
+  `DataTransfer`, and `input.files` FileList surface.
+- **Promise rejections:** unhandled rejections now dispatch cancelable
+  `PromiseRejectionEvent('unhandledrejection')` on `window` with fallback log.
+- **Verification:** 112 lib + 27 bin + 130 integration + 7 worker passed on
+  Windows; clippy/fmt clean.
 
 ## Session 41 changes (browser compatibility and real-site errors)
 

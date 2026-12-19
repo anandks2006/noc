@@ -88,6 +88,18 @@ globalThis.dispatchEvent = __dispatch_window_event__;
 function __fire_window_event__(type) {
     try { __dispatch_window_event__(new Event(type, { bubbles: false })); } catch (e) {}
 }
+globalThis.__noc_dispatch_unhandled_rejection__ = function (promise, reason) {
+    var listened = false;
+    try {
+        listened = typeof window.onunhandledrejection === 'function'
+            || __window_listener_list__('unhandledrejection').length > 0;
+        var event = new PromiseRejectionEvent('unhandledrejection', {
+            promise: promise, reason: reason, cancelable: true
+        });
+        __dispatch_window_event__(event);
+    } catch (e) {}
+    return listened;
+};
 
 // ── URL / URLSearchParams ──────────────────────────────────────────────────
 function __usp_decode__(s) {
@@ -241,6 +253,146 @@ URLSearchParams.prototype.toString = function () {
     }
     return out.join('&');
 };
+
+function FormData(form) {
+    if (!(this instanceof FormData)) return new FormData(form);
+    this._entries = [];
+    if (!form || form.nodeType !== 1) return;
+    var controls = form.elements || [];
+    for (var i = 0; i < controls.length; i++) {
+        var el = controls[i];
+        if (!el || !el.name || el.disabled) continue;
+        var tag = String(el.tagName || '').toLowerCase();
+        var type = String(el.type || '').toLowerCase();
+        if (tag === 'button' || tag === 'fieldset' || tag === 'output') continue;
+        if (tag === 'input' && (type === 'submit' || type === 'image' || type === 'reset' || type === 'button')) continue;
+        if ((type === 'checkbox' || type === 'radio') && !el.checked) continue;
+        if (tag === 'select') {
+            var opts = el.options || [];
+            for (var oi = 0; oi < opts.length; oi++) {
+                if (opts[oi].selected) this.append(el.name, opts[oi].value);
+            }
+            continue;
+        }
+        if (tag === 'input' && type === 'file') {
+            var files = el.files || [];
+            for (var fi = 0; fi < files.length; fi++) this.append(el.name, files[fi]);
+            continue;
+        }
+        this.append(el.name, el.value === undefined || el.value === null ? '' : String(el.value));
+    }
+}
+FormData.prototype.append = function (name, value, filename) {
+    var v = value;
+    if (typeof Blob !== 'undefined' && value instanceof Blob) {
+        if (filename !== undefined) {
+            if (typeof File === 'function') v = new File([value], String(filename), { type: value.type });
+        } else if (typeof File === 'function' && !(value instanceof File)) {
+            v = new File([value], 'blob', { type: value.type });
+        }
+    } else {
+        v = String(value);
+    }
+    this._entries.push([String(name), v]);
+};
+FormData.prototype.delete = function (name) {
+    name = String(name);
+    this._entries = this._entries.filter(function (entry) { return entry[0] !== name; });
+};
+FormData.prototype.get = function (name) {
+    name = String(name);
+    for (var i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === name) return this._entries[i][1];
+    }
+    return null;
+};
+FormData.prototype.getAll = function (name) {
+    name = String(name);
+    var out = [];
+    for (var i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === name) out.push(this._entries[i][1]);
+    }
+    return out;
+};
+FormData.prototype.has = function (name) {
+    name = String(name);
+    for (var i = 0; i < this._entries.length; i++) {
+        if (this._entries[i][0] === name) return true;
+    }
+    return false;
+};
+FormData.prototype.set = function (name, value, filename) {
+    name = String(name);
+    this.delete(name);
+    this.append(name, value, filename);
+};
+FormData.prototype.forEach = function (callback, thisArg) {
+    for (var i = 0; i < this._entries.length; i++) {
+        callback.call(thisArg, this._entries[i][1], this._entries[i][0], this);
+    }
+};
+FormData.prototype.entries = function () {
+    var pairs = [];
+    for (var i = 0; i < this._entries.length; i++) {
+        pairs.push([this._entries[i][0], this._entries[i][1]]);
+    }
+    return pairs[Symbol.iterator]();
+};
+FormData.prototype.keys = function () {
+    var keys = [];
+    for (var i = 0; i < this._entries.length; i++) keys.push(this._entries[i][0]);
+    return keys[Symbol.iterator]();
+};
+FormData.prototype.values = function () {
+    var values = [];
+    for (var i = 0; i < this._entries.length; i++) values.push(this._entries[i][1]);
+    return values[Symbol.iterator]();
+};
+if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+    FormData.prototype[Symbol.iterator] = FormData.prototype.entries;
+}
+globalThis.FormData = FormData;
+
+function DataTransfer() {
+    if (!(this instanceof DataTransfer)) return new DataTransfer();
+    var files = [];
+    var items = {
+        add: function (file) { files.push(file); return file; },
+        clear: function () { files.length = 0; },
+        remove: function (index) { files.splice(Number(index) || 0, 1); },
+        get length() { return files.length; }
+    };
+    this.items = items;
+    for (var i = 0; i < 64; i++) {
+        (function (index) {
+            Object.defineProperty(items, index, {
+                get: function () {
+                    var f = files[index];
+                    return f ? {
+                        kind: 'file', type: f.type || '',
+                        getAsFile: function () { return f; }
+                    } : undefined;
+                },
+                configurable: true
+            });
+        })(i);
+    }
+    Object.defineProperty(this, 'files', {
+        get: function () {
+            var list = files.slice();
+            list.item = function (index) { return this[index] || null; };
+            list.namedItem = function (name) {
+                for (var j = 0; j < this.length; j++) {
+                    if (this[j] && this[j].name === String(name)) return this[j];
+                }
+                return null;
+            };
+            return list;
+        },
+        configurable: true
+    });
+}
+globalThis.DataTransfer = DataTransfer;
 
 function URL(input, base) {
     if (!(this instanceof URL)) return new URL(input, base);

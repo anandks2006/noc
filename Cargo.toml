@@ -19,8 +19,13 @@ path = "src/bin/noc.rs"
 # QuickJS-NG bindings (latest)
 rquickjs = { version = "0.15", features = ["full"] }
 
-# HTTP client, rustls only — no OpenSSL
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "stream", "cookies"] }
+# HTTP client, rustls only — no OpenSSL. Load the OS trust store (so
+# TLS-intercepting corporate proxy roots work) plus the bundled Mozilla roots.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots", "blocking", "stream", "cookies"] }
+
+# Direct OS trust-store access (also used by reqwest/tokio-tungstenite via
+# their native-root features) so the audit test can verify the store loads.
+rustls-native-certs = "0.8"
 
 # Response body decompression (reqwest is built without its compression
 # features so blocking and streaming paths stay lightweight; text/script loads
@@ -28,8 +33,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 flate2 = "1"
 brotli = "9"
 
-# WebSocket client (same rustls/webpki trust roots as reqwest)
-tokio-tungstenite = { version = "0.26", features = ["connect", "rustls-tls-webpki-roots"] }
+# WebSocket client (same rustls OS + webpki trust roots as reqwest)
+tokio-tungstenite = { version = "0.26", features = ["connect", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 
 # HTML5 parser + DOM tree

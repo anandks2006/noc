@@ -2433,6 +2433,23 @@ fn test_page_module_failure_is_observable_in_page_code() {
 }
 
 #[test]
+fn test_unhandled_rejection_dispatches_window_event_to_page() {
+    let html = r#"<html><body><div id="out">pending</div><script>
+      window.addEventListener('unhandledrejection', function (e) {
+        document.getElementById('out').textContent =
+          'caught:' + (e.reason && e.reason.message ? e.reason.message : String(e.reason));
+        e.preventDefault();
+      });
+      setTimeout(function () { Promise.reject(new Error('late-boom')); }, 0);
+    </script></body></html>"#;
+    let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
+    assert!(
+        output.contains("caught:late-boom"),
+        "expected unhandledrejection listener to run, got: {output}"
+    );
+}
+
+#[test]
 fn test_unhandled_rejection_is_counted_and_logged() {
     let rt = Runtime::new().expect("runtime");
     let count = noc_spike::install_rejection_tracker(&rt);
@@ -2982,6 +2999,83 @@ fn test_fetch_post_headers_body_and_response_headers() {
     let output =
         noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("pipeline failed");
     assert_eq!(output, "true|true|true|201|yes");
+}
+
+#[test]
+fn test_formdata_population_and_fetch_multipart_encoding() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind formdata server");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let html = r#"<!DOCTYPE html><html><body><script>
+      var form = document.createElement('form');
+      form.innerHTML = '<input name="title" value="Hello">'
+        + '<select name="s"><option value="a">A</option>'
+        + '<option value="b" selected>B</option></select>';
+      var fd = new FormData(form);
+      fd.set('title', 'Changed');
+      var api = [fd.get('title'), fd.get('s'), fd.has('title'), fd.getAll('title').length].join(',');
+      fetch('/api', { method: 'POST', body: fd }).then(function (r) {
+        return r.text();
+      }).then(function (text) {
+        document.body.innerText = api + '|' + text;
+      });
+    </script></body></html>"#;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break 0;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            if headers.starts_with("GET /page.html") {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(response.as_bytes());
+                continue;
+            }
+            let lower = headers.to_lowercase();
+            let length = lower
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len().saturating_sub(header_end) < length {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = String::from_utf8_lossy(&buf[header_end..]);
+            let ok = lower.contains("content-type: multipart/form-data; boundary=")
+                && body.contains("name=\"title\"\r\n\r\nChanged")
+                && body.contains("name=\"s\"\r\n\r\nb");
+            let reply = if ok { "ok" } else { "bad" };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let output =
+        noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("pipeline failed");
+    assert_eq!(output, "Changed,b,true,1|ok");
 }
 
 #[test]

@@ -4,7 +4,7 @@ This file records behaviour that is deliberately incomplete or skipped. It is
 not a bug list for upstream sites; it is the list of things this browser spike
 knows it does not do yet, so they are not quietly lost.
 
-Last updated: 2026-11-30 (session 38).
+Last updated: 2026-12-20 (session 70).
 
 ## MutationObserver
 
@@ -33,14 +33,14 @@ Tracked gaps:
 | ID | Gap |
 |---|---|
 | IX-3 | ~~`contenteditable` and double-click-to-edit are not implemented~~ **Fixed:** contenteditable text is focusable/editable, labels are registered, and mouse double-click (or `e`) dispatches `dblclick` |
-| IX-4 | ~~Form POST is constructed and reported but not sent~~ **Fixed:** POST is sent natively with `application/x-www-form-urlencoded`, `multipart/form-data`, or `text/plain`; redirects and HTTP error bodies are rendered. Remaining: file/image-submit/multi-part file fields |
+| IX-4 | ~~Form POST is constructed and reported but not sent~~ **Fixed:** POST is sent natively with `application/x-www-form-urlencoded`, `multipart/form-data`, or `text/plain`; redirects and HTTP error bodies are rendered; constraint validation, submitter overrides, image-submit coordinates, and external `form=` controls work. Remaining: TUI file-picker selection (file fields are skipped by interactive submit, though `FormData`/File objects encode programmatically) |
 | IX-5 | ~~Hash links (`#/active`, `#/completed`) are ignored~~ **Fixed:** same-document hash navigation updates URL/history, fires `hashchange`/`popstate`, and does not reload. `history.pushState`/`replaceState`/`go`/`back`/`forward` and `[/]` in-page history work |
 | IX-6 | Select controls cycle options with Enter/Space; there is no native dropdown |
 | IX-7 | Link/back navigation now suspends/resumes live per-page QuickJS contexts (same worker session); explicit multi-tab UI and cross-process bfcache are not implemented |
-| IX-8 | Form serialization covers urlencoded, multipart, and text/plain enctypes. Still missing: file inputs, image submit coordinates, and full submitter/formaction overrides |
+| IX-8 | Form serialization covers urlencoded, multipart, and text/plain enctypes, submitter `formaction`/`formmethod`/`formenctype`/`formnovalidate`, image `.x`/`.y` coordinates, external `form=` controls, and disabled fieldsets. Still missing: TUI file-picker file uploads and multipart file parts from interactive form submission |
 | IX-9 | Focus is keyboard-only; there is no mouse/terminal pointer hit-testing |
 | IX-10 | Interactive initial settle is capped at 2 s and each post-command pump at 30 ms; timers more than 100 ms away on load (30 ms after commands) stay pending (a responsiveness bound, not a separate engine) |
-| IX-11 | `b` back repaints a bounded in-memory page cache and then refetches/re-executes the page. External module/script **sources** are reused from the bounded in-memory `ModuleSourceCache` (`NOC_MODULE_CACHE_MB`, default 64), and cacheable text responses use the on-disk HTTP cache with validators, but there is no bfcache or forward history, so a heavy page can still take seconds to re-execute |
+| IX-11 | Back/forward navigation uses a live per-page context cache (suspends/resumes QuickJS/DOM/timers without refetch) for pages in the same worker session; cross-process bfcache and explicit multi-tab history UI are not implemented. `b` also keeps a bounded in-memory page cache for oversized/reloaded pages |
 | IX-12 | `UiEvent::Preview` paints static text before slow modules settle; preview elements are not interactive and activation/focus/back keys are ignored until the final `Loaded` snapshot |
 | IX-13 | The Back cache holds at most 6 entries / 4 MiB each / 12 MiB total; larger pages show the normal loading screen on Back instead of being cached |
 | IX-14 | Background re-render is coalesced to 80 ms and triggers only on `__dom_version__` changes (tree/attribute/`.style` writes). Layout/paint-only changes and mutations that never touch the mock DOM are not detected. After `Loaded`, updates are sent as ordered line `TextPatch`es plus element lists only when they changed; a full text scan still computes each diff, and patches are JSON over IPC. Element indices are positional, so a re-render that reorders controls can shift what a focused control refers to |
@@ -119,7 +119,7 @@ Still missing:
 | ID | Gap |
 |---|---|
 | ISO-1 | One worker per page, no tab model yet; idle worker memory is not evicted |
-| ISO-2 | No OS sandbox beyond a Job Object/rlimits (no AppContainer, seccomp, or filesystem namespace) |
+| ISO-2 | Confinement is layered but not a complete sandbox: Windows Job Object (opt-in AppContainer via `NOC_APPCONTAINER=1`), Unix rlimits/seccomp/no_new_privs, Linux Landlock write-restriction to profile/temp. Linux namespaces and default-on AppContainer/ACL handling remain absent |
 | ISO-3 | IPC is JSON frames; after `Loaded`, text updates are line patches, but element lists and full snapshots are still copied whole and there is no binary protocol |
 | CO-1 | `SameSite` context is not modelled for cross-site subresource requests; CORS is not enforced |
 | CO-2 | `HttpOnly` is hidden from `document.cookie`; persistent cookies are restored from `NOC_PROFILE_DIR/cookies.json`, but there is only one profile and no per-profile isolation |
@@ -170,10 +170,10 @@ Still missing:
 |---|---|
 | NET-1 | ~~CORS is checked only on the final response~~ **Fixed:** fetch follows redirects in JS and checks CORS/credentials/method rules per hop. Intermediate cross-origin redirects no longer skip validation |
 | NET-2 | SameSite context is approximate: cross-origin subresources omit Strict/Lax cookies, but same-site/cross-origin subdomains and top-level cross-site navigation are not distinguished |
-| DOM-1 | `customElements.define`/constructor/connected/attributeChanged lifecycle is implemented for elements created after definition and upgraded in place for existing trees. Constructor fields are not retroactively initialized for already-parsed elements |
-| DOM-2 | `Worker` is not implemented; bundles that construct workers will log an error |
+| DOM-1 | `customElements.define`/constructor/connected/attributeChanged lifecycle is implemented for elements created after definition and upgraded in place for existing trees. Constructor fields are not retroactively initialized for already-parsed elements. `document.implementation.createHTMLDocument`/`createDocument` and handle-aware `DOMParser` subdocuments are implemented |
+| DOM-2 | Classic dedicated `Worker` is implemented (JSON postMessage, separate QuickJS thread, fetch/timers, terminate). Module workers, SharedWorker, transferables/structured-clone breadth, nested workers, and Blob URLs remain limited |
 | DOM-3 | ~~`WebSocket` is not implemented~~ **Fixed:** `WebSocket` supports ws/wss, text/binary messages, ping/pong, close/error events, and policy/private-network checks |
-| DOM-4 | CSS now supports `:not`/`:is`/`:where`, `~`, attribute operators, `:empty`, of-type variants, and nth-last variants. Still missing full cascade/importance, media queries, pseudo-elements, and `:hover`/`:focus` state |
+| DOM-4 | CSS supports `:not`/`:is`/`:where`/`:has`, `~`, attribute operators, `:empty`, of-type/nth-last variants, and `:focus`/`:focus-visible`/`:focus-within`/`:hover`/`:active`. Still missing full cascade/origin/importance fidelity, full media-query evaluation, and pseudo-element (`::before`/`::after`) painting |
 
 ## Isolation and policy hardening (session 38)
 
@@ -185,20 +185,31 @@ Security posture, stated precisely:
 - **Secrets:** the worker environment is cleared except OS essentials, proxy
   settings, and `NOC_*` configuration.
 - **Windows:** Job Object memory/job limits, `ACTIVE_PROCESS=1` (pages cannot
-  spawn processes), die-on-unhandled-exception, and clipboard/desktop/UI
-  restrictions. **No AppContainer/restricted token yet.**
-- **Linux:** rlimits, no core dumps, non-dumpable, `no_new_privs`, and a
-  seccomp denylist blocking process creation, mount/namespace changes, ptrace,
-  kernel modules/keyrings, and similar escape syscalls. **No namespaces or
-  Landlock path confinement yet.**
-- **Network policy:** HTTP(S)-only fetch; file navigation only from file
-  documents; optional `NOC_ALLOWED_ORIGINS` and
-  `NOC_BLOCK_PRIVATE_NETWORK=1`; CORS per redirect hop; SameSite
-  Strict/Lax suppression for cross-site subresources.
+  spawn processes; helper mode allows helper + worker), die-on-unhandled-exception,
+  clipboard/desktop/UI restrictions, and an opt-in AppContainer worker launcher
+  (`NOC_APPCONTAINER=1`) with internet/private-network capabilities and inherited
+  IPC handles. AppContainer remains opt-in because loopback/profile ACL policy is
+  host-dependent; it is not yet default-on.
+- **Linux:** rlimits, no core dumps, non-dumpable, `no_new_privs`, a seccomp
+  denylist blocking process creation, mount/namespace changes, ptrace, kernel
+  modules/keyrings, and similar escape syscalls, plus best-effort Landlock write
+  restriction to profile/temp paths (ABI v1+, `NOC_LANDLOCK=0` disables).
+  Linux user/mount namespaces are not implemented; reads remain allowed so
+  TLS/system libraries and `file://` keep working.
+- **Network policy:** HTTP(S)/WS(S)-only network requests; file navigation only
+  from file documents; optional `NOC_ALLOWED_ORIGINS` and
+  `NOC_BLOCK_PRIVATE_NETWORK=1` enforced in Rust across documents, scripts,
+  modules, stylesheets, CSS `@import`, worker loads/fetches, WebSockets, and
+  every redirect hop (JS fetch/WebSocket shims double-check); native ad/tracker
+  blocking via `NOC_ADBLOCK`/`NOC_BLOCKLIST_FILE`; CORS per redirect hop;
+  SameSite Strict/Lax suppression for cross-site subresources. TLS uses rustls
+  with OS trust-store anchors (`rustls-native-certs`) plus bundled webpki roots.
 - **Unchanged limitation:** this is not yet a complete OS sandbox. A
   memory-safety bug in a host bridge or in QuickJS is contained to the worker
-  process, but the worker still runs with the user's network identity and
-  filesystem read access outside a path sandbox.
+  process, but the worker still runs with the user's network identity; Linux
+  workers retain filesystem read access, Windows AppContainer is opt-in, and
+  `NOC_ALLOWED_ORIGINS`/`NOC_BLOCK_PRIVATE_NETWORK` are opt-in policy knobs
+  rather than default-deny private-network isolation.
 
 ## Performance profile: ChatGPT (session 36)
 
@@ -327,30 +338,34 @@ round.
 |---|---|---|
 | JS-1 | Original `not a function` was `URLSearchParams.delete` (fixed). After the session-storage/cookie/TLA fixes, ChatGPT reaches `page unresponsive` inside the inline app module at a 10 s script budget; with the budget disabled it remains Loading beyond 25 s with no fetch traffic. The remaining wall is app execution/state/performance, not leaf API stubs | chatgpt.com |
 | API-1 | `r.append` was most likely `URLSearchParams.append`; the full collection is now implemented. Not re-probed on hoppscotch after the fix | hoppscotch.io |
-| CSS-1 | `CSS` / `CSSStyleSheet` / `adoptedStyleSheets` are not implemented | vaadin.com: `ReferenceError: CSS is not defined` in `vaadin-button.js` |
-| DOM-1 | `document.createHTMLDocument` is not implemented | youtube.com `webcomponents-sd.js`: `cannot read property 'createHTMLDocument' of undefined` |
+| CSS-1 | ~~`CSS` / `CSSStyleSheet` / `adoptedStyleSheets` are not implemented~~ **Fixed:** constructable stylesheets and adopted stylesheet state are implemented (shadow/style tests) |
+| DOM-1 | ~~`document.createHTMLDocument` is not implemented~~ **Fixed:** `document.implementation.createHTMLDocument`/`createDocument` and handle-aware subdocuments are implemented |
 | PERF-3 | `performance.timing` is a static zero-valued Navigation Timing object, not real navigation data; `getEntriesByType('navigation')` / `PerformanceNavigationTiming` are not implemented | accepted for YouTube's telemetry-only `responseStart` read; real navigation metrics would need actual data |
-| CANVAS-1 | `HTMLCanvasElement.getContext` is not implemented | youtube.com |
+| CANVAS-1 | ~~`HTMLCanvasElement.getContext` is not implemented~~ **Partial:** 2D context is a compatibility stub (drawing no-ops, gradients, measureText, ImageData, toDataURL, toBlob); no real raster/WebGL backend | youtube.com |
 | NET-WS | `WebSocket` was implemented in session 38; the old tradingview probe result is stale |
 
 ## Structural gaps (not leaf stubs)
 
 These remain deliberately unbuilt because they are subsystems, not small fixes:
 
-1. **Full Shadow DOM** — basic `attachShadow`/`ShadowRoot`/`getRootNode`/
-   `assignedNodes`, open/closed roots, and custom-element lifecycle exist, but
-   full slot eventing, closed-root traversal policy, shadow-aware
-   selectors/styles, and constructable stylesheets are still missing.
-2. **Canvas** — `HTMLCanvasElement.getContext` and real 2D/WebGL rendering.
-3. **Workers** — `Worker`, `SharedWorker`, module workers, message ports,
-   structured clone, and worker lifecycle.
-4. **Browser session persistence** — cookies/storage survive navigations but
-   not process restarts; there is no profile/disk lifecycle or offline cache.
+1. **Full Shadow DOM** — `attachShadow`/`ShadowRoot`/`getRootNode`/
+   `assignedNodes`, open/closed roots, slotchange, retargeting, scoped
+   shadow CSS, and constructable stylesheets exist; edge slot/scoping details
+   remain incomplete.
+2. **Canvas/media backends** — `HTMLCanvasElement.getContext` 2D, dialog,
+   fullscreen, and media APIs are compatibility stubs; no real raster/WebGL
+   renderer or audio/video playback backend.
+3. **Workers** — classic dedicated `Worker` exists with JSON postMessage and
+   basic fetch/timers; `SharedWorker`, module workers, transferables/structured
+   clone breadth, and Worker/Service Worker edge semantics remain incomplete.
+4. **Browser session persistence** — cookies, `localStorage`, HTTP cache,
+   IndexedDB/Cache/SW registrations persist with `NOC_PROFILE_DIR`; downloads
+   manager, multi-tab UI, and full history/session serialization are absent.
 5. **Host/desktop bridges** — ChatGPT's `appInfo.getLocaleInfo` and similar
    app-specific native bridges are not part of the web platform and are not
    stubbed. Pages that detect a desktop shell may fail here.
-6. **Constructable stylesheets** — `CSS`, `CSSStyleSheet`, `adoptedStyleSheets`
-   (also tracked as CSS-1 above).
+6. **Iframes/media/file pickers** — iframe documents, TUI file selection,
+   download flows, and authenticated SPA/streaming coverage remain open.
 
 ## Recently cleared
 
