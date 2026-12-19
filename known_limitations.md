@@ -49,6 +49,10 @@ Tracked gaps:
 | IX-17 | CSS selector support includes type/class/id/universal/attribute, descendant/child/adjacent/general-sibling combinators, `:not/:is/:where`, structural and `of-type` pseudos, and nth-last variants. Still missing: layout properties/box model, inheritance and `!important`/origin cascade, media queries, pseudo-elements, `:hover`/`:focus` state, and `:has` |
 | IX-18 | QuickJS has a 512 MiB default heap cap (`NOC_JS_HEAP_MB`, `0` disables). Pages over the cap fail with a recoverable "page too heavy" error; a page that legitimately needs more must raise the limit. QuickJS reports allocation failure with an empty exception message, so some failures are classified by the formatted error text or ≥95% heap usage |
 | IX-19 | mimalloc is installed only in the `noc` binary; the library, `noc-spike` CLI, and test binaries use the system allocator |
+| IX-20 | Visual mode is a bounded terminal-cell projection of the shared Rust `LayoutTree` (max 240 columns × 3000 rows), not a graphical/Servo/pixel renderer. It paints text, basic colors/backgrounds/borders and control placeholders, but not images, flex/grid/positioning, complex painting, or wide-cell-accurate geometry; Visual-mode mouse/controls are read-only (switch to Text to interact) |
+| IX-21 | Reader mode uses deterministic heuristic extraction over the shared Rust DOM/CSS; it is not a full Readability implementation, has no e-ink device layer, and has not been validated across live article sites. Visual/Reader view switches reuse the same page worker/session and do not reload the page |
+| IX-22 | Async `fetch()` streaming bodies decode gzip/brotli incrementally, while deflate and multi-coding headers are buffered until EOF before decoding. Streaming chunk values remain lossy UTF-8 strings per chunk (multi-byte characters split across chunks can be replaced) |
+| IX-23 | Text mode's control-marked snapshot lines are still formatted by `INTERACTIVE_JS` over the Rust DOM/CSS rather than directly by `LayoutTree`; Visual and Reader consume the shared Rust document/CSS, but full Text convergence remains planned |
 
 ## Session 32 scope notes
 

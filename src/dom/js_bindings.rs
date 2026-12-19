@@ -1382,11 +1382,13 @@ pub fn install_dom_bindings_with_css(
                         if (__option_value__(opts[i]) === text) { selected = i; break; }
                     }
                     st.selectedIndex = selected;
+                    if (selected >= 0) __rust_set_live_value__(this.__handle__, __option_value__(opts[selected]));
                     return;
                 }
                 if (tag === 'option') { this.setAttribute('value', text); return; }
                 st.value = text;
                 st.valueDirty = true;
+                __rust_set_live_value__(this.__handle__, text);
             },
             configurable: true
         });
@@ -1412,6 +1414,7 @@ pub fn install_dom_bindings_with_css(
                 var st = __state_for__(this.__handle__);
                 st.checked = !!value;
                 st.checkedDirty = true;
+                __rust_set_live_checked__(this.__handle__, !!value);
             },
             configurable: true
         });
@@ -1455,6 +1458,7 @@ pub fn install_dom_bindings_with_css(
                 var opts = __select_options__(this);
                 if (idx < 0 || idx >= opts.length) idx = -1;
                 __state_for__(this.__handle__).selectedIndex = idx;
+                if (idx >= 0) __rust_set_live_value__(this.__handle__, __option_value__(opts[idx]));
             },
             configurable: true
         });
@@ -2977,6 +2981,26 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_set_live_value__", {
+        let registry = registry.clone();
+        move |handle: f64, value: String| {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return;
+            };
+            let _ = registry.document.borrow_mut().set_live_value(id, value);
+        }
+    });
+
+    native!("__rust_set_live_checked__", {
+        let registry = registry.clone();
+        move |handle: f64, checked: bool| {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return;
+            };
+            let _ = registry.document.borrow_mut().set_live_checked(id, checked);
+        }
+    });
+
     native!("__rust_has_attribute__", {
         let registry = registry.clone();
         move |handle: f64, name: String| -> bool {
@@ -3883,11 +3907,11 @@ mod compat_tests {
     fn js_inner_text_html_style_class_dataset_and_form_compat() {
         let runtime = Runtime::new().expect("runtime");
         let context = Context::full(&runtime).expect("context");
-        context
+        let shared = context
             .with(|ctx| {
-                install_dom_bindings_for_html(
+                let shared = install_dom_bindings_for_html(
                     &ctx,
-                    "<html><body><div id=\"out\" class=\"a b\"></div><select name=\"choice\"><option value=\"a\" selected>A</option><option value=\"b\">B</option></select><input id=\"q\" value=\"hello\"></body></html>",
+                    "<html><body><div id=\"out\" class=\"a b\"></div><select name=\"choice\"><option value=\"a\" selected>A</option><option value=\"b\">B</option></select><input id=\"q\" value=\"hello\"><input type=\"checkbox\" id=\"c\"></body></html>",
                 )
                 .expect("install");
                 let value: String = ctx
@@ -3904,6 +3928,7 @@ mod compat_tests {
                         s.selectedIndex = 1;
                         var q = document.getElementById('q');
                         q.value = 'changed';
+                        document.getElementById('c').checked = true;
                         out.innerHTML = '<b>bold</b><i>it</i>';
                         [
                             out._tag,
@@ -3928,9 +3953,29 @@ mod compat_tests {
                     value,
                     "div|true|2|<b>bold</b><i>it</i>|<div id=\"out\" class=\"a b c\" data-user-id=\"42\" style=\"display: none\"><b>bold</b><i>it</i></div>|true|42|display: none|a:true|1|b|b|changed|hello"
                 );
-                Ok::<(), rquickjs::Error>(())
+                Ok::<_, rquickjs::Error>(shared)
             })
             .expect("context");
+        let document = shared.borrow();
+        let q = document
+            .query_selector(document.root(), "#q")
+            .unwrap()
+            .expect("q");
+        assert_eq!(document.live_value(q), Some("changed"));
+        assert_eq!(
+            document.get_attribute(q, "value").unwrap().as_deref(),
+            Some("hello")
+        );
+        let select = document
+            .query_selector(document.root(), "select")
+            .unwrap()
+            .expect("select");
+        assert_eq!(document.live_value(select), Some("b"));
+        let checkbox = document
+            .query_selector(document.root(), "#c")
+            .unwrap()
+            .expect("checkbox");
+        assert_eq!(document.live_checked(checkbox), Some(true));
     }
 
     #[test]

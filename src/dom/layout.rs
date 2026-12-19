@@ -10,7 +10,7 @@
 //! and revision-based invalidation. Flexbox, Grid, advanced positioning, and
 //! fragmentation are later milestones.
 
-use super::css::{Stylesheet, compute_style};
+use super::css::{compute_style, Stylesheet};
 use super::document::Document;
 use super::node::{NodeId, NodeKind};
 
@@ -46,6 +46,11 @@ pub struct LayoutNode {
     pub display: String,
     pub visible: bool,
     pub text: Option<String>,
+    pub color: String,
+    pub background_color: String,
+    pub font_weight: String,
+    pub text_align: String,
+    pub text_decoration: String,
     pub children: Vec<LayoutNode>,
 }
 
@@ -64,6 +69,11 @@ impl LayoutNode {
             display: display.into(),
             visible: true,
             text: None,
+            color: String::new(),
+            background_color: String::new(),
+            font_weight: String::new(),
+            text_align: String::new(),
+            text_decoration: String::new(),
             children: Vec::new(),
         }
     }
@@ -78,7 +88,12 @@ pub struct LayoutTree {
 }
 
 impl LayoutTree {
-    pub fn is_valid(&self, document: &Document, stylesheet: &Stylesheet, viewport: (u32, u32)) -> bool {
+    pub fn is_valid(
+        &self,
+        document: &Document,
+        stylesheet: &Stylesheet,
+        viewport: (u32, u32),
+    ) -> bool {
         self.document_revision == document.revision()
             && self.stylesheet_revision == stylesheet.revision()
             && self.viewport == viewport
@@ -103,7 +118,13 @@ pub fn layout_document(
     stylesheet: &Stylesheet,
     viewport: (u32, u32),
 ) -> LayoutTree {
-    let root = layout_node(document, stylesheet, document.root(), viewport.0 as i32, viewport);
+    let root = layout_node(
+        document,
+        stylesheet,
+        document.root(),
+        viewport.0 as i32,
+        viewport,
+    );
     LayoutTree {
         root,
         viewport,
@@ -135,13 +156,36 @@ fn layout_node(
     node.margin = parse_edges(style.get("margin"), 0);
     node.padding = parse_edges(style.get("padding"), 0);
     node.border = parse_edges(style.get("border-width"), 0);
+    node.color = style
+        .get("color")
+        .filter(|value| !value.eq_ignore_ascii_case("initial"))
+        .unwrap_or("")
+        .to_string();
+    node.background_color = style
+        .get("background-color")
+        .or_else(|| style.get("background"))
+        .filter(|value| {
+            !value.eq_ignore_ascii_case("initial")
+                && !value.eq_ignore_ascii_case("transparent")
+                && !value.eq_ignore_ascii_case("none")
+                && !value.eq_ignore_ascii_case("inherit")
+        })
+        .unwrap_or("")
+        .to_string();
+    node.font_weight = style.get("font-weight").unwrap_or("").to_string();
+    node.text_align = style.get("text-align").unwrap_or("").to_string();
+    node.text_decoration = style.get("text-decoration").unwrap_or("").to_string();
 
     let specified_width = parse_px(style.get("width"));
     let specified_height = parse_px(style.get("height"));
     let content_width = if specified_width > 0 {
         specified_width
     } else {
-        (available_width - node.margin.horizontal() - node.border.horizontal() - node.padding.horizontal()).max(0)
+        (available_width
+            - node.margin.horizontal()
+            - node.border.horizontal()
+            - node.padding.horizontal())
+        .max(0)
     };
 
     let Ok(node_ref) = document.node(node_id) else {
@@ -198,7 +242,11 @@ fn layout_node(
             let mut inline_buffer = String::new();
             let mut block_children = Vec::new();
             for child_id in children {
-                match document.node(child_id).map(|child| child.kind().clone()).ok() {
+                match document
+                    .node(child_id)
+                    .map(|child| child.kind().clone())
+                    .ok()
+                {
                     Some(NodeKind::Text(text)) => {
                         if visible {
                             if preformatted {
@@ -224,7 +272,12 @@ fn layout_node(
                                 preformatted,
                             );
                         } else {
-                            flush_inline_buffer(&mut inline_buffer, &mut block_children, content_width, preformatted);
+                            flush_inline_buffer(
+                                &mut inline_buffer,
+                                &mut block_children,
+                                content_width,
+                                preformatted,
+                            );
                             block_children.push(layout_node(
                                 document,
                                 stylesheet,
@@ -237,7 +290,12 @@ fn layout_node(
                     _ => {}
                 }
             }
-            flush_inline_buffer(&mut inline_buffer, &mut block_children, content_width, preformatted);
+            flush_inline_buffer(
+                &mut inline_buffer,
+                &mut block_children,
+                content_width,
+                preformatted,
+            );
 
             let mut cursor_y = node.padding.top + node.border.top;
             for child in &mut block_children {
@@ -253,11 +311,18 @@ fn layout_node(
                     .max(0)
             };
             node.width = if specified_width > 0 {
-                specified_width + node.padding.horizontal() + node.border.horizontal() + node.margin.horizontal()
+                specified_width
+                    + node.padding.horizontal()
+                    + node.border.horizontal()
+                    + node.margin.horizontal()
             } else {
                 available_width
             };
-            node.height = (content_height + node.padding.vertical() + node.border.vertical() + node.margin.vertical()).max(1);
+            node.height = (content_height
+                + node.padding.vertical()
+                + node.border.vertical()
+                + node.margin.vertical())
+            .max(1);
             node.children = block_children;
             node
         }
@@ -351,6 +416,15 @@ fn collect_inline_content(
                 }
             }
             "script" | "style" | "template" | "noscript" => {}
+            "input" | "select" | "textarea" => {
+                if node_visible {
+                    if let Some(placeholder) =
+                        control_placeholder(document, node_id, &element.tag_name)
+                    {
+                        append_inline_piece(buffer, &placeholder);
+                    }
+                }
+            }
             _ => {
                 for child in node.children() {
                     collect_inline_content(
@@ -397,9 +471,7 @@ fn table_row_text(
             continue;
         }
         let style = compute_style(document, stylesheet, *child, viewport);
-        if style.get("display") == Some("none")
-            || style.get("visibility") == Some("hidden")
-        {
+        if style.get("display") == Some("none") || style.get("visibility") == Some("hidden") {
             continue;
         }
         let text = inline_text_of(document, stylesheet, *child, viewport);
@@ -408,6 +480,103 @@ fn table_row_text(
         }
     }
     cells.join(" | ")
+}
+
+/// Text projection of a form control so semantic text and visual layout show
+/// the same value the interactive Text mode exposes.
+fn control_placeholder(document: &Document, node_id: NodeId, tag: &str) -> Option<String> {
+    let attr = |name: &str| {
+        document
+            .get_attribute(node_id, name)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    match tag {
+        "input" => {
+            let input_type = attr("type").to_ascii_lowercase();
+            if input_type == "hidden" {
+                return None;
+            }
+            if input_type == "checkbox" || input_type == "radio" {
+                let checked = document
+                    .live_checked(node_id)
+                    .unwrap_or_else(|| document.has_attribute(node_id, "checked").unwrap_or(false));
+                let marker = if checked { "[x]" } else { "[ ]" };
+                let label = attr("aria-label");
+                return Some(if label.is_empty() {
+                    marker.to_string()
+                } else {
+                    format!("{marker} {label}")
+                });
+            }
+            let value = document
+                .live_value(node_id)
+                .map(str::to_string)
+                .unwrap_or_else(|| attr("value"));
+            let placeholder = attr("placeholder");
+            let shown = if !value.is_empty() {
+                value
+            } else if !placeholder.is_empty() {
+                placeholder
+            } else {
+                String::new()
+            };
+            Some(format!("[{shown}]"))
+        }
+        "textarea" => {
+            let live = document.live_value(node_id).map(str::to_string);
+            let text = document.text_content(node_id).unwrap_or_default();
+            let trimmed = text.trim();
+            let shown = if let Some(live) = live.filter(|value| !value.is_empty()) {
+                live
+            } else if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                attr("placeholder")
+            };
+            Some(format!("[{shown}]"))
+        }
+        "select" => {
+            if let Some(live) = document
+                .live_value(node_id)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(format!("[{live}]"));
+            }
+            let mut options = Vec::new();
+            for option in document
+                .query_selector_all(node_id, "option")
+                .unwrap_or_default()
+            {
+                // Live select value short-circuits above when a JS setter ran.
+                // Otherwise fall back to the selected/first option attribute.
+                if let Ok(option_node) = document.node(option) {
+                    if let NodeKind::Element(element) = option_node.kind() {
+                        if element.tag_name == "option" {
+                            let text = collapse_whitespace(
+                                &document.text_content(option).unwrap_or_default(),
+                            );
+                            if !text.is_empty() {
+                                options.push((
+                                    text,
+                                    document.has_attribute(option, "selected").unwrap_or(false),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let selected = options
+                .iter()
+                .find(|(_, selected)| *selected)
+                .or_else(|| options.first())
+                .map(|(text, _)| text.clone())
+                .unwrap_or_default();
+            Some(format!("[{selected}]"))
+        }
+        _ => None,
+    }
 }
 
 fn image_placeholder(alt: &str) -> String {
@@ -474,7 +643,14 @@ fn layout_inline_block(text: &str, available_width: i32) -> LayoutNode {
 fn parse_px(value: Option<&str>) -> i32 {
     value
         .map(str::trim)
-        .and_then(|value| value.strip_suffix("px").unwrap_or(value).trim().parse::<i32>().ok())
+        .and_then(|value| {
+            value
+                .strip_suffix("px")
+                .unwrap_or(value)
+                .trim()
+                .parse::<i32>()
+                .ok()
+        })
         .unwrap_or(0)
 }
 
@@ -686,7 +862,9 @@ mod tests {
 
     #[test]
     fn display_none_removes_node_from_layout() {
-        let document = parse_html("<div><span class=\"gone\">hidden</span><span>visible</span></div>").expect("parse");
+        let document =
+            parse_html("<div><span class=\"gone\">hidden</span><span>visible</span></div>")
+                .expect("parse");
         let stylesheet = parse_stylesheet(".gone { display: none; }");
         let tree = layout_document(&document, &stylesheet, (40, 20));
         let lines = tree.to_text_lines();
@@ -705,7 +883,9 @@ mod tests {
 
     #[test]
     fn margins_and_padding_affect_geometry() {
-        let document = parse_html("<div style=\"margin: 2px; padding: 3px; border-width: 1px\">x</div>").expect("parse");
+        let document =
+            parse_html("<div style=\"margin: 2px; padding: 3px; border-width: 1px\">x</div>")
+                .expect("parse");
         let stylesheet = Stylesheet::new();
         let tree = layout_document(&document, &stylesheet, (40, 20));
         fn walk(node: &LayoutNode) -> bool {

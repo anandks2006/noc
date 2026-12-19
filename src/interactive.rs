@@ -98,6 +98,14 @@ impl TextPatch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ViewMode {
+    #[default]
+    Text,
+    Visual,
+    Reader,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Command {
     Focus(usize),
@@ -110,6 +118,13 @@ pub enum Command {
     /// In-page history navigation (negative = back, positive = forward).
     History(i32),
     Navigate(String),
+    /// Switch the requested projection and optionally update the viewport used
+    /// by Visual mode. The live page session and DOM stay unchanged.
+    SetView {
+        mode: ViewMode,
+        width: u32,
+        height: u32,
+    },
     Quit,
 }
 
@@ -143,12 +158,20 @@ pub enum UiEvent {
         elements: Option<Vec<ElementInfo>>,
         summary: Option<String>,
     },
+    /// Reader-mode article projection extracted from the shared Rust DOM/CSS.
+    Reader {
+        article: crate::dom::ReaderArticle,
+    },
+    /// Visual-mode cell-grid projection of the shared Rust layout tree.
+    Visual {
+        projection: crate::dom::VisualProjection,
+    },
     Navigating(String),
     Error(String),
 }
 
 /// IPC protocol version. Bump whenever `Command` or `UiEvent` changes shape.
-pub const IPC_PROTOCOL_VERSION: u32 = 2;
+pub const IPC_PROTOCOL_VERSION: u32 = 3;
 /// Hard cap for one IPC frame. Prevents a compromised/buggy worker from
 /// forcing unbounded parent allocations.
 pub const IPC_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -338,6 +361,7 @@ fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<(Option<String>, Optio
         Command::Submit(i) => format!("__interactive_submit__({i})"),
         Command::History(delta) => format!("__interactive_history__({delta})"),
         Command::Navigate(_) => return Ok((None, None)),
+        Command::SetView { .. } => return Ok((None, None)),
         Command::Quit => return Ok((None, None)),
     };
     let guard = crate::ScriptBudgetGuard::arm();
@@ -390,6 +414,10 @@ struct SessionDriver<'a> {
     pending_post: Option<FormRequest>,
     last_snapshot: Option<Snapshot>,
     revision: u64,
+    page_document: Option<Rc<RefCell<crate::dom::Document>>>,
+    page_stylesheet: Option<crate::dom::Stylesheet>,
+    view_mode: ViewMode,
+    viewport: (u32, u32),
 }
 
 /// Background updates are coalesced to at most one snapshot per this window.
@@ -426,6 +454,7 @@ impl SessionDriver<'_> {
                 };
                 self.last_snapshot = Some(snapshot);
                 let _ = self.tx.send(event);
+                self.publish_projection();
                 return Ok(());
             }
         }
@@ -436,11 +465,42 @@ impl SessionDriver<'_> {
             snapshot,
             summary,
         });
+        self.publish_projection();
         Ok(())
+    }
+
+    fn publish_projection(&mut self) {
+        if self.view_mode == ViewMode::Text {
+            return;
+        }
+        let Some(document) = self.page_document.clone() else {
+            return;
+        };
+        let Some(stylesheet) = self.page_stylesheet.clone() else {
+            return;
+        };
+        let event = {
+            let document = document.borrow();
+            match self.view_mode {
+                ViewMode::Text => return,
+                ViewMode::Reader => UiEvent::Reader {
+                    article: crate::dom::extract_reader(&document, &stylesheet),
+                },
+                ViewMode::Visual => UiEvent::Visual {
+                    projection: crate::dom::project_visual(&document, &stylesheet, self.viewport),
+                },
+            }
+        };
+        let _ = self.tx.send(event);
     }
 }
 
 impl InteractiveDriver for SessionDriver<'_> {
+    fn bind_page(&mut self, document: Rc<RefCell<crate::dom::Document>>, css_text: String) {
+        self.page_document = Some(document);
+        self.page_stylesheet = Some(crate::dom::parse_stylesheet(&css_text));
+    }
+
     fn on_preview(&mut self, ctx: &Ctx<'_>) -> Result<()> {
         let snap = snapshot(ctx)?;
         let _ = self.tx.send(UiEvent::Preview {
@@ -479,6 +539,15 @@ impl InteractiveDriver for SessionDriver<'_> {
         loop {
             match self.rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(Command::Quit) => return Ok(()),
+                Ok(Command::SetView {
+                    mode,
+                    width,
+                    height,
+                }) => {
+                    self.view_mode = mode;
+                    self.viewport = (width.max(1), height.max(1));
+                    self.publish_projection();
+                }
                 Ok(Command::Navigate(url)) => {
                     *navigation.borrow_mut() = Some(url);
                     return Ok(());
@@ -585,6 +654,10 @@ pub fn run_session_bounded(start_url: String, rx: Receiver<Command>, tx: SyncSen
             pending_post: None,
             last_snapshot: None,
             revision: 0,
+            page_document: None,
+            page_stylesheet: None,
+            view_mode: ViewMode::Text,
+            viewport: (80, 24),
         };
         let outcome = crate::run_interactive_page(&html, &current, &mut driver, INTERACTIVE_JS);
         pending_post = driver.pending_post.take();

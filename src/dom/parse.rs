@@ -9,7 +9,7 @@ use html5ever::driver::parse_document;
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
-use super::document::{DomError, Document, Limits};
+use super::document::{Document, DomError, Limits};
 use super::node::NodeId;
 
 #[derive(Debug)]
@@ -82,12 +82,8 @@ fn convert_node(handle: &Handle, document: &mut Document) -> Result<NodeId, Pars
             public_id,
             system_id,
         } => Ok(document.create_document_type(name, public_id, system_id)?),
-        NodeData::Text { contents } => {
-            Ok(document.create_text(&contents.borrow().to_string())?)
-        }
-        NodeData::Comment { contents } => {
-            Ok(document.create_comment(contents)?)
-        }
+        NodeData::Text { contents } => Ok(document.create_text(&contents.borrow().to_string())?),
+        NodeData::Comment { contents } => Ok(document.create_comment(contents)?),
         NodeData::ProcessingInstruction { target, contents } => {
             Ok(document.create_comment(&format!("?{} {}", target, contents))?)
         }
@@ -154,10 +150,7 @@ mod tests {
             .find(|(_, tag)| tag == "div")
             .map(|(id, _)| *id)
             .expect("div");
-        assert_eq!(
-            doc.get_attribute(div, "id").unwrap().as_deref(),
-            Some("x")
-        );
+        assert_eq!(doc.get_attribute(div, "id").unwrap().as_deref(), Some("x"));
         assert_eq!(
             doc.get_attribute(div, "DATA-Y").unwrap().as_deref(),
             Some("z")

@@ -606,13 +606,17 @@ fn decode_http_content_encoding(
     headers: &reqwest::header::HeaderMap,
     raw: Vec<u8>,
 ) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read;
     let encoding = headers
         .get(reqwest::header::CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    decode_content_encoding(&encoding, raw)
+}
+
+fn decode_content_encoding(encoding: &str, raw: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
     if raw.is_empty() || encoding.is_empty() || encoding == "identity" {
         return Ok(raw);
     }
@@ -654,6 +658,137 @@ fn decode_http_content_encoding(
         data = decoded;
     }
     Ok(data)
+}
+
+/// Shared decoded-byte sink used by the incremental `fetch()` stream decoder.
+/// Decoders write into this buffer; the stream task drains it after each input
+/// chunk so `Response.body` yields decompressed text incrementally.
+struct DecodedSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for DecodedSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut output) = self.0.lock() {
+            output.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn take_decoded(sink: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> Vec<u8> {
+    sink.lock()
+        .map(|mut output| std::mem::take(&mut *output))
+        .unwrap_or_default()
+}
+
+/// Incremental HTTP stream decoder for async `fetch()` response bodies.
+///
+/// Gzip and brotli decode chunk by chunk; deflate and multi-coding headers are
+/// buffered until EOF and decoded with the same routine as blocking loads. The
+/// identity path returns each network chunk unchanged, preserving stream chunk
+/// boundaries for uncompressed responses.
+enum HttpStreamDecoder {
+    Identity,
+    Gzip {
+        decoder: Box<flate2::write::GzDecoder<DecodedSink>>,
+        sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    },
+    Brotli {
+        decoder: Box<brotli::DecompressorWriter<DecodedSink>>,
+        sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    },
+    Buffered {
+        encoding: String,
+        raw: Vec<u8>,
+    },
+}
+
+impl HttpStreamDecoder {
+    fn from_headers(headers: &reqwest::header::HeaderMap) -> Self {
+        let encoding = headers
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let codings: Vec<&str> = encoding
+            .split(',')
+            .map(str::trim)
+            .filter(|coding| !coding.is_empty())
+            .collect();
+        if codings.is_empty() || (codings.len() == 1 && codings[0] == "identity") {
+            return Self::Identity;
+        }
+        if codings.len() == 1 && matches!(codings[0], "gzip" | "x-gzip") {
+            let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            return Self::Gzip {
+                decoder: Box::new(flate2::write::GzDecoder::new(DecodedSink(sink.clone()))),
+                sink,
+            };
+        }
+        if codings.len() == 1 && codings[0] == "br" {
+            let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            return Self::Brotli {
+                decoder: Box::new(brotli::DecompressorWriter::new(
+                    DecodedSink(sink.clone()),
+                    4096,
+                )),
+                sink,
+            };
+        }
+        Self::Buffered {
+            encoding,
+            raw: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        use std::io::Write;
+        match self {
+            Self::Identity => Ok(data.to_vec()),
+            Self::Gzip { decoder, sink } => {
+                decoder.write_all(data)?;
+                decoder.flush()?;
+                Ok(take_decoded(sink))
+            }
+            Self::Brotli { decoder, sink } => {
+                decoder.write_all(data)?;
+                decoder.flush()?;
+                Ok(take_decoded(sink))
+            }
+            Self::Buffered { raw, .. } => {
+                raw.extend_from_slice(data);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn finish(&mut self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Identity => Ok(Vec::new()),
+            Self::Gzip { decoder, sink } => {
+                decoder
+                    .try_finish()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                Ok(take_decoded(sink))
+            }
+            Self::Brotli { decoder, sink } => {
+                decoder
+                    .close()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                Ok(take_decoded(sink))
+            }
+            Self::Buffered { encoding, raw } => {
+                let raw = std::mem::take(raw);
+                decode_content_encoding(encoding, raw).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                })
+            }
+        }
+    }
 }
 
 fn http_get_text_cached_in(
@@ -3283,6 +3418,10 @@ pub trait InteractiveDriver {
         Ok(())
     }
 
+    /// Attach the live Rust document and collected stylesheet so thin clients
+    /// can request Visual/Reader projections without reimplementing DOM/CSS.
+    fn bind_page(&mut self, _document: Rc<RefCell<crate::dom::Document>>, _css_text: String) {}
+
     fn on_ready(
         &mut self,
         ctx: &Ctx<'_>,
@@ -3861,16 +4000,41 @@ fn run_pipeline_inner_ext(
                                         let (cmd_tx, mut cmd_rx) =
                                             tokio::sync::mpsc::unbounded_channel::<usize>();
                                         let chunk_tx = tx.clone();
+                                        let mut decoder =
+                                            HttpStreamDecoder::from_headers(resp.headers());
                                         stream_handle.spawn(async move {
                                             let mut stream = resp.bytes_stream();
+                                            let mut finished = false;
                                             while let Some(read_id) = cmd_rx.recv().await {
-                                                let result = match stream.next().await {
-                                                    Some(Ok(bytes)) => Ok(Some(
-                                                        String::from_utf8_lossy(&bytes)
-                                                            .into_owned(),
-                                                    )),
-                                                    Some(Err(e)) => Err(e.to_string()),
-                                                    None => Ok(None),
+                                                let result = if finished {
+                                                    Ok(None)
+                                                } else {
+                                                    loop {
+                                                        match stream.next().await {
+                                                            Some(Ok(bytes)) => {
+                                                                match decoder.push(&bytes) {
+                                                                    Ok(decoded) if decoded.is_empty() => continue,
+                                                                    Ok(decoded) => break Ok(Some(
+                                                                        String::from_utf8_lossy(&decoded)
+                                                                            .into_owned(),
+                                                                    )),
+                                                                    Err(e) => break Err(e.to_string()),
+                                                                }
+                                                            }
+                                                            Some(Err(e)) => break Err(e.to_string()),
+                                                            None => {
+                                                                finished = true;
+                                                                match decoder.finish() {
+                                                                    Ok(decoded) if decoded.is_empty() => break Ok(None),
+                                                                    Ok(decoded) => break Ok(Some(
+                                                                        String::from_utf8_lossy(&decoded)
+                                                                            .into_owned(),
+                                                                    )),
+                                                                    Err(e) => break Err(e.to_string()),
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 };
                                                 let _ = chunk_tx.send(LoopMsg::StreamChunk {
                                                     read_id,
@@ -5569,6 +5733,7 @@ WebSocket.prototype.close = function (code, reason) {
                         Some(std::time::Duration::from_millis(30)),
                     )
                 };
+                driver.bind_page(rust_doc.clone(), css_text.clone());
                 driver.on_ready(&ctx, &navigation, &mut pump)?;
             }
             phase!("interactive ready");

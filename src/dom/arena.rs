@@ -88,14 +88,11 @@ impl<T> Arena<T> {
 
     /// Iterate live values as `(index, generation, &T)`.
     pub fn iter(&self) -> impl Iterator<Item = (u32, u32, &T)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                slot.value
-                    .as_ref()
-                    .map(|value| (index as u32, slot.generation, value))
-            })
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            slot.value
+                .as_ref()
+                .map(|value| (index as u32, slot.generation, value))
+        })
     }
 }
 

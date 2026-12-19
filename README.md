@@ -27,16 +27,25 @@ a single Rust binary with a text UI and hard, visible resource limits?
   `cell | cell`, images `[image: alt]`.
 - Live updates: background DOM mutations, class changes, and inline style
   changes trigger automatic re-renders.
+- Shared Text/Visual/Reader projections over one page-worker session:
+  `t`/`v`/`r` switch without reloading, and `noc text|visual|reader <url>`
+  starts in a chosen view. Visual is a lightweight terminal-cell projection of
+  the shared Rust layout tree (colors, backgrounds, borders, text/control
+  boxes), not a graphical/Servo renderer. Reader extracts clean article text
+  from the same Rust DOM/CSS with `/` search.
 
 ### Engine (`noc-spike` library)
 
-- `html5ever` parsing with a DOM mock covering elements, text, comments,
-  attributes, dataset, classList, fragments, and template contents.
+- `html5ever` parsing into the live Rust-authoritative DOM (`src/dom/`) with
+  elements, text, comments, attributes, dataset, classList, fragments,
+  templates, events, observers, custom elements, basic Shadow DOM, and shared
+  CSS/layout/projections.
 - Inline and external scripts, ES modules (static **and** dynamic `import()`,
   including circular graphs), `import.meta.url`, and a bounded module loader.
 - Single-threaded Tokio event loop with real `setTimeout`/`setInterval`,
   concurrent `fetch(input, init)` (method, headers, body, response headers),
-  streaming response bodies, and `AbortController`.
+  streaming response bodies with Rust-side gzip/brotli/deflate decoding, and
+  `AbortController`.
 - `Request`/`Response`/`Headers`, `URLSearchParams`, `ReadableStream`/
   `WritableStream`/`TransformStream`, and basic Shadow DOM
   (`attachShadow`/`ShadowRoot`/slots).
@@ -99,14 +108,14 @@ a single Rust binary with a text UI and hard, visible resource limits?
 - `NOC_TRACE_TIMING=1` profiles HTML parse, bootstrap, script/module fetch and
   eval, settle, module wait, load, and render phases.
 
-ChatGPT's bundles now reach **application execution** and complete `load` with
-no JavaScript errors (~11.9 s with prefetch), but the served Codex-shaped app
-still renders no visible text in this environment. It is **not functional**.
-A locale fallback for its `appInfo.getLocaleInfo()` host bridge removes the
-specific rejection; the remaining blocker is app/host state, not a budget or
-parser failure. That is progress, not parity.
+ChatGPT's unauthenticated homepage now renders a usable input in the
+interactive Text snapshot baseline, and Claude's unauthenticated root serves
+its real login form with an email input when browser navigation headers are
+sent. These are unauthenticated UI/snapshot baselines only; logged-in chat and
+streaming flows are not exercised, and external bot protection can still
+affect live loads.
 
-Google's about.google now executes all six scripts without the earlier
+Google's about.google executes all six scripts without the earlier
 `Invalid URL`, webpack publicPath, `split`, or `substring` errors, and reaches
 `DOMContentLoaded` in ~4–7 s (network-dependent).
 
@@ -148,10 +157,19 @@ cargo run --bin noc -- --demo https://todomvc.com/examples/react/dist/
 # Load, print interactive elements, type once, quit
 cargo run --bin noc -- --smoke https://example.com/
 
+# Start in a shared projection (also switch in-TUI with t / v / r)
+cargo run --bin noc -- visual https://example.com/
+cargo run --bin noc -- reader https://example.com/
+
 # One-shot text output (no TUI)
 cargo run --bin noc-spike -- https://example.com/
 cargo run --bin noc-spike -- --render https://example.com/
 ```
+
+`noc visual` is a terminal-cell projection, not a GUI window. It shows
+computed text/colors/backgrounds and simple boxes from the shared layout tree;
+switch back to Text (`t`) to use interactive controls. `noc reader` shows a
+clean article projection extracted from the same live DOM/CSS.
 
 ## Keys
 
@@ -163,8 +181,9 @@ s                          submit the focused form
 j / k / arrows             scroll
 PgUp / PgDn / Home / End   page / jump
 b                          back (cached repaint, then refresh)
-/                          find; Enter next match, Esc cancel
+/                          find; Enter/n next match, Esc cancel (Reader supports n/N)
 y                          yank visible viewport (OSC 52)
+t / v / r                  switch Text / Visual / Reader over the same live session
 Esc                        cancel jump/search or exit input mode
 q / Ctrl+C                 quit
 ```
@@ -212,10 +231,11 @@ complete, filters, in-page history, and delete.
 ## Project layout
 
 ```text
-src/lib.rs                 shared engine: fetch, parse, DOM mock, event loop,
-                           modules, resource limits
-src/dom/                   new Rust-authoritative DOM core (arena, tree ops,
-                           html5ever conversion); not yet live
+src/lib.rs                 shared engine: fetch, parse, event loop, modules,
+                           resource limits, runtime shims
+src/dom/                   live Rust-authoritative DOM/CSS/layout core
+                           (arena, tree ops, bindings, css, layout,
+                           projection.rs, reader.rs)
 src/worker.rs              dedicated classic Web Worker runtime/thread
 src/interactive.rs         live page session, snapshots, commands, driver
 src/bin/noc.rs             ratatui TUI: layout, wrapping, input, mouse, search,

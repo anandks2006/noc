@@ -70,9 +70,7 @@ impl RealSession {
                         return &self.snapshot;
                     }
                 }
-                Ok(UiEvent::Patched {
-                    text, elements, ..
-                }) => {
+                Ok(UiEvent::Patched { text, elements, .. }) => {
                     self.snapshot.text = text.apply(&self.snapshot.text);
                     if let Some(elements) = elements {
                         self.snapshot.elements = elements;
@@ -81,6 +79,7 @@ impl RealSession {
                         return &self.snapshot;
                     }
                 }
+                Ok(UiEvent::Reader { .. }) | Ok(UiEvent::Visual { .. }) => {}
                 Ok(UiEvent::Navigating(_)) => {}
                 Ok(UiEvent::Ready { .. }) => {}
                 Ok(UiEvent::Error(message)) => panic!("{what}: session error: {message}"),
@@ -89,7 +88,10 @@ impl RealSession {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    panic!("{what}: session ended; last snapshot:\n{}", self.snapshot.text);
+                    panic!(
+                        "{what}: session ended; last snapshot:\n{}",
+                        self.snapshot.text
+                    );
                 }
             }
         }
@@ -132,9 +134,7 @@ impl RealSession {
     fn add_todo(&mut self, label: &str, text: &str) {
         let input = self.by_label(label);
         self.send(Command::SetValue(input.index, text.to_string(), true));
-        self.wait_for("todo added", |snapshot| {
-            snapshot.text.contains(text)
-        });
+        self.wait_for("todo added", |snapshot| snapshot.text.contains(text));
     }
 
     fn close(mut self) {

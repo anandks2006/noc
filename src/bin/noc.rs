@@ -13,21 +13,19 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
-    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP,
-    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
-    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
-    JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
-    JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
 
 use anyhow::{Context, Result};
@@ -40,8 +38,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use noc_spike::dom::{ReaderArticle, VisualProjection};
 use noc_spike::interactive::{
-    read_frame, write_frame, Command, ElementInfo, Snapshot, UiEvent, IPC_PROTOCOL_VERSION,
+    read_frame, write_frame, Command, ElementInfo, Snapshot, UiEvent, ViewMode,
+    IPC_PROTOCOL_VERSION,
 };
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout};
@@ -55,7 +55,7 @@ use unicode_width::UnicodeWidthChar;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const LOADING_DOTS: [&str; 4] = ["   ", ".  ", ".. ", "..."];
-const KEY_LEGEND: &str = "Tab/Shift+Tab/n/p focus   0-9 jump (Enter)   Enter/Space activate   e edit   s submit   / find   y yank   [/] in-page history\nj/k/Up/Down scroll   PgUp/PgDn page   Home/End   b back   Esc cancel   q quit";
+const KEY_LEGEND: &str = "Tab/Shift+Tab/n/p focus   0-9 jump (Enter)   Enter/Space activate   e edit   s submit   / find   y yank   [/] in-page history\nj/k/Up/Down scroll   PgUp/PgDn page   Home/End   b back   Esc cancel   q quit   t text  v visual  r reader";
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Set by the OS console/signal handler so Ctrl+C exits through the normal TUI
@@ -96,7 +96,7 @@ enum LoadState {
     Error(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Nav,
     Input,
@@ -136,13 +136,22 @@ const HISTORY_MAX_BYTES_TOTAL: usize = 12 * 1024 * 1024;
 struct App {
     url: String,
     state: LoadState,
-    /// Immutable line snapshot, shared with the Back stack in O(1).
+    /// Active display lines for the current projection (Text or Reader).
     lines: Arc<[String]>,
+    /// Latest Text-mode snapshot lines, preserved while Visual/Reader are shown.
+    text_lines: Arc<[String]>,
     /// Unwrapped text used to apply incremental patches.
     raw_text: String,
     /// Last applied patch revision (0 after a full snapshot).
     revision: u64,
+    /// Active interactive elements for the Text projection.
     elements: Vec<ElementInfo>,
+    /// Latest Text-mode elements, preserved across projections.
+    text_elements: Vec<ElementInfo>,
+    view_mode: ViewMode,
+    visual_projection: Option<VisualProjection>,
+    reader_article: Option<ReaderArticle>,
+    projection_pending: bool,
     focus: usize,
     mode: Mode,
     input_buffer: String,
@@ -178,15 +187,90 @@ struct App {
     tick: usize,
 }
 
+fn parse_css_color(raw: &str) -> Option<Color> {
+    let value = raw.trim().to_ascii_lowercase();
+    if value.is_empty() || value == "inherit" || value == "initial" || value == "currentcolor" {
+        return None;
+    }
+    let named = match value.as_str() {
+        "black" => Some(Color::Black),
+        "red" => Some(Color::Red),
+        "green" => Some(Color::Green),
+        "yellow" => Some(Color::Yellow),
+        "blue" => Some(Color::Blue),
+        "magenta" | "fuchsia" => Some(Color::Magenta),
+        "cyan" | "aqua" => Some(Color::Cyan),
+        "gray" | "grey" | "silver" => Some(Color::Gray),
+        "darkgray" | "darkgrey" => Some(Color::DarkGray),
+        "white" => Some(Color::White),
+        _ => None,
+    };
+    if let Some(color) = named {
+        return Some(color);
+    }
+    if let Some(hex) = value.strip_prefix('#') {
+        let digits: Vec<u8> = hex.bytes().collect();
+        let parse_pair = |pair: &[u8]| -> Option<u8> {
+            if pair.len() != 2 {
+                return None;
+            }
+            let text = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(text, 16).ok()
+        };
+        match digits.len() {
+            3 | 4 => {
+                let channel = |index: usize| -> Option<u8> {
+                    let text = std::str::from_utf8(&digits[index..index + 1]).ok()?;
+                    let value = u8::from_str_radix(text, 16).ok()?;
+                    Some(value * 17)
+                };
+                return Some(Color::Rgb(channel(0)?, channel(1)?, channel(2)?));
+            }
+            6 | 8 => {
+                return Some(Color::Rgb(
+                    parse_pair(&digits[0..2])?,
+                    parse_pair(&digits[2..4])?,
+                    parse_pair(&digits[4..6])?,
+                ));
+            }
+            _ => return None,
+        }
+    }
+    if let Some(inner) = value
+        .strip_prefix("rgb(")
+        .or_else(|| value.strip_prefix("rgba("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|ch: char| ch == ',' || ch == '/' || ch.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parts.len() >= 3 {
+            let channel = |part: &str| -> Option<u8> {
+                if let Some(percent) = part.strip_suffix('%') {
+                    let value = percent.parse::<f64>().ok()?;
+                    Some((value.clamp(0.0, 100.0) * 2.55).round() as u8)
+                } else {
+                    let value = part.parse::<f64>().ok()?;
+                    Some(value.clamp(0.0, 255.0).round() as u8)
+                }
+            };
+            return Some(Color::Rgb(
+                channel(parts[0])?,
+                channel(parts[1])?,
+                channel(parts[2])?,
+            ));
+        }
+    }
+    None
+}
+
 impl App {
-    fn new(url: String) -> Self {
+    fn new_with_view(url: String, view_mode: ViewMode) -> Self {
         let (state, cmd_tx, evt_rx, worker) = match WorkerSession::spawn(&url) {
-            Ok((worker, cmd_tx, evt_rx)) => (
-                LoadState::Loading,
-                Some(cmd_tx),
-                Some(evt_rx),
-                Some(worker),
-            ),
+            Ok((worker, cmd_tx, evt_rx)) => {
+                (LoadState::Loading, Some(cmd_tx), Some(evt_rx), Some(worker))
+            }
             Err(e) => (
                 LoadState::Error(format!("could not start page worker: {e}")),
                 None,
@@ -199,9 +283,15 @@ impl App {
             url,
             state,
             lines: Vec::new().into(),
+            text_lines: Vec::new().into(),
             raw_text: String::new(),
             revision: 0,
             elements: Vec::new(),
+            text_elements: Vec::new(),
+            view_mode,
+            visual_projection: None,
+            reader_article: None,
+            projection_pending: false,
             focus: 0,
             mode: Mode::Nav,
             input_buffer: String::new(),
@@ -241,10 +331,16 @@ impl App {
         Self {
             url: url.to_string(),
             state: LoadState::Done,
-            lines: lines.into(),
+            lines: lines.clone().into(),
+            text_lines: lines.into(),
             raw_text: String::new(),
             revision: 0,
             elements: Vec::new(),
+            text_elements: Vec::new(),
+            view_mode: ViewMode::Text,
+            visual_projection: None,
+            reader_article: None,
+            projection_pending: false,
             focus: 0,
             mode: Mode::Nav,
             input_buffer: String::new(),
@@ -282,7 +378,8 @@ impl App {
     #[cfg(test)]
     fn for_test_with_elements(url: &str, lines: Vec<String>, elements: Vec<ElementInfo>) -> Self {
         let mut app = Self::for_test(url, lines);
-        app.elements = elements;
+        app.elements = elements.clone();
+        app.text_elements = elements;
         app
     }
 
@@ -318,7 +415,12 @@ impl App {
                 self.summary = None;
                 self.pending_focus = None;
                 self.lines = Vec::new().into();
+                self.text_lines = Vec::new().into();
                 self.elements.clear();
+                self.text_elements.clear();
+                self.visual_projection = None;
+                self.reader_article = None;
+                self.projection_pending = false;
                 self.visual.clear();
                 self.scroll = 0;
                 self.layout_dirty = true;
@@ -335,14 +437,18 @@ impl App {
 
     fn set_snapshot(&mut self, snapshot: Snapshot) {
         self.raw_text = snapshot.text.clone();
-        self.lines = Self::lines_from_text(&snapshot.text).into();
-        self.elements = snapshot.elements;
-        self.layout_dirty = true;
-        if self.focus >= self.elements.len() {
-            self.focus = self.elements.len().saturating_sub(1);
+        self.text_lines = Self::lines_from_text(&snapshot.text).into();
+        self.text_elements = snapshot.elements;
+        if self.view_mode == ViewMode::Text {
+            self.lines = self.text_lines.clone();
+            self.elements = self.text_elements.clone();
+            self.layout_dirty = true;
+            if self.focus >= self.elements.len() {
+                self.focus = self.elements.len().saturating_sub(1);
+            }
+            self.ensure_focus_visible();
+            self.refresh_search();
         }
-        self.ensure_focus_visible();
-        self.refresh_search();
     }
 
     fn set_preview(&mut self, snapshot: Snapshot) {
@@ -350,9 +456,95 @@ impl App {
             return;
         }
         self.raw_text = snapshot.text.clone();
-        self.lines = Self::lines_from_text(&snapshot.text).into();
-        self.layout_dirty = true;
-        self.refresh_search();
+        self.text_lines = Self::lines_from_text(&snapshot.text).into();
+        if self.view_mode == ViewMode::Text {
+            self.lines = self.text_lines.clone();
+            self.layout_dirty = true;
+            self.refresh_search();
+        }
+    }
+
+    fn request_view_mode(&mut self) {
+        if self.view_mode == ViewMode::Text {
+            return;
+        }
+        self.projection_pending = true;
+        self.send(Command::SetView {
+            mode: self.view_mode,
+            width: self.viewport_width.max(1) as u32,
+            height: self.viewport_height.max(1) as u32,
+        });
+        self.needs_draw = true;
+    }
+
+    fn switch_view(&mut self, mode: ViewMode) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        self.mode = Mode::Nav;
+        self.scroll = 0;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_index = 0;
+        self.pending_focus = None;
+        match mode {
+            ViewMode::Text => {
+                self.lines = self.text_lines.clone();
+                self.elements = self.text_elements.clone();
+                if self.focus >= self.elements.len() {
+                    self.focus = self.elements.len().saturating_sub(1);
+                }
+                self.layout_dirty = true;
+                self.refresh_search();
+                self.needs_clear = true;
+            }
+            ViewMode::Reader => {
+                self.elements.clear();
+                self.focus = 0;
+                self.lines = self
+                    .reader_article
+                    .as_ref()
+                    .map(Self::reader_lines)
+                    .unwrap_or_else(|| vec!["(extracting article...)".to_string()])
+                    .into();
+                self.layout_dirty = true;
+                self.refresh_search();
+                self.request_view_mode();
+                self.needs_clear = true;
+            }
+            ViewMode::Visual => {
+                self.elements.clear();
+                self.focus = 0;
+                self.request_view_mode();
+                self.needs_clear = true;
+            }
+        }
+        self.summary = Some(format!(
+            "{} mode",
+            match mode {
+                ViewMode::Text => "text",
+                ViewMode::Visual => "visual",
+                ViewMode::Reader => "reader",
+            }
+        ));
+        self.needs_draw = true;
+    }
+
+    fn reader_lines(article: &ReaderArticle) -> Vec<String> {
+        let mut text = String::new();
+        if !article.title.trim().is_empty() {
+            text.push_str("# ");
+            text.push_str(article.title.trim());
+            text.push_str("\n\n");
+        }
+        if let Some(byline) = article.byline.as_ref().filter(|by| !by.trim().is_empty()) {
+            text.push_str("by ");
+            text.push_str(byline.trim());
+            text.push_str("\n\n");
+        }
+        text.push_str(article.text.trim());
+        Self::lines_from_text(&text)
     }
 
     fn lines_from_text(text: &str) -> Vec<String> {
@@ -410,15 +602,24 @@ impl App {
             .or_else(|| self.visual.iter().position(|r| r.doc_line == line))
             .unwrap_or(0);
         let half = self.viewport_height / 2;
-        self.scroll = row
-            .saturating_sub(half)
-            .min(self.max_scroll());
+        self.scroll = row.saturating_sub(half).min(self.max_scroll());
         self.search_index = (i + 1) % self.search_matches.len();
         self.summary = Some(format!("match {}/{}", i + 1, self.search_matches.len()));
         self.needs_draw = true;
     }
 
     fn visible_text(&mut self) -> String {
+        if self.view_mode == ViewMode::Visual {
+            let Some(projection) = &self.visual_projection else {
+                return String::new();
+            };
+            let start = self.scroll.min(projection.rows as usize);
+            let end = (start + self.viewport_height.max(1)).min(projection.rows as usize);
+            return (start..end)
+                .map(|row| projection.row_text(row).trim_end().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         self.ensure_layout();
         let start = self.scroll.min(self.visual.len());
         let end = (start + self.viewport_height.max(1)).min(self.visual.len());
@@ -477,16 +678,13 @@ impl App {
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.state == LoadState::Done {
+                if self.state == LoadState::Done && self.view_mode == ViewMode::Text {
                     if let Some(index) = self.element_at(mouse.row, mouse.column) {
                         // Same path as keyboard activation: focus, then activate.
                         self.focus_index(index);
-                        let double = self
-                            .last_click
-                            .take()
-                            .is_some_and(|(at, last)| {
-                                last == index && at.elapsed() < Duration::from_millis(450)
-                            });
+                        let double = self.last_click.take().is_some_and(|(at, last)| {
+                            last == index && at.elapsed() < Duration::from_millis(450)
+                        });
                         if double {
                             self.send(Command::DoubleClick(index));
                         } else {
@@ -504,6 +702,8 @@ impl App {
     }
 
     fn on_resize(&mut self, width: u16, height: u16) {
+        let changed = self.viewport_width != (width as usize).max(1)
+            || self.viewport_height != (height as usize).saturating_sub(3).max(1);
         self.viewport_width = (width as usize).max(1);
         self.viewport_height = (height as usize).saturating_sub(3).max(1);
         self.layout_dirty = true;
@@ -511,6 +711,9 @@ impl App {
         self.scroll = self.scroll.min(self.max_scroll());
         if self.focused().is_some() {
             self.ensure_focus_visible();
+        }
+        if changed && self.view_mode == ViewMode::Visual && self.state == LoadState::Done {
+            self.request_view_mode();
         }
         self.needs_clear = true;
         self.needs_draw = true;
@@ -554,13 +757,17 @@ impl App {
                         .pending_focus
                         .take()
                         .unwrap_or(0)
-                        .min(self.elements.len().saturating_sub(1));
+                        .min(self.text_elements.len().saturating_sub(1));
                     self.summary = None;
                     self.load_started = None;
                     self.revision = 0;
                     self.needs_clear = true;
-                    if !self.elements.is_empty() {
-                        self.send(Command::Focus(self.focus + 1));
+                    if self.view_mode == ViewMode::Text {
+                        if !self.elements.is_empty() {
+                            self.send(Command::Focus(self.focus + 1));
+                        }
+                    } else {
+                        self.request_view_mode();
                     }
                 }
                 UiEvent::Updated {
@@ -579,23 +786,45 @@ impl App {
                     ..
                 } if revision == self.revision + 1 => {
                     self.raw_text = text.apply(&self.raw_text);
-                    self.lines = Self::lines_from_text(&self.raw_text).into();
+                    self.text_lines = Self::lines_from_text(&self.raw_text).into();
                     if let Some(elements) = elements {
-                        self.elements = elements;
+                        self.text_elements = elements;
+                    }
+                    if self.view_mode == ViewMode::Text {
+                        self.lines = self.text_lines.clone();
+                        self.elements = self.text_elements.clone();
                         if self.focus >= self.elements.len() {
                             self.focus = self.elements.len().saturating_sub(1);
                         }
+                        self.layout_dirty = true;
+                        self.ensure_focus_visible();
+                        self.refresh_search();
                     }
                     self.revision = revision;
                     self.summary = summary;
                     self.state = LoadState::Done;
-                    self.layout_dirty = true;
-                    self.ensure_focus_visible();
-                    self.refresh_search();
                 }
                 UiEvent::Patched { .. } => {
                     // Ordered IPC should make this unreachable; ignore a stale
                     // patch rather than corrupting the current document.
+                }
+                UiEvent::Reader { article } => {
+                    let lines = Self::reader_lines(&article);
+                    self.reader_article = Some(article);
+                    self.projection_pending = false;
+                    if self.view_mode == ViewMode::Reader {
+                        self.lines = lines.into();
+                        self.layout_dirty = true;
+                        self.refresh_search();
+                        self.scroll = self.scroll.min(self.max_scroll());
+                    }
+                }
+                UiEvent::Visual { projection } => {
+                    self.visual_projection = Some(projection);
+                    self.projection_pending = false;
+                    if self.view_mode == ViewMode::Visual {
+                        self.scroll = self.scroll.min(self.max_scroll());
+                    }
                 }
                 UiEvent::Navigating(url) => {
                     if url != self.url {
@@ -606,10 +835,15 @@ impl App {
                     self.load_started = Some(Instant::now());
                     self.pending_focus = None;
                     self.lines = Vec::new().into();
+                    self.text_lines = Vec::new().into();
                     self.raw_text.clear();
                     self.revision = 0;
                     self.layout_dirty = true;
                     self.elements.clear();
+                    self.text_elements.clear();
+                    self.visual_projection = None;
+                    self.reader_article = None;
+                    self.projection_pending = false;
                     self.focus = 0;
                     self.mode = Mode::Nav;
                     self.needs_clear = true;
@@ -658,8 +892,7 @@ impl App {
             .visual
             .iter()
             .position(|r| {
-                r.doc_line == line
-                    && marker_pos.is_none_or(|pos| r.start <= pos && pos < r.end)
+                r.doc_line == line && marker_pos.is_none_or(|pos| r.start <= pos && pos < r.end)
             })
             .or_else(|| self.visual.iter().position(|r| r.doc_line == line))
         else {
@@ -670,9 +903,11 @@ impl App {
         } else if row >= self.scroll + self.viewport_height.max(1) {
             self.scroll = row + 1 - self.viewport_height.max(1);
         }
-        self.scroll = self
-            .scroll
-            .min(self.visual.len().saturating_sub(self.viewport_height.max(1)));
+        self.scroll = self.scroll.min(
+            self.visual
+                .len()
+                .saturating_sub(self.viewport_height.max(1)),
+        );
     }
 
     fn focus_index(&mut self, index: usize) {
@@ -712,11 +947,7 @@ impl App {
     }
 
     fn history_entry_bytes(entry: &HistoryEntry) -> usize {
-        entry
-            .lines
-            .iter()
-            .map(|line| line.len() + 1)
-            .sum::<usize>()
+        entry.lines.iter().map(|line| line.len() + 1).sum::<usize>()
     }
 
     /// Cache the current page for instant Back rendering. Oversized pages are
@@ -877,14 +1108,7 @@ impl App {
                 }
             }
             if !row_text.is_empty() || !pushed_for_line {
-                Self::push_visual_row(
-                    &mut rows,
-                    line_idx,
-                    row_text,
-                    row_start,
-                    row_end,
-                    owners,
-                );
+                Self::push_visual_row(&mut rows, line_idx, row_text, row_start, row_end, owners);
             }
         }
         rows
@@ -908,6 +1132,14 @@ impl App {
     }
 
     fn max_scroll(&mut self) -> usize {
+        if self.view_mode == ViewMode::Visual {
+            let rows = self
+                .visual_projection
+                .as_ref()
+                .map(|projection| projection.rows as usize)
+                .unwrap_or(0);
+            return rows.saturating_sub(self.viewport_height.max(1));
+        }
         self.ensure_layout();
         self.visual
             .len()
@@ -1035,11 +1267,7 @@ impl App {
                 }
                 KeyCode::Enter => {
                     let index = self.focus + 1;
-                    self.send(Command::SetValue(
-                        index,
-                        self.input_buffer.clone(),
-                        true,
-                    ));
+                    self.send(Command::SetValue(index, self.input_buffer.clone(), true));
                     self.mode = Mode::Nav;
                 }
                 KeyCode::Tab => {
@@ -1049,20 +1277,12 @@ impl App {
                 KeyCode::Backspace => {
                     self.input_buffer.pop();
                     let index = self.focus + 1;
-                    self.send(Command::SetValue(
-                        index,
-                        self.input_buffer.clone(),
-                        false,
-                    ));
+                    self.send(Command::SetValue(index, self.input_buffer.clone(), false));
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.input_buffer.push(c);
                     let index = self.focus + 1;
-                    self.send(Command::SetValue(
-                        index,
-                        self.input_buffer.clone(),
-                        false,
-                    ));
+                    self.send(Command::SetValue(index, self.input_buffer.clone(), false));
                 }
                 _ => {}
             }
@@ -1090,6 +1310,53 @@ impl App {
         }
 
         if self.scroll_key(&key.code) {
+            return;
+        }
+
+        if let KeyCode::Char(mode_key) = key.code {
+            let target = match mode_key.to_ascii_lowercase() {
+                't' => Some(ViewMode::Text),
+                'v' => Some(ViewMode::Visual),
+                'r' => Some(ViewMode::Reader),
+                _ => None,
+            };
+            if let Some(target) = target {
+                self.switch_view(target);
+                return;
+            }
+        }
+
+        if self.view_mode != ViewMode::Text {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.send(Command::Quit);
+                    self.quit = true;
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') => self.go_back(),
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.yank_visible(),
+                KeyCode::Char('[') => {
+                    self.send(Command::History(-1));
+                }
+                KeyCode::Char(']') => {
+                    self.send(Command::History(1));
+                }
+                KeyCode::Char('/') if self.view_mode == ViewMode::Reader => {
+                    self.search_mode = true;
+                    self.search_query.clear();
+                    self.refresh_search();
+                }
+                KeyCode::Char('n')
+                    if self.view_mode == ViewMode::Reader && !self.search_query.is_empty() =>
+                {
+                    self.search_jump();
+                }
+                KeyCode::Char('N')
+                    if self.view_mode == ViewMode::Reader && !self.search_query.is_empty() =>
+                {
+                    self.search_jump();
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -1170,7 +1437,11 @@ impl App {
                 " /{}_  |  {} match{}  |  Enter next  |  Esc cancel",
                 self.search_query,
                 self.search_matches.len(),
-                if self.search_matches.len() == 1 { "" } else { "es" }
+                if self.search_matches.len() == 1 {
+                    ""
+                } else {
+                    "es"
+                }
             );
         }
         match &self.state {
@@ -1196,30 +1467,61 @@ impl App {
                         self.jump
                     );
                 }
-                let mode = match self.mode {
-                    Mode::Nav => "NAV",
-                    Mode::Input => "INPUT",
+                let mode = match (self.view_mode, self.mode) {
+                    (ViewMode::Text, Mode::Nav) => "NAV",
+                    (ViewMode::Text, Mode::Input) => "INPUT",
+                    (ViewMode::Reader, _) => "READER",
+                    (ViewMode::Visual, _) => "VISUAL",
                 };
-                let focus = match self.focused() {
-                    Some(el) => format!(
-                        "#{}/{} {} {}",
-                        self.focus + 1,
-                        self.elements.len(),
-                        el.tag,
-                        el.label
-                    ),
-                    None => "no interactive elements".to_string(),
+                let focus = match self.view_mode {
+                    ViewMode::Text => match self.focused() {
+                        Some(el) => format!(
+                            "#{}/{} {} {}",
+                            self.focus + 1,
+                            self.elements.len(),
+                            el.tag,
+                            el.label
+                        ),
+                        None => "no interactive elements".to_string(),
+                    },
+                    ViewMode::Reader => self
+                        .reader_article
+                        .as_ref()
+                        .map(|article| format!("article: {}", article.title))
+                        .unwrap_or_else(|| "extracting article".to_string()),
+                    ViewMode::Visual => self
+                        .visual_projection
+                        .as_ref()
+                        .map(|projection| {
+                            format!(
+                                "layout {}x{} (content {} rows)",
+                                projection.width, projection.rows, projection.content_rows
+                            )
+                        })
+                        .unwrap_or_else(|| "building visual layout".to_string()),
                 };
                 let summary = self
                     .summary
                     .as_ref()
                     .map(|s| format!("  [{}]", s))
                     .unwrap_or_default();
-                if self.mode == Mode::Input {
+                if self.mode == Mode::Input && self.view_mode == ViewMode::Text {
                     format!(
                         " INPUT {} = {}_  |  Enter submit  |  Esc nav{}",
                         self.focused().map(|e| e.label.as_str()).unwrap_or(""),
                         self.input_buffer,
+                        summary
+                    )
+                } else if self.view_mode == ViewMode::Visual {
+                    format!(
+                        " Done  {}  |  {} visual rows  |  {}  |  {}{}  |  q quit",
+                        self.url,
+                        self.visual_projection
+                            .as_ref()
+                            .map(|projection| projection.rows)
+                            .unwrap_or(0),
+                        focus,
+                        mode,
                         summary
                     )
                 } else {
@@ -1337,6 +1639,65 @@ impl App {
         }
     }
 
+    fn visual_row_line(projection: &VisualProjection, row: usize) -> Line<'static> {
+        let cells = projection.row(row);
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut buffer = String::new();
+        let mut current_key: Option<(u16, u16, u8)> = None;
+        let style_for = |fg_idx: u16, bg_idx: u16, modifiers: u8| -> Style {
+            let mut style = Style::default();
+            if fg_idx != 0 {
+                if let Some(color) = projection
+                    .fg_palette
+                    .get(fg_idx as usize)
+                    .and_then(|value| parse_css_color(value))
+                {
+                    style = style.fg(color);
+                }
+            }
+            if bg_idx != 0 {
+                if let Some(color) = projection
+                    .bg_palette
+                    .get(bg_idx as usize)
+                    .and_then(|value| parse_css_color(value))
+                {
+                    style = style.bg(color);
+                }
+            }
+            if modifiers & 1 != 0 {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if modifiers & 2 != 0 {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            if modifiers & 4 != 0 {
+                style = style.add_modifier(Modifier::ITALIC);
+            }
+            if modifiers & 8 != 0 {
+                style = style.add_modifier(Modifier::DIM);
+            }
+            style
+        };
+        for cell in cells {
+            let key = (cell.fg, cell.bg, cell.modifiers);
+            if current_key.is_some_and(|current| current != key) {
+                let style = style_for(
+                    current_key.unwrap().0,
+                    current_key.unwrap().1,
+                    current_key.unwrap().2,
+                );
+                spans.push(Span::styled(std::mem::take(&mut buffer), style));
+            }
+            current_key = Some(key);
+            buffer.push(cell.ch);
+        }
+        if !buffer.is_empty() || spans.is_empty() {
+            let key = current_key.unwrap_or((0, 0, 0));
+            spans.push(Span::styled(buffer, style_for(key.0, key.1, key.2)));
+        }
+        Line::from(spans)
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1348,38 +1709,86 @@ impl App {
             self.layout_dirty = true;
         }
         self.viewport_height = chunks[0].height as usize;
-        self.ensure_layout();
-        self.scroll = self.scroll.min(self.max_scroll());
-
-        if self.lines.is_empty() {
-            let message = match &self.state {
-                LoadState::Loading => format!("Loading {} ...", self.url),
-                LoadState::Done => "(no visible text)".to_string(),
-                LoadState::Error(message) => format!("Error: {message}"),
-            };
-            frame.render_widget(
-                Paragraph::new(message).alignment(Alignment::Center),
-                chunks[0],
-            );
+        if self.view_mode == ViewMode::Visual {
+            let visual_max_scroll = self.max_scroll();
+            if self.state != LoadState::Done {
+                let message = match &self.state {
+                    LoadState::Loading => format!("Loading {} ...", self.url),
+                    LoadState::Error(message) => format!("Error: {message}"),
+                    LoadState::Done => unreachable!(),
+                };
+                frame.render_widget(
+                    Paragraph::new(message).alignment(Alignment::Center),
+                    chunks[0],
+                );
+            } else if !self.projection_pending
+                && self
+                    .visual_projection
+                    .as_ref()
+                    .is_none_or(|projection| projection.width as usize != self.viewport_width)
+            {
+                self.request_view_mode();
+            }
+            if self.state != LoadState::Done {
+                // The status line still renders loading/error feedback below.
+            } else if self.projection_pending || self.visual_projection.is_none() {
+                frame.render_widget(
+                    Paragraph::new("Building visual layout...").alignment(Alignment::Center),
+                    chunks[0],
+                );
+            } else if let Some(projection) = &self.visual_projection {
+                self.scroll = self.scroll.min(visual_max_scroll);
+                let start = self.scroll.min(projection.rows as usize);
+                let end = (start + self.viewport_height.max(1)).min(projection.rows as usize);
+                let lines = (start..end)
+                    .map(|row| Self::visual_row_line(projection, row))
+                    .collect::<Vec<_>>();
+                if lines.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new("(empty visual layout)").alignment(Alignment::Center),
+                        chunks[0],
+                    );
+                } else {
+                    frame.render_widget(Paragraph::new(Text::from(lines)), chunks[0]);
+                }
+            }
         } else {
-            // Only materialise the visible window. Building a `Line` for every
-            // line in the document made redraws O(document) and visibly slow on
-            // large pages.
-            let focus_line = self.current_line();
-            let start = self.scroll.min(self.visual.len());
-            let end = (start + self.viewport_height.max(1)).min(self.visual.len());
-            let lines = self.visual[start..end]
-                .iter()
-                .map(|row| {
-                    Self::styled_row(row, &self.search_matches, row.doc_line == focus_line)
-                })
-                .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(Text::from(lines)), chunks[0]);
+            self.ensure_layout();
+            self.scroll = self.scroll.min(self.max_scroll());
+            if self.lines.is_empty() {
+                let message = match &self.state {
+                    LoadState::Loading => format!("Loading {} ...", self.url),
+                    LoadState::Done => "(no visible text)".to_string(),
+                    LoadState::Error(message) => format!("Error: {message}"),
+                };
+                frame.render_widget(
+                    Paragraph::new(message).alignment(Alignment::Center),
+                    chunks[0],
+                );
+            } else {
+                // Only materialise the visible window. Building a `Line` for
+                // every line in the document made redraws O(document) and
+                // visibly slow on large pages.
+                let focus_line = self.current_line();
+                let start = self.scroll.min(self.visual.len());
+                let end = (start + self.viewport_height.max(1)).min(self.visual.len());
+                let lines = self.visual[start..end]
+                    .iter()
+                    .map(|row| {
+                        Self::styled_row(
+                            row,
+                            &self.search_matches,
+                            self.view_mode == ViewMode::Text && row.doc_line == focus_line,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                frame.render_widget(Paragraph::new(Text::from(lines)), chunks[0]);
+            }
         }
 
-        let mut bottom = vec![Line::from(self.status_text()).style(
-            Style::default().add_modifier(Modifier::REVERSED),
-        )];
+        let mut bottom =
+            vec![Line::from(self.status_text())
+                .style(Style::default().add_modifier(Modifier::REVERSED))];
         for line in KEY_LEGEND.lines() {
             bottom.push(Line::from(line).style(Style::default().fg(Color::DarkGray)));
         }
@@ -1498,9 +1907,7 @@ fn page_url_allowed(url: &str) -> bool {
         return false;
     }
     if std::env::var_os("NOC_BLOCK_PRIVATE_NETWORK").is_some()
-        && parsed
-            .host_str()
-            .is_some_and(host_is_private)
+        && parsed.host_str().is_some_and(host_is_private)
     {
         return false;
     }
@@ -1519,7 +1926,8 @@ fn page_url_allowed(url: &str) -> bool {
 
 /// Start the worker with a minimal environment. Page code must not inherit
 /// user API keys, tokens, or unrelated secrets from the TUI's environment.
-fn apply_worker_environment(command: &mut ProcessCommand) {    command.env_clear();
+fn apply_worker_environment(command: &mut ProcessCommand) {
+    command.env_clear();
     const KEEP: &[&str] = &[
         "SYSTEMROOT",
         "WINDIR",
@@ -1825,8 +2233,7 @@ fn ascii_lower(text: &str) -> String {
 }
 
 fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
@@ -1938,14 +2345,14 @@ fn event_loop<B: Backend>(
     }
 }
 
-fn run_tui(url: String, demo: bool, smoke: bool) -> Result<()> {
+fn run_tui(url: String, demo: bool, smoke: bool, view_mode: ViewMode) -> Result<()> {
     install_interrupt_handler();
     install_panic_hook();
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
-    let mut app = App::new(url);
+    let mut app = App::new_with_view(url, view_mode);
     let result = event_loop(&mut terminal, &mut app, demo, smoke);
     drop(terminal);
     restore_terminal();
@@ -1962,8 +2369,7 @@ fn maybe_panic_test() {
 }
 
 fn ensure_default_profile() {
-    if std::env::var_os("NOC_PROFILE_DIR").is_some()
-        || std::env::var_os("NOC_NO_PROFILE").is_some()
+    if std::env::var_os("NOC_PROFILE_DIR").is_some() || std::env::var_os("NOC_NO_PROFILE").is_some()
     {
         return;
     }
@@ -1973,9 +2379,8 @@ fn ensure_default_profile() {
         std::env::var_os("XDG_DATA_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                std::env::var_os("HOME").map(|home| {
-                    std::path::PathBuf::from(home).join(".local").join("share")
-                })
+                std::env::var_os("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join(".local").join("share"))
             })
     };
     let dir = base
@@ -2013,14 +2418,32 @@ fn main() -> Result<()> {
     }
     let demo = first.as_deref() == Some("--demo");
     let smoke = first.as_deref() == Some("--smoke");
-    let url = if demo || smoke { args.next() } else { first };
+    let mut initial_view = ViewMode::Text;
+    let mut url = if demo || smoke { args.next() } else { first };
+    if let Some(mode) = url.as_deref() {
+        match mode {
+            "text" => {
+                initial_view = ViewMode::Text;
+                url = args.next();
+            }
+            "visual" => {
+                initial_view = ViewMode::Visual;
+                url = args.next();
+            }
+            "reader" => {
+                initial_view = ViewMode::Reader;
+                url = args.next();
+            }
+            _ => {}
+        }
+    }
     let Some(url) = url else {
-        eprintln!("usage: noc [--demo|--smoke] <url>");
+        eprintln!("usage: noc [--demo|--smoke] [text|visual|reader] <url>");
         std::process::exit(2);
     };
     if url == "-h" || url == "--help" {
         println!(
-            "usage: noc [--demo|--smoke] <url>\n\nLoad one URL, interact with numbered controls, scroll with j/k or arrows, q to quit.\n--demo drives TodoMVC add/complete/delete. --smoke loads a URL, prints its elements, attempts one text input, and quits."
+            "usage: noc [--demo|--smoke] [text|visual|reader] <url>\n\nLoad one URL, interact with numbered controls, scroll with j/k or arrows, q to quit.\nSwitch projections in place with t (text), v (visual) and r (reader); all modes share the same live page worker.\n--demo drives TodoMVC add/complete/delete. --smoke loads a URL, prints its elements, attempts one text input, and quits."
         );
         return Ok(());
     }
@@ -2028,7 +2451,7 @@ fn main() -> Result<()> {
         eprintln!("noc: unexpected argument: {extra}");
         std::process::exit(2);
     }
-    if let Err(e) = run_tui(url, demo, smoke) {
+    if let Err(e) = run_tui(url, demo, smoke, initial_view) {
         eprintln!("noc: {e:#}");
         std::process::exit(1);
     }
@@ -2282,6 +2705,99 @@ mod tests {
     }
 
     #[test]
+    fn view_switching_requests_projections_and_restores_text_state() {
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "https://example.test/",
+            vec!["Text mode layout".to_string(), "[1] Go".to_string()],
+            vec![element(1, "button", "", "Go", 1)],
+        );
+        app.evt_rx = Some(evt_rx);
+        app.cmd_tx = Some(cmd_tx);
+        let _ = draw_to_string(&mut app, 40, 10);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('v')));
+        assert_eq!(app.view_mode, ViewMode::Visual);
+        assert!(app.elements.is_empty(), "visual mode has no text controls");
+        assert!(
+            matches!(
+                cmd_rx.try_recv(),
+                Ok(Command::SetView {
+                    mode: ViewMode::Visual,
+                    width: 40,
+                    height: 7
+                })
+            ),
+            "switching to visual must request the shared projection"
+        );
+
+        let cells: Vec<noc_spike::dom::VisualCell> = "VISUAL ROW"
+            .chars()
+            .chain(std::iter::repeat_n(' ', 30))
+            .map(|ch| noc_spike::dom::VisualCell {
+                ch,
+                fg: 1,
+                bg: 1,
+                modifiers: 1,
+            })
+            .collect();
+        evt_tx
+            .send(UiEvent::Visual {
+                projection: VisualProjection {
+                    width: 40,
+                    rows: 1,
+                    content_rows: 1,
+                    fg_palette: vec![String::new(), "#aabbcc".to_string()],
+                    bg_palette: vec![String::new(), "#112233".to_string()],
+                    cells,
+                },
+            })
+            .unwrap();
+        app.poll_events();
+        let frame = draw_to_string(&mut app, 40, 10);
+        assert!(frame.contains("VISUAL ROW"), "{frame}");
+        assert!(frame.contains("VISUAL"), "{frame}");
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+        assert_eq!(app.view_mode, ViewMode::Reader);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::SetView {
+                mode: ViewMode::Reader,
+                ..
+            })
+        ));
+        evt_tx
+            .send(UiEvent::Reader {
+                article: ReaderArticle {
+                    title: "Reader Title".to_string(),
+                    byline: Some("Ada".to_string()),
+                    text: "Clean article body.".to_string(),
+                },
+            })
+            .unwrap();
+        app.poll_events();
+        let frame = draw_to_string(&mut app, 60, 10);
+        assert!(frame.contains("Reader Title"), "{frame}");
+        assert!(frame.contains("Clean article body."), "{frame}");
+        assert!(
+            app.status_text().contains("READER"),
+            "{}",
+            app.status_text()
+        );
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+        assert_eq!(app.view_mode, ViewMode::Text);
+        assert_eq!(app.lines.as_ref(), ["Text mode layout", "[1] Go"]);
+        assert_eq!(app.elements.len(), 1);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "text uses the preserved snapshot"
+        );
+    }
+
+    #[test]
     fn loading_and_error_states_render_feedback() {
         let mut loading = App::loading_for_test("https://example.test/");
         let frame = draw_to_string(&mut loading, 60, 8);
@@ -2361,11 +2877,8 @@ mod tests {
         let prefix = "prefix ".repeat(20);
         let line = format!("{prefix}[1] target");
         let marker_pos = line.find("[1]").expect("marker");
-        let mut app = App::for_test_with_elements(
-            "u",
-            vec![line],
-            vec![element(1, "a", "", "target", 0)],
-        );
+        let mut app =
+            App::for_test_with_elements("u", vec![line], vec![element(1, "a", "", "target", 0)]);
         let _ = draw_to_string(&mut app, 20, 10);
         let marker_row = app
             .visual
@@ -2403,7 +2916,13 @@ mod tests {
         let mut app = App::for_test_with_elements(
             "u",
             lines,
-            vec![element(1, "a", "", "target line is long enough to wrap", 10)],
+            vec![element(
+                1,
+                "a",
+                "",
+                "target line is long enough to wrap",
+                10,
+            )],
         );
         let _ = draw_to_string(&mut app, 20, 10);
         app.focus_index(0);
@@ -2491,7 +3010,10 @@ mod tests {
         app.cmd_tx = Some(tx);
         let _ = draw_to_string(&mut app, 40, 10);
         app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, 0));
-        assert!(rx.try_recv().is_err(), "CJK text before the marker is not a hit");
+        assert!(
+            rx.try_recv().is_err(),
+            "CJK text before the marker is not a hit"
+        );
         app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 6, 0));
         assert!(
             rx.try_iter().any(|c| matches!(c, Command::Click(1))),
@@ -2529,7 +3051,12 @@ mod tests {
     fn yank_uses_only_visible_lines() {
         let mut app = App::for_test(
             "u",
-            vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()],
+            vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+                "d".to_string(),
+            ],
         );
         app.viewport_height = 2;
         app.scroll = 1;

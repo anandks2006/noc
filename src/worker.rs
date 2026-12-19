@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use rquickjs::{Context, Ctx, Error as QjsError, Function, Persistent, Result as QjsResult};
 
 use crate::{
-    http_get_text_cached, js_string_literal, new_js_runtime, qjs_error_string,
-    LoopMsg, PIPELINE_THREAD_STACK_SIZE,
+    http_get_text_cached, js_string_literal, new_js_runtime, qjs_error_string, LoopMsg,
+    PIPELINE_THREAD_STACK_SIZE,
 };
 
 pub(crate) const WORKER_BOOTSTRAP: &str = r##"
@@ -285,9 +285,7 @@ fn worker_context(
             Function::new(
                 ctx.clone(),
                 move |callback: Function<'_>, delay: rquickjs::Value<'_>| -> usize {
-                    let ms = delay
-                        .as_number()
-                        .unwrap_or(0.0).clamp(0.0, 60_000.0) as u64;
+                    let ms = delay.as_number().unwrap_or(0.0).clamp(0.0, 60_000.0) as u64;
                     let cb_ctx = callback.ctx().clone();
                     let persistent = Persistent::save(&cb_ctx, callback);
                     let timer_id = next.get();
@@ -311,9 +309,7 @@ fn worker_context(
             Function::new(
                 ctx.clone(),
                 move |callback: Function<'_>, delay: rquickjs::Value<'_>| -> usize {
-                    let ms = delay
-                        .as_number()
-                        .unwrap_or(0.0).clamp(0.0, 60_000.0) as u64;
+                    let ms = delay.as_number().unwrap_or(0.0).clamp(0.0, 60_000.0) as u64;
                     let interval = Duration::from_millis(ms.max(1));
                     let cb_ctx = callback.ctx().clone();
                     let persistent = Persistent::save(&cb_ctx, callback);

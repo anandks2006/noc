@@ -7,12 +7,15 @@
 use std::io::{BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use noc_spike::interactive::{
-    read_frame, write_frame, Command as PageCommand, UiEvent, IPC_PROTOCOL_VERSION,
+    read_frame, write_frame, Command as PageCommand, Snapshot, UiEvent, ViewMode,
+    IPC_PROTOCOL_VERSION,
 };
 
 struct Worker {
@@ -76,12 +79,15 @@ impl Worker {
         write_frame(stdin, payload).expect("write raw frame");
     }
 
-    fn wait_for_loaded(&self) -> String {
+    fn wait_for_loaded_snapshot(&self) -> Snapshot {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(remaining.min(Duration::from_millis(500))) {
-                Ok(UiEvent::Loaded { snapshot, .. }) => return snapshot.text,
+            match self
+                .events
+                .recv_timeout(remaining.min(Duration::from_millis(500)))
+            {
+                Ok(UiEvent::Loaded { snapshot, .. }) => return snapshot,
                 Ok(UiEvent::Error(message)) => panic!("worker reported error: {message}"),
                 Ok(UiEvent::Ready { .. }) => {}
                 Ok(_) => {}
@@ -91,6 +97,35 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     panic!("worker exited before Loaded")
+                }
+            }
+        }
+    }
+
+    fn wait_for_loaded(&self) -> String {
+        self.wait_for_loaded_snapshot().text
+    }
+
+    fn wait_for_event<T>(&self, mut pick: impl FnMut(UiEvent) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self
+                .events
+                .recv_timeout(remaining.min(Duration::from_millis(500)))
+            {
+                Ok(UiEvent::Error(message)) => panic!("worker reported error: {message}"),
+                Ok(event) => {
+                    if let Some(value) = pick(event) {
+                        return value;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    panic!("timed out waiting for worker event")
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("worker exited while waiting for event")
                 }
             }
         }
@@ -140,6 +175,137 @@ fn serve_html(html: &'static str) -> String {
     format!("http://127.0.0.1:{}/", addr.port())
 }
 
+/// Serve `html` and count HTTP requests so tests can assert that a projection
+/// switch did not reload the page.
+fn serve_html_counted(html: &'static str) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind counted test server");
+    let addr = listener.local_addr().expect("local_addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://127.0.0.1:{}/", addr.port()), hits)
+}
+
+#[test]
+fn page_worker_switches_projections_on_one_live_session() {
+    let url = serve_html_counted(
+        r#"<!DOCTYPE html><html><head><style>main { color: #123456; }</style></head><body>
+        <nav>menu-only</nav>
+        <main><article>
+          <h1>Projection Article</h1>
+          <p>First paragraph with enough words, commas, and detail so the reader selects this article container.</p>
+          <p>Second paragraph shares the same DOM across modes.</p>
+        </article></main>
+        <form><input name="q" value="initial"></form>
+        </body></html>"#,
+    );
+    let (url, hits) = url;
+    let mut worker = Worker::spawn(&url);
+    let loaded = worker.wait_for_loaded_snapshot();
+    let input_index = loaded
+        .elements
+        .iter()
+        .find(|element| element.tag == "input")
+        .expect("input control")
+        .index;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    worker.send(&PageCommand::SetView {
+        mode: ViewMode::Reader,
+        width: 80,
+        height: 20,
+    });
+    let article = worker.wait_for_event(|event| match event {
+        UiEvent::Reader { article } => Some(article),
+        _ => None,
+    });
+    assert_eq!(article.title, "Projection Article");
+    assert!(article.text.contains("First paragraph"), "{}", article.text);
+    assert!(!article.text.contains("menu-only"), "{}", article.text);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "Reader switch must not reload the page"
+    );
+
+    // Edit a form control while the reader projection is active; the same
+    // live session must carry the value into the visual projection.
+    worker.send(&PageCommand::SetValue(
+        input_index,
+        "edited-value".to_string(),
+        false,
+    ));
+    let edited_patch = worker.wait_for_event(|event| match event {
+        UiEvent::Patched { text, .. } => Some(text),
+        _ => None,
+    });
+    let edited_text = edited_patch.apply(&loaded.text);
+    assert!(edited_text.contains("edited-value"), "{edited_text}");
+
+    worker.send(&PageCommand::SetView {
+        mode: ViewMode::Visual,
+        width: 48,
+        height: 16,
+    });
+    let projection = worker.wait_for_event(|event| match event {
+        UiEvent::Visual { projection } => Some(projection),
+        _ => None,
+    });
+    let visual = projection.text();
+    assert!(visual.contains("Projection Article"), "{visual}");
+    assert!(visual.contains("edited-value"), "{visual}");
+    assert!(
+        projection.fg_palette.iter().any(|color| color == "#123456"),
+        "expected computed color in palette: {:?}",
+        projection.fg_palette
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "Visual switch must not reload the page"
+    );
+
+    worker.send(&PageCommand::SetView {
+        mode: ViewMode::Text,
+        width: 80,
+        height: 20,
+    });
+    worker.send(&PageCommand::SetValue(
+        input_index,
+        "text-again".to_string(),
+        false,
+    ));
+    let patched = worker.wait_for_event(|event| match event {
+        UiEvent::Patched { text, .. } => Some(text),
+        _ => None,
+    });
+    assert!(
+        patched.apply(&edited_text).contains("text-again"),
+        "{}",
+        patched.apply(&edited_text)
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "Text switch must not reload the page"
+    );
+    worker.send(&PageCommand::Quit);
+    assert!(worker.wait_exit(Duration::from_secs(10)));
+}
+
 #[test]
 fn page_worker_loads_a_page_over_the_json_protocol() {
     let url = serve_html(
@@ -173,7 +339,9 @@ fn page_worker_rejects_oversized_frame_lengths() {
     let mut worker = Worker::spawn(&url);
     // 0xFFFFFFFF length: the worker must refuse to allocate it and stop.
     let stdin = worker.stdin.as_mut().expect("worker stdin");
-    stdin.write_all(&[0xFF, 0xFF, 0xFF, 0xFF]).expect("raw length");
+    stdin
+        .write_all(&[0xFF, 0xFF, 0xFF, 0xFF])
+        .expect("raw length");
     stdin.flush().expect("flush");
     assert!(
         worker.wait_exit(Duration::from_secs(10)),

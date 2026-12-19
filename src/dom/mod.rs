@@ -12,7 +12,8 @@
 //! - Revision-based mutation tracking for future style/layout invalidation.
 //! - Explicit configurable limits for untrusted content.
 //!
-//! Visual/reader modes and the shared layout tree are not part of this module.
+//! The shared [`layout::LayoutTree`] and the Visual/Reader projections in
+//! [`projection`] and [`reader`] consume this same document and stylesheet.
 
 pub mod arena;
 pub mod css;
@@ -21,13 +22,20 @@ pub mod js_bindings;
 pub mod layout;
 pub mod node;
 pub mod parse;
+pub mod projection;
+pub mod reader;
 
-pub use css::{ComputedStyle, CssRule, MediaCondition, Stylesheet, compute_style, compute_styles, parse_stylesheet};
-pub use document::{DomError, Document, Limits};
+pub use css::{
+    compute_style, compute_styles, parse_stylesheet, ComputedStyle, CssRule, MediaCondition,
+    Stylesheet,
+};
+pub use document::{Document, DomError, Limits};
 pub use js_bindings::{install_dom_bindings, install_dom_bindings_with_css};
-pub use layout::{Edges, LayoutNode, LayoutTree, layout_document};
+pub use layout::{layout_document, Edges, LayoutNode, LayoutTree};
 pub use node::{
     Attribute, Attributes, DocumentTypeData, ElementData, NodeId, NodeKind, ShadowRootData,
     ShadowRootMode,
 };
 pub use parse::{parse_html, parse_html_with_limits, ParseError};
+pub use projection::{project_visual, VisualCell, VisualProjection};
+pub use reader::{extract_reader, ReaderArticle};

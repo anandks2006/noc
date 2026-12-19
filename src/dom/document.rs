@@ -1,6 +1,7 @@
 //! The Rust-owned document: arena storage, tree invariants, attributes, cloning,
 //! text content, revision tracking, and bounded operations.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use super::arena::Arena;
@@ -84,6 +85,11 @@ pub struct Document {
     root: NodeId,
     revision: u64,
     limits: Limits,
+    /// Live form-control properties (DOM `value`/`checked` are properties, not
+    /// attributes). Projections read these so Visual mode reflects edits made
+    /// through app JavaScript or interactive commands.
+    live_values: HashMap<NodeId, String>,
+    live_checked: HashMap<NodeId, bool>,
 }
 
 struct Snapshot {
@@ -104,6 +110,8 @@ impl Document {
             root: NodeId::new(0, 0, id),
             revision: 0,
             limits,
+            live_values: HashMap::new(),
+            live_checked: HashMap::new(),
         };
         let root = document.alloc(NodeKind::Document)?;
         document.root = root;
@@ -124,6 +132,37 @@ impl Document {
 
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// Record a live form-control value property without mutating the `value`
+    /// attribute, matching DOM property semantics while keeping the projection
+    /// engine able to see edits.
+    pub fn set_live_value(&mut self, id: NodeId, value: String) -> Result<()> {
+        self.node(id)?;
+        let changed = self.live_values.get(&id) != Some(&value);
+        self.live_values.insert(id, value);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn live_value(&self, id: NodeId) -> Option<&str> {
+        self.live_values.get(&id).map(String::as_str)
+    }
+
+    pub fn set_live_checked(&mut self, id: NodeId, checked: bool) -> Result<()> {
+        self.node(id)?;
+        let changed = self.live_checked.get(&id).copied() != Some(checked);
+        self.live_checked.insert(id, checked);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn live_checked(&self, id: NodeId) -> Option<bool> {
+        self.live_checked.get(&id).copied()
     }
 
     pub fn node_count(&self) -> usize {

@@ -86,7 +86,8 @@ fn baseline_probe(url: &str, timeout: Duration) -> String {
                 page_error = Some(error);
                 break;
             }
-            Ok(UiEvent::Ready { .. }) => {}
+            Ok(UiEvent::Ready { .. }) | Ok(UiEvent::Reader { .. }) | Ok(UiEvent::Visual { .. }) => {
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }

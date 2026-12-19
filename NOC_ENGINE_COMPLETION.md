@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-19 (session 54)
+Last updated: 2026-12-19 (session 55)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -37,30 +37,34 @@ session always runs on that document. Text mode still formats its line-based
 snapshot text and control markers in `INTERACTIVE_JS` over the Rust DOM/CSS
 (and the Rust `LayoutTree` consumes the same document/CSS for final rendering
 and semantic text projection); the TUI snapshot has not yet switched to
-`LayoutTree` as its sole text source. Visual and Reader modes are not
-implemented.
+`LayoutTree` as its sole text source. Visual mode is a lightweight terminal-cell
+projection of the shared `LayoutTree` (not a graphical/Servo renderer). Reader
+mode is deterministic article extraction over the shared Rust DOM/CSS. Text,
+Visual, and Reader are projections of one page-worker session, switched without
+reloading the page.
 
 ## Completion summary
 
 | Subsystem | Estimate | Status | Notes |
 |---|---:|---|---|
-| Networking | 74% | Partial | HTTP(S), redirects, CORS, cookies, SameSite approximation, abort, WebSocket, on-disk HTTP cache with validators, browser-style document navigation headers, and gzip/deflate/brotli text decoding. No download manager or full HTTP cache semantics for every request path; async fetch body decompression is not yet wired for compressed replies. |
-| HTML parsing / document construction | 70% | Partial | html5ever bootstrap, runtime `innerHTML` fragments, clone/import, templates, runtime script execution. JS DOM is authoritative after bootstrap. |
+| Networking | 78% | Partial | HTTP(S), redirects, CORS, cookies, SameSite approximation, abort, WebSocket, on-disk HTTP cache with validators, browser-style document navigation headers, and gzip/deflate/brotli decoding for both blocking loads and async `fetch()` streams (gzip/brotli decode incrementally; deflate/multi-coding buffer until EOF). No download manager; streaming body chunks are decoded to lossy UTF-8 strings per chunk. |
+| HTML parsing / document construction | 74% | Partial | html5ever conversion into the Rust DOM, runtime `innerHTML` fragments, clone/import, templates, runtime script execution. The Rust document is authoritative after bootstrap. |
 | JavaScript runtime | 75% | Partial | QuickJS, classic/module/dynamic scripts, TLA, promises, timers, interruption, initial-load timer budget, dedicated classic Workers. No SharedWorker/module workers; bytecode cache blocked by rquickjs API. |
-| DOM | 70% | Partial | Data-only nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM. Incomplete slots/shadow-aware selectors, some IDL attributes. |
-| Rust DOM core | 88% | Partial | Sole live DOM engine (mock removed): arena/generational ids, tree ops, attributes, text, clone/import/adopt, revision, limits, html5ever conversion, handle-based bindings (events, MutationObserver, custom elements, shadow basics, HTML interfaces, TreeWalker/NodeIterator, Range/Selection, attributes/relList, template content, HTML parsing, form controls, link resource load events), compatibility APIs used by React/Claude/ChatGPT. Slots/retargeting, some IDL/live-collection semantics, and full Shadow DOM remain. |
-| Rust CSS style engine (new) | 55% | Partial | Parser, selector engine (combinators, attribute operators, `:is/:not/:where/:has`, nth-child variants, of-type, empty/root), cascade/specificity, inheritance, custom properties with `var()` resolution, inline styles, media queries, UA defaults for hidden/script/style/head. No full property set or flex/grid. |
-| CSS | 35% | Partial | Parsed display/visibility/custom properties, indexed selectors, cascade subset. No box model, layout properties, media queries, pseudo-elements. |
-| Shared layout engine | 55% | Partial | Rust layout tree with block/inline formatting, visibility and hidden handling, basic box model, geometry, invalidation, semantic text projection (headings/lists/tables/images/blank separators), and revision invalidation, over the shared Rust DOM/CSS. No flexbox/grid/positioning/fragmentation; Text Mode's control-marked snapshot still uses JS formatting rather than consuming `LayoutTree` directly. |
-| Browser state | 70% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, basic IndexedDB object stores and Cache API. No service workers, bfcache, multi-tab, or full IDB schema/version semantics. |
+| DOM | 74% | Partial | Data-only Rust-backed nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, custom elements, basic Shadow DOM, live form-control value/checked state synced to Rust for projections. Incomplete slots/shadow-aware selectors, some IDL attributes. |
+| Rust DOM core | 89% | Partial | Sole live DOM engine (mock removed): arena/generational ids, tree ops, attributes, text, clone/import/adopt, revision, limits, html5ever conversion, handle-based bindings (events, MutationObserver, custom elements, shadow basics, HTML interfaces, TreeWalker/NodeIterator, Range/Selection, attributes/relList, template content, HTML parsing, form controls, link resource load events), live form property state, and compatibility APIs used by React/Claude/ChatGPT. Slots/retargeting, some IDL/live-collection semantics, and full Shadow DOM remain. |
+| Rust CSS style engine (new) | 58% | Partial | Parser, selector engine (combinators, attribute operators, `:is/:not/:where/:has`, nth-child variants, of-type, empty/root), cascade/specificity, inheritance, custom properties with `var()` resolution, inline styles, media queries, UA defaults for hidden/script/style/head, basic color/background/font-weight/text-align/text-decoration exposure to layout. No full property set, flex/grid, or real paintable style tree. |
+| CSS | 40% | Partial | Rust CSS engine drives `LayoutTree` and projections; a JS `getComputedStyle` subset remains for page compatibility. No box-model completeness, positioning, flex/grid, pseudo-elements, or dynamic `:hover`/`:focus`. |
+| Shared layout engine | 62% | Partial | Rust layout tree with block/inline formatting, visibility and hidden handling, basic box model/geometry, invalidation, semantic text projection (headings/lists/tables/images/blank separators/form-control placeholders), live form values, and terminal-cell Visual painting plus Rust Reader extraction over the shared Rust DOM/CSS. No flexbox/grid/positioning/fragmentation/pixel painting; Text Mode's control-marked snapshot still uses JS formatting rather than consuming `LayoutTree` directly. |
+| Browser state | 70% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, basic IndexedDB object stores and Cache API, dedicated classic Workers. No service workers, bfcache, multi-tab, or full IDB schema/version semantics. |
 | Security | 55% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy. No AppContainer, namespaces, or Landlock. |
-| Resource management | 45% | Partial | Heap/time/module/request limits, worker kill, source cache. No cache eviction policy, idle worker eviction, downloads, media. |
-| Text mode | 75% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown; live unauthenticated ChatGPT homepage and Claude login form render usable inputs on the default Rust engine (ignored baseline tests). Still uses JS snapshot formatting; TUI is not yet a Visual/Reader peer over `LayoutTree`. |
-| Visual mode | 0% | Planned | No graphical renderer or layout-to-pixel path. |
-| Reader mode | 0% | Planned | No article extraction or reader presentation. |
+| Resource management | 46% | Partial | Heap/time/module/request limits, worker kill, source cache, visual projection row cap, project/session limits. No cache eviction policy, idle worker eviction, downloads, media. |
+| Text mode | 80% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown, and in-place switching to Visual/Reader over the same page worker; live unauthenticated ChatGPT homepage and Claude login form render usable inputs on the default Rust engine (ignored baseline tests). Still uses JS snapshot formatting for text/control markers. |
+| Visual mode | 28% | Partial | `noc visual <url>` and `v`: terminal-cell projection of the shared Rust `LayoutTree` (text, bold/underline/italic/dim, foreground/background palettes, borders, control boxes/placeholders, scrolling, resize re-projection) over the same live page worker/session. Not a graphical/Servo or pixel renderer; no images, flex/grid/positioning, or wide-cell layout. |
+| Reader mode | 38% | Partial | `noc reader <url>` and `r`: deterministic Rust DOM/CSS article extraction (title/byline, paragraphs, headings, lists, quotes, pre, tables, image alt) skipping nav/header/footer/aside/forms/scripts/hidden nodes; read-only clean view with search in the TUI. Not a full Readability implementation and no e-ink device layer. |
 
 These percentages are not additive and are not a release score. The engine is a
-credible text-mode prototype, not a v1 three-mode browser yet.
+credible terminal-first prototype with shared text/visual/reader projections,
+not a v1 graphical browser yet.
 
 ## Session 41 changes (browser compatibility and real-site errors)
 
@@ -402,6 +406,59 @@ style computation, layout, text-renderer migration, visual/reader modes.
   ignored `real_site_test` React + Svelte TodoMVC passed; ignored
   `baseline_test` ChatGPT + Claude passed.
 
+## Session 55 changes (shared Text/Visual/Reader projections, streaming decompression)
+
+- **Shared projection protocol.** `interactive.rs` adds `ViewMode`
+  (`Text`/`Visual`/`Reader`), `Command::SetView { mode, width, height }`, and
+  `UiEvent::Visual`/`UiEvent::Reader` events (IPC protocol version 3).
+  `SessionDriver` binds the live Rust `Document` and collected stylesheet after
+  `bind_page`, keeps them across commands, and re-publishes the active projection
+  after snapshot updates and background mutations. Switching views does not
+  navigate or recreate the page worker.
+- **Rust Reader extraction (`src/dom/reader.rs`).** Deterministic article
+  selection over the shared Rust DOM/CSS: scores container candidates by text,
+  paragraphs, commas, headings and link ratio, boosts `article`/`main`/`section`,
+  skips nav/header/footer/aside/forms/scripts/hidden nodes, and emits
+  title/byline plus headings, paragraphs, lists, quotes, preformatted text,
+  tables, and image placeholders.
+- **Rust Visual projection (`src/dom/projection.rs`).** Projects the shared
+  `LayoutTree` into a bounded terminal cell grid (`VisualProjection`) with
+  foreground/background palettes, bold/underline/italic/dim modifiers, filled
+  backgrounds, simple borders, text alignment, and control boxes/placeholders.
+  This is explicitly a terminal-cell projection, not a graphical/Servo/pixel
+  renderer; `VISUAL_MAX_WIDTH=240` and `VISUAL_MAX_ROWS=3000` bound payload size.
+- **Live form-control state in Rust.** `Document` now records live
+  `value`/`checked` properties separately from attributes. The JS bindings sync
+  input/textarea/select/checkbox/radio setters into Rust, and `LayoutTree` and
+  `VisualProjection` read those live values so edits made through commands or
+  app JavaScript appear in Visual mode while preserving DOM property semantics.
+- **Shared LayoutTree form placeholders.** Semantic text projection now includes
+  `[value]`, `[ ]`/`[x]`, `[selected]`, and textarea placeholders for controls
+  that were previously dropped from inline layout.
+- **TUI and CLI integration (`src/bin/noc.rs`).** `noc text|visual|reader <url>`
+  launches the same worker and starts in that view. In the TUI, `t`/`v`/`r`
+  switch between Text, Visual and Reader projections without reloading; Text
+  state and controls are preserved, Visual paints projected cells with terminal
+  colors/modifiers and re-projects on resize, Reader renders clean article lines
+  with `/` search and `n`/`N` jumps. Back/history, yank, scrolling and quit work
+  across views; status/legend reflect the active projection.
+- **Async fetch streaming decompression.** Streaming `fetch()` bodies now decode
+  `Content-Encoding`: gzip and brotli decode incrementally through shared-sink
+  writers, while deflate and multi-coding headers buffer to EOF and reuse the
+  blocking decoder. Uncompressed streams keep exact chunk boundaries.
+- **Tests added.** Projection/reader unit tests; JS live-value sync assertion;
+  TUI view-switch/render test; worker end-to-end test proving Reader → edit →
+  Visual → Text switches share one live session and make exactly one HTTP
+  request; integration test covering gzip, deflate and brotli streamed fetch
+  decoding.
+- **Honest gaps.** Text mode still formats its control-marked snapshot in
+  `INTERACTIVE_JS` over the Rust DOM/CSS instead of consuming `LayoutTree`
+  directly. Visual mode is terminal-cell-only (no Servo/GUI dependency, images,
+  flex/grid/positioning or real pixel layout). Reader extraction is heuristic,
+  not a full Readability clone, and has no dedicated e-ink device integration.
+  Shadow DOM slots/retargeting, CSS flex/grid/positioning, and full sandboxing
+  remain planned/partial.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -414,14 +471,22 @@ Implemented:
   Strict/Lax suppression for cross-origin subresources.
 - CORS preflight/response validation; credentialed fetch rules.
 - `AbortController`/`AbortSignal` cancellation of native requests.
-- Streaming response bodies via native streams.
+- Streaming response bodies via native streams, with `Content-Encoding`
+  decoding: gzip/brotli incrementally, deflate/multi-coding buffered at EOF.
+- Blocking document/script/module/text loads decode gzip/deflate/brotli
+  explicitly and send browser-style navigation headers (`Accept: text/html`,
+  `Accept-Language`, `Sec-Fetch-*`, `Upgrade-Insecure-Requests`).
+- On-disk HTTP cache with `ETag`/`Last-Modified` revalidation,
+  `Cache-Control`/`Vary`/`Set-Cookie` handling and size cap; persistent profile
+  for cookies and `localStorage`.
 - Concurrency (`NOC_FETCH_MAX_CONCURRENT`, 64) and redirect
   (`NOC_MAX_REDIRECTS`, 10) limits.
 - WebSocket ws/wss text/binary, ping/pong, close/error.
 
 Partial / missing:
 
-- No HTTP cache/store (only a session-local module/script source cache).
+- The JS `fetch()` path bypasses the disk HTTP cache; streaming body chunks are
+  converted to lossy UTF-8 strings per chunk.
 - No download manager; no content-disposition handling.
 - SameSite is cross-site-approximate, not a full site-for-cookies model.
 - CORS redirect handling is implemented in the JS fetch path; document
@@ -455,8 +520,8 @@ Implemented:
 
 Partial / missing:
 
-- The JS DOM is the live authority; Rust cannot inspect or lay out the final
-  tree without executing JS/render snapshots.
+- The Rust `Document` is the live authority; JS wrappers are handle-based views
+  onto it.
 - Namespace handling is minimal (SVG element class exists, no full namespace
   behavior).
 - Full HTML fragment parsing context nuances are approximated.
@@ -480,7 +545,8 @@ Implemented:
 
 Partial / missing:
 
-- `Worker`/`SharedWorker` not implemented.
+- Dedicated classic `Worker` exists; `SharedWorker`, module workers, nested
+  workers, and full structured-clone transferables are not implemented.
 - Bytecode caching: rquickjs 0.15 exposes `Module::write` only for **evaluated**
   modules; QuickJS rejects writing evaluated modules ("unsupported object
   class"). A pre-eval bytecode API is not exposed. Source caching is implemented;
@@ -491,79 +557,86 @@ Partial / missing:
 Tests: module graph, TLA, timer/fetch ordering, teardown, custom elements,
 WebSocket, source cache and prefetch tests.
 
-## Subsystem D — DOM
+## Subsystem D - DOM
 
 Implemented:
 
-- Data-only node allocation with methods/getters on `Node.prototype`,
-  `Element.prototype`, `HTMLElement.prototype` (perf refactor in session 40).
+- Live DOM is the Rust `src/dom/` core; QuickJS wrappers use integer handles and
+  cached identity per handle.
 - Node/Element/Text/Comment/DocumentFragment/Document, attributes/classList/
-  dataset/style, clone/import, templates.
-- Capture/bubble dispatch (single listener list, see gaps), composedPath,
-  MutationObserver, TreeWalker/NodeIterator, Range/Selection subset.
-- Custom elements lifecycle and basic Shadow DOM/slots.
-- Reflected `hidden`/`isContentEditable`, `HTMLMediaElement`.
+  dataset/style, clone/import/adopt, templates, tree traversal, limits.
+- Capture/target/bubble event dispatch with `eventPhase`, MutationObserver,
+  TreeWalker/NodeIterator, Range/Selection subset, custom elements lifecycle,
+  basic Shadow DOM, reflected URL/string/boolean attributes, DOMParser,
+  Intersection/ResizeObserver.
+- Form-control properties (`value`/`checked`/`selectedIndex`) with live Rust
+  state for projections, form submission, interactive control metadata, and
+  compatibility APIs used by React/Claude/ChatGPT.
 
 Partial / missing:
 
-- Event phases are approximated; capture listeners are not separately ordered.
-- Full Shadow DOM slot eventing, closed-root traversal policy, shadow-aware
-  style/selectors, constructable stylesheets.
-- `compareDocumentPosition`, `normalize`, full `outerHTML`, `insertAdjacentHTML`
-  completeness, Attr/NamedNodeMap fidelity need audit.
-- `HTMLCollection` live semantics are limited.
+- Full Shadow DOM slot assignment/event retargeting, closed-root traversal
+  policy, shadow-aware style/selectors, constructable stylesheets.
+- Some IDL attributes and live HTMLCollection semantics remain approximate.
+- `compareDocumentPosition`/`normalize`/`outerHTML` edge cases need audit.
 
-Relevant symbols: `__make_element_full__` (prototype template),
-`__make_element__` (data-only instances), `__dispatch_event__`, `__pseudo_matches__`,
-`customElements`, `__clone_node__`.
+Relevant symbols: `src/dom/js_bindings.rs`, `Document::set_live_value`,
+`__dispatch_event__`, `customElements`, `__rust_set_live_value__`.
 
-Tests: DOM mutation, events, custom elements, Shadow DOM basics, selector depth.
+Tests: Rust DOM unit tests, JS binding compatibility tests, DOM mutation,
+events, custom elements, Shadow DOM basics, selector depth, live form values.
 
 ## Subsystem E — CSS
 
 Implemented:
 
-- Inline/style element/external stylesheet collection.
-- Display/visibility/custom properties.
-- Type/class/id/universal/attribute selectors, descendant/child/adjacent/general
-  sibling combinators, `:not/:is/:where`, structural pseudos, of-type,
-  nth-last variants.
-- Specificity/order sorting and a rightmost-selector rule index.
-- `getComputedStyle` subset; body text rendering consumes it.
+- Shared Rust CSS engine in `src/dom/css.rs`: inline/style element/external
+  stylesheet collection, display/visibility/custom properties, type/class/id/
+  universal/attribute selectors, descendant/child/adjacent/general-sibling
+  combinators, `:not/:is/:where/:has`, structural pseudos and of-type/nth-last
+  variants, specificity/order sorting, rightmost-selector index, inheritance,
+  `!important`, `var()` resolution, media queries, UA hidden defaults, and
+  basic color/background/font-weight/text-align/text-decoration for layout and
+  projections.
+- A JS `getComputedStyle` subset remains for page compatibility.
 
 Missing:
 
-- Box model/layout properties, margins, padding, borders, width/height,
-  positioning, flexbox/grid.
-- Inheritance and `!important`/origin cascade are incomplete.
-- Media queries, pseudo-elements, dynamic `:hover`/`:focus`, `:has`.
-- No CSSOM beyond a minimal surface.
+- Full box-model/layout property coverage, positioning, flexbox/grid,
+  fragmentation, pseudo-element painting, dynamic `:hover`/`:focus` fidelity,
+  and full CSSOM beyond the compatibility surface.
 
 Tests: `test_css_specificity_combinators_nth_and_custom_properties`,
-`test_css_selector_depth_is_and_not_and_siblings`, live class/style re-render.
+`test_css_selector_depth_is_and_not_and_siblings`, Rust CSS unit tests, live
+class/style re-render, visual projection color/modifier tests.
 
 ## Subsystem F - Shared layout engine
 
-Status: **Partial (55%)**.
+Status: **Partial (62%)**.
 
 `src/dom/layout.rs` builds a mode-independent Rust `LayoutTree` from the shared
 Rust DOM and CSS stylesheet: block/inline flow, basic box model/geometry,
-visibility/hidden skipping, revision-based invalidation, and semantic text
-projection (headings/lists/tables/image alt/blank separators). `run_pipeline`
-and `layout_document` consume it. Text Mode's interactive snapshot still uses
-JS formatting (`INTERACTIVE_JS`) to attach stable control numbers and element
-metadata; migrating that snapshot to consume `LayoutTree` directly is the next
-step before visual/reader projections. Flexbox, Grid, positioning,
-fragmentation, painting, and pixel rendering are not implemented.
+visibility/hidden skipping, revision-based invalidation, semantic text
+projection (headings/lists/tables/image alt/blank separators/form-control
+placeholders), and live form-control values. `src/dom/projection.rs` paints the
+same tree into a bounded terminal-cell `VisualProjection` (colors, backgrounds,
+borders, text and controls). `src/dom/reader.rs` extracts a clean article view
+from the same document/CSS. Text Mode's interactive snapshot still formats its
+control-numbered lines in `INTERACTIVE_JS`; migrating it to consume
+`LayoutTree` directly remains the next convergence step. Flexbox, Grid,
+positioning, fragmentation, pixel painting, and wide-cell-accurate visual layout
+are not implemented.
 
 ## Subsystem G — Browser state
 
 Implemented: URL/navigation, same-document hash/history, pushState/replaceState/
 back/forward, cookies, origin-scoped localStorage with quotas, sessionStorage,
-worker lifecycle, page teardown.
+profile persistence for cookies/localStorage, on-disk HTTP cache, worker
+lifecycle, Cache API basics, IndexedDB object-store basics, page teardown, and
+one page-worker session shared across Text/Visual/Reader projections.
 
-Missing: disk profile, cookie/storage persistence across restarts, Cache API,
-IndexedDB, service workers, bfcache, multi-page/tab model, idle eviction.
+Missing: service workers, bfcache, multi-page/tab model, idle eviction, full
+IndexedDB schema/index/cursor semantics, download manager.
 
 ## Subsystem H — Security
 
@@ -605,12 +678,28 @@ eviction/size policy, idle worker eviction, image/media lifecycle, downloads.
   interactive snapshot metadata, and live ChatGPT/Claude unauthenticated pages
   render usable inputs (ignored baselines). Its line text/control markers are
   still produced by JS snapshot formatting rather than directly by `LayoutTree`.
-- **Visual mode:** not implemented. No graphical dependency chosen yet.
-- **Reader mode:** not implemented.
+  The TUI can switch to Visual/Reader and restores preserved Text snapshot
+  state without reloading.
+- **Visual mode:** partial implementation. `src/dom/projection.rs` paints the
+  shared `LayoutTree` into a bounded terminal cell grid with foreground/
+  background palettes, modifiers, borders, text and control boxes. `noc visual
+  <url>` starts there; `v` switches from a live Text session. This is not a
+  graphical or Servo renderer, has no images/flex/grid/positioning, and does
+  not support mouse interaction in Visual mode (switch back to Text to
+  activate controls).
+- **Reader mode:** partial implementation. `src/dom/reader.rs` extracts a clean
+  article from the shared Rust DOM/CSS; `noc reader <url>` starts there and `r`
+  switches in place. The TUI renders clean lines with `/` search and `n`/`N`
+  jumps. Extraction is deterministic and heuristic, not a full Readability
+  clone, and has no dedicated e-ink device layer.
 
-Mode switching does not create a new session today because there are no other
-modes yet; the TUI retains the worker/session across Back/reload within one
-page.
+Mode switching uses **one** `noc --page-worker` process with the same live
+Rust DOM, JavaScript runtime, cookies, storage and navigation state. The TUI is
+the thin client that changes its projection with `Command::SetView`; the worker
+never refetches the page for a view change (verified by an HTTP request counter
+in `tests/worker_test.rs`). Back/history and reload still create a new page
+load within that same worker process; the TUI retains cached Text state across
+in-session view switches.
 
 ## Test and build status
 
@@ -618,8 +707,10 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  71 lib + 24 noc bin + 122 integration + 4 worker passed
+  75 lib + 25 noc bin + 123 integration + 5 worker passed
 cargo clippy --offline -j 1 --all-targets -- -D warnings
+  clean
+cargo fmt --all -- --check
   clean
 cargo test --offline -j 1 --test real_site_test -- --ignored --test-threads=1
   2 passed (React + Svelte TodoMVC)
@@ -627,7 +718,9 @@ NOC_BASELINE_TIMEOUT_MS=20000 cargo test --offline -j 1 --test baseline_test -- 
   2 passed (ChatGPT + Claude unauthenticated input/snapshot baselines)
 ```
 
-Network-dependent tests are ignored by default and must be run explicitly.
+Network-dependent tests (`tests/real_site_test.rs` React/Svelte TodoMVC and
+`tests/baseline_test.rs` ChatGPT/Claude unauthenticated snapshots) are ignored by
+default and must be run explicitly with `--ignored --test-threads=1`.
 Cross-platform Linux sandbox code was not compiled/tested in this Windows
 environment; the CI workflow is the intended Linux check.
 
@@ -635,33 +728,44 @@ environment; the CI workflow is the intended Linux check.
 
 1. **Text snapshot still has a JS formatting layer.** It runs over the Rust
    DOM/CSS, but `LayoutTree` is not yet the sole source of Text Mode lines and
-   control markers; visual/reader projections need that convergence.
-2. **Large engine files.** The legacy mock removal shrank `src/lib.rs` by
-   thousands of lines, but the pipeline/runtime bridge and runtime shims remain
+   control markers; Visual/Reader now consume the shared document/CSS, but
+   full Text convergence remains open.
+2. **Visual mode is terminal-cell only.** It is useful as a lightweight shared
+   projection but is not a graphical/Servo renderer; wide Unicode cells,
+   complex CSS layout and images are not painted accurately.
+3. **Reader extraction is heuristic.** Container scoring is deterministic and
+   tested on representative HTML, but not a full Readability algorithm and not
+   validated across live article sites yet.
+4. **Large engine files.** The pipeline/runtime bridge and runtime shims remain
    large and hard to review.
-3. **CSS/layout coverage is partial.** Display/visibility/basic block-inline
-   layout work; flexbox/grid/positioning/painting are missing.
-4. **Compression asymmetry.** Blocking document/script/module loads decode
-   gzip/deflate/brotli; async `fetch()` stream bodies do not yet decode
-   compressed responses.
-5. **Bytecode caching blocked by rquickjs API.** Source caching is the current
+5. **CSS/layout coverage is partial.** Display/visibility/basic block-inline
+   layout work; flexbox/grid/positioning/fragmentation/pixel painting are
+   missing.
+6. **Streaming UTF-8 and compression buffer policy.** Async fetch gzip/brotli
+   decode incrementally, but deflate/multi-coding buffer until EOF and chunk
+   values are lossy UTF-8 strings per chunk.
+7. **Bytecode caching blocked by rquickjs API.** Source caching is the current
    mitigation.
-6. **No AppContainer/namespaces/Landlock.** Process boundary is strong crash
+8. **No AppContainer/namespaces/Landlock.** Process boundary is strong crash
    containment, not a complete sandbox.
-7. **No visual/reader mode.** The three-mode architecture is a target, not a
-   current capability.
+9. **Shadow DOM and browser state gaps.** Slots/event retargeting, service
+   workers, bfcache, and full IndexedDB semantics remain incomplete.
 
 ## Recommended next milestones
 
-1. **Finish Text Mode migration to `LayoutTree`.** Have the interactive
-   snapshot consume Rust layout output (with control markers/geometry) instead
-   of JS line formatting; preserve command indices and streaming updates.
-2. **Async fetch decompression and remaining browser compatibility gaps.**
-   Decode compressed streaming bodies, extend Shadow DOM slots/live collections
-   and CSSOM/DOM IDL coverage as live-site tests require.
-3. **Visual renderer foundation** after layout; choose a minimal GUI stack and
-   document the dependency/ADR.
-4. **Reader extraction** over the shared document/session.
+1. **Finish Text Mode migration to the semantic tree.** Have the interactive
+   snapshot consume Rust semantic/layout projection (with stable control
+   markers and metadata) instead of JS line formatting.
+2. **Graphical Visual mode ADR/implementation.** Choose and document a minimal
+   GUI/Servo dependency if pixel rendering is required; keep the terminal-cell
+   Visual projection as the lightweight default. Add flex/grid/positioning and
+   wide-cell-accurate painting.
+3. **Reader/e-ink follow-up.** Validate extraction on real articles, add
+   controls for font/theme/e-ink refresh policy, and keep it a thin client of
+   the same session.
+4. **Remaining browser compatibility gaps.** Extend Shadow DOM slots/live
+   collections, CSSOM/DOM IDL coverage, streaming UTF-8 handling and full IDB
+   behavior as live-site tests require.
 5. **Security confinement** next layer (AppContainer/Landlock) and reproducible
    cross-platform sandbox tests.
 6. **Benchmark harness** for startup/idle/load/CPU/teardown across modes.

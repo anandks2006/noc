@@ -1,6 +1,21 @@
 # NOC Spike - Progress Log
 
-## Status: Session 54 - Rust DOM default, mock removal, ChatGPT/Claude baselines (2026-12-19)
+## Status: Session 55 - Shared Text/Visual/Reader projections + streaming decompression (2026-12-19)
+
+---
+
+## Session 55 - 2026-12-19
+
+Added thin-client projections over the shared page worker and closed the async fetch compression gap.
+
+- **Shared projection protocol:** `ViewMode { Text, Visual, Reader }`, `Command::SetView { mode, width, height }`, `UiEvent::Visual/Reader`, IPC protocol version 3. `SessionDriver` binds the live Rust `Document` + stylesheet and republishes the active projection on command/background updates; view changes keep the same page worker, DOM, JS state and cookies without refetching.
+- **Reader mode:** `src/dom/reader.rs` deterministic extraction/scoring over shared Rust DOM/CSS (title/byline, headings, paragraphs, lists, quotes, pre, tables, image alt; skips nav/header/footer/aside/forms/scripts/hidden nodes). `noc reader <url>` / `r`, clean lines with `/` search and `n`/`N`.
+- **Visual mode:** `src/dom/projection.rs` terminal-cell projection of shared `LayoutTree` (bounded 240×3000 cells, palettes, bold/underline/italic/dim, backgrounds, borders, alignment, control boxes). `noc visual <url>` / `v`, resize re-projection. Explicitly not a graphical/Servo/pixel renderer.
+- **Live form values:** `Document` stores live `value`/`checked` properties separately from attributes; JS bindings sync input/textarea/select/checkbox/radio setters; `LayoutTree`/Visual read live values. Semantic layout also emits `[value]`, `[ ]`/`[x]`, `[select]` placeholders and textarea placeholder text.
+- **TUI/CLI:** `t`/`v`/`r` switch views in place and preserve Text snapshot lines/elements; status/legend updated; Visual/Reader loading/error handling; Back/history/yank/scroll/quit work in projections.
+- **Streaming fetch decompression:** async `fetch()` stream bodies decode `Content-Encoding` in Rust: gzip/brotli incrementally via shared-sink writers, deflate/multi-coding buffered to EOF with the blocking decoder; identity preserves exact chunk boundaries.
+- **Tests:** 75 lib + 25 bin + 123 integration + 5 worker pass; clippy and `cargo fmt --all -- --check` clean. New tests cover Rust reader extraction/fallback, visual painting/detection of display:none, live JS form values, TUI view switching/rendering, worker session sharing with one HTTP request across Reader→edit→Visual→Text, and gzip/deflate/brotli streamed fetch decoding.
+- **Remaining gaps:** Text snapshot still formats lines/control markers in JS over Rust DOM/CSS rather than consuming `LayoutTree` directly; Visual mode is terminal-cell only (no Servo/images/flex/grid/positioning/pixel layout); Reader is heuristic with no e-ink device layer; Shadow DOM slots/retargeting, full CSS layout, service workers/bfcache, and complete sandboxing remain.
 
 ---
 

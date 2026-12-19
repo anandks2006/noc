@@ -362,6 +362,130 @@ fn test_fetch_streaming_chunks() {
     });
 }
 
+/// Spawn a chunked HTTP/1.1 mock server that emits raw byte chunks with an
+/// optional `Content-Encoding` header (used for streaming decompression tests).
+fn spawn_chunked_encoded_server(
+    content_encoding: &'static str,
+    chunks: Vec<Vec<u8>>,
+    delay_ms: u64,
+) -> String {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind encoded server");
+    std_listener.set_nonblocking(true).expect("set_nonblocking");
+    let addr = std_listener.local_addr().expect("local_addr");
+    let url = format!("http://127.0.0.1:{}/encoded-stream", addr.port());
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("encoded server tokio rt");
+        rt.block_on(async move {
+            let listener =
+                tokio::net::TcpListener::from_std(std_listener).expect("from_std listener");
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let mut req = Vec::new();
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: {content_encoding}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let _ = socket.flush().await;
+                for chunk in chunks {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let _ = socket
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .await;
+                    let _ = socket.write_all(&chunk).await;
+                    let _ = socket.write_all(b"\r\n").await;
+                    let _ = socket.flush().await;
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            }
+        });
+    });
+
+    url
+}
+
+fn split_chunks(bytes: &[u8], parts: usize) -> Vec<Vec<u8>> {
+    let chunk_len = (bytes.len() / parts.max(1)).max(1);
+    bytes
+        .chunks(chunk_len)
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+fn run_streaming_fetch(url: &str) -> String {
+    let template =
+        fs::read_to_string("test_pages/fetch_streaming.html").expect("read fetch_streaming.html");
+    let html = template.replace("__MOCK_URL__", url);
+    run_pipeline(&html).expect("pipeline failed")
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("gzip write");
+    encoder.finish().expect("gzip finish")
+}
+
+fn deflate_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("deflate write");
+    encoder.finish().expect("deflate finish")
+}
+
+fn brotli_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut output = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut output, 4096, 5, 22);
+        encoder.write_all(data).expect("brotli write");
+        encoder.flush().expect("brotli flush");
+    }
+    output
+}
+
+#[test]
+fn test_fetch_streaming_decompresses_gzip_deflate_and_brotli() {
+    timed(
+        "test_fetch_streaming_decompresses_gzip_deflate_and_brotli",
+        || {
+            let body = b"compressed-stream-alpha-beta-gamma-0123456789";
+            let cases: [(&'static str, Vec<u8>); 3] = [
+                ("gzip", gzip_bytes(body)),
+                ("deflate", deflate_bytes(body)),
+                ("br", brotli_bytes(body)),
+            ];
+            for (encoding, compressed) in cases {
+                let url = spawn_chunked_encoded_server(encoding, split_chunks(&compressed, 3), 25);
+                let output = run_streaming_fetch(&url);
+                assert!(
+                    output.ends_with(&format!("|body={}", String::from_utf8_lossy(body))),
+                    "content-encoding {encoding} failed: {output}"
+                );
+            }
+        },
+    );
+}
+
 // ── Session 7: parsed DOM registry + attributes/dataset ──────────────────────
 
 #[test]

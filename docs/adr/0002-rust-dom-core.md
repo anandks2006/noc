@@ -1,7 +1,7 @@
 # ADR 0002 — Rust-authoritative DOM core and shared layout direction
 
-- Status: Accepted (Phases 1, 2, 5, 6 implemented; Phase 3 bindings landed as a handle-based spike; live engine not migrated; Phases 4/7 pending)
-- Date: 2026-12-01
+- Status: Accepted (live engine runs on Rust DOM; Phases 1–6 implemented; Text/Visual/Reader projections share the Rust DOM/CSS/session; Text snapshot formatting still partially in JS; graphical Visual and full CSS layout pending)
+- Date: 2026-12-01 (updated 2026-12-19)
 
 ## Context
 
@@ -56,12 +56,26 @@ and JavaScript DOM mutations update the Rust document directly.
 **Session 54 update:** the legacy JavaScript mock DOM has been removed. The
 live one-shot pipeline and interactive/TUI session now always run on the Rust
 document; `NOC_RUST_DOM`/`NOC_JS_MOCK`/`set_rust_dom_force` no longer exist.
-All local suites (71 lib, 24 bin, 122 integration, 4 worker) and clippy pass,
-and ignored React TodoMVC, Svelte TodoMVC, ChatGPT, and Claude baselines pass
-on the default Rust engine. Text Mode's control-marked snapshot still formats
-lines in `INTERACTIVE_JS` over the Rust DOM/CSS rather than consuming
-`LayoutTree` directly; slots/event retargeting, async streaming decompression,
-and visual/reader modes remain follow-up work.
+All local suites and clippy passed, and ignored React TodoMVC, Svelte TodoMVC,
+ChatGPT, and Claude baselines pass on the default Rust engine.
+
+**Session 55 update:** Text/Visual/Reader are now projections of one live
+page-worker session. `Command::SetView` switches the projection without
+reloading the page (DOM, JS runtime, cookies and state stay in the same worker).
+- `src/dom/projection.rs` projects the shared `LayoutTree` into a bounded
+  terminal cell grid for Visual mode (`noc visual <url>`, `v`). This is a
+  terminal-cell projection, not a graphical/Servo renderer.
+- `src/dom/reader.rs` extracts clean article structure from the shared Rust
+  DOM/CSS for Reader mode (`noc reader <url>`, `r`).
+- `Document` tracks live form-control `value`/`checked` properties so Visual
+  and semantic projections reflect edits without mutating attributes.
+- Async `fetch()` stream bodies decode gzip/brotli incrementally and
+  deflate/multi-coding at EOF (see `HttpStreamDecoder` in `src/lib.rs`).
+
+Remaining gap for this ADR's convergence goal: Text mode's control-marked
+snapshot still formats lines in `INTERACTIVE_JS` over the Rust DOM/CSS instead
+of consuming `LayoutTree` directly. Slots/event retargeting, full CSS
+flex/grid/positioning, and pixel rendering remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently
@@ -72,14 +86,16 @@ and visual/reader modes remain follow-up work.
   true adoption can be added with explicit source ownership.
 - Attribute namespaces are stored per element, but conversion currently copies
   local names/values only.
-- MutationObserver/event/custom-element state is not yet built on the Rust core.
-- Until Phase 3–7 land, there are temporarily two DOM representations: the live
-  JS mock and the new Rust core. The success metric is reducing that to one.
+- MutationObserver/event/custom-element/Shadow DOM state now lives on the Rust
+  core (with remaining slot/retargeting gaps); the old duplicate JS mock DOM
+  representation is gone.
 
-## Non-goals in this phase
+## Non-goals in this phase (historical; see Session 55 update above)
 
-- Switching the live page worker to the Rust DOM.
-- Replacing the JS mock DOM wholesale.
-- Visual/reader rendering.
-- Full CSS specification coverage.
-- GPU or OS sandbox work.
+- Switching the live page worker to the Rust DOM — completed in Session 54.
+- Replacing the JS mock DOM wholesale — completed in Session 54.
+- Visual/reader rendering — terminal-cell projections landed in Session 55;
+  graphical/pixel rendering remains out of scope until a separate ADR.
+- Full CSS specification coverage — still partial (display/visibility/basic
+  block-inline flow only).
+- GPU or OS sandbox work — still out of scope.
