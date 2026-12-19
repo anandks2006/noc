@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-19 (session 63)
+Last updated: 2026-12-19 (session 64)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -677,6 +677,22 @@ style computation, layout, text-renderer migration, visual/reader modes.
   window compositor (headless PPM pixel output exists); fully persistent SW
   cache/registration across process restarts; explicit multi-tab UI; physical
   e-ink hardware transport (PBM/text exports exist).
+
+## Session 64 changes (persistent service-worker registration/cache)
+
+- Worker Cache Storage now loads/saves to
+  `NOC_PROFILE_DIR/service-worker-caches.json` through native worker cache
+  load/save bridges, so cached responses survive worker/page restarts when a
+  persistent profile is enabled (atomic temp-file rename on save).
+- Page bootstrap restores `/__noc_sw_registration__` from localStorage on a
+  later timer and re-registers the saved script/scope, preserving registrations
+  across process restarts while leaving unregister cleanup intact.
+- **Verification:** 96 lib + 27 bin + 128 integration + 6 worker passed; clippy
+  and fmt clean.
+- **Still open:** Windows AppContainer/restricted-token confinement, GUI/Servo
+  window compositor (headless PPM pixel compositor exists), explicit tab-bar UI
+  (multiple live page contexts are retained internally), physical e-ink device
+  transport (PBM/text exports exist), and full W3C service-worker edge semantics.
 
 ## Subsystem A - Networking
 

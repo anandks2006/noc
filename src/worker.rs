@@ -204,6 +204,19 @@ Response.prototype.clone = function () {
     return new Response(this._body, { status: this.status, ok: this.ok });
 };
 var __worker_cache_storage__ = {};
+try {
+    if (typeof __native_worker_cache_load__ === 'function') {
+        var __cached_json = __native_worker_cache_load__();
+        if (__cached_json) __worker_cache_storage__ = JSON.parse(__cached_json) || {};
+    }
+} catch (e) { __worker_cache_storage__ = {}; }
+function __worker_persist_caches__() {
+    try {
+        if (typeof __native_worker_cache_save__ === 'function') {
+            __native_worker_cache_save__(JSON.stringify(__worker_cache_storage__));
+        }
+    } catch (e) {}
+}
 function __worker_cache_key__(request) {
     return typeof request === 'string'
         ? request
@@ -230,6 +243,7 @@ function __worker_open_cache__(name) {
                     status: response && response.status !== undefined ? Number(response.status) : 200,
                     ok: response && response.ok !== undefined ? !!response.ok : true
                 };
+                __worker_persist_caches__();
                 return undefined;
             });
         },
@@ -243,6 +257,7 @@ function __worker_open_cache__(name) {
         },
         delete: function (request) {
             delete store[__worker_cache_key__(request)];
+            __worker_persist_caches__();
             return Promise.resolve(true);
         },
         keys: function () {
@@ -257,7 +272,11 @@ var caches = {
         return Promise.resolve(cache);
     },
     has: function (name) { return Promise.resolve(Object.prototype.hasOwnProperty.call(__worker_cache_storage__, String(name))); },
-    delete: function (name) { delete __worker_cache_storage__[String(name)]; return Promise.resolve(true); },
+    delete: function (name) {
+        delete __worker_cache_storage__[String(name)];
+        __worker_persist_caches__();
+        return Promise.resolve(true);
+    },
     keys: function () { return Promise.resolve(Object.keys(__worker_cache_storage__).map(function (name) { return { name: name }; })); },
     match: function (request) {
         var names = Object.keys(__worker_cache_storage__);
@@ -352,6 +371,33 @@ pub(crate) fn terminate_worker(id: usize) -> bool {
         .remove(&id)
         .map(|worker| worker.tx.send(WorkerCommand::Terminate).is_ok())
         .unwrap_or(false)
+}
+
+fn worker_cache_file() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("NOC_PROFILE_DIR")?;
+    if dir.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(dir).join("service-worker-caches.json"))
+}
+
+fn worker_cache_load() -> String {
+    worker_cache_file()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
+fn worker_cache_save(json: &str) {
+    let Some(path) = worker_cache_file() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
 }
 
 struct WorkerTimer {
@@ -535,6 +581,16 @@ fn worker_context(
             Function::new(ctx.clone(), move || closed.set(true))?,
         )?;
     }
+    globals.set(
+        "__native_worker_cache_load__",
+        Function::new(ctx.clone(), move || -> String { worker_cache_load() })?,
+    )?;
+    globals.set(
+        "__native_worker_cache_save__",
+        Function::new(ctx.clone(), move |json: String| {
+            worker_cache_save(&json);
+        })?,
+    )?;
     globals.set(
         "__native_worker_log__",
         Function::new(ctx.clone(), move |message: String| {

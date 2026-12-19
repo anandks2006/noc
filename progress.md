@@ -1,6 +1,19 @@
 # NOC Spike - Progress Log
 
-## Status: Session 63 - live-context bfcache + service worker cache/clients/sync (2026-12-19)
+## Status: Session 64 - persistent service worker cache/registration (2026-12-19)
+
+---
+
+## Session 64 - 2026-12-19
+
+- **Persistent SW cache:** worker `caches` storage loads/saves JSON via native `__native_worker_cache_load__/save__` to `NOC_PROFILE_DIR/service-worker-caches.json` with atomic temp rename; persists across worker/page restarts with a profile.
+- **Persistent SW registration:** page bootstrap restores `__noc_sw_registration__` from localStorage after startup and re-registers script/scope; unregister clears it.
+- **Verification:** 96 lib + 27 bin + 128 integration + 6 worker pass; clippy/fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open:** Windows AppContainer/restricted-token confinement, GUI/Servo window compositor, explicit tab-bar UI, physical e-ink device transport, full SW edge semantics.
+
+---
+
+## Session 63 - live-context bfcache + service worker cache/clients/sync (2026-12-19)
 
 ---
 

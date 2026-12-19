@@ -1065,6 +1065,17 @@ if (typeof navigator !== 'undefined') {
 }
 globalThis.ServiceWorker = ServiceWorker;
 globalThis.ServiceWorkerRegistration = ServiceWorkerRegistration;
+setTimeout(function () {
+    try {
+        var raw = localStorage.getItem('__noc_sw_registration__');
+        if (raw && !__sw_state__.registration) {
+            var saved = JSON.parse(raw);
+            if (saved && saved.scriptURL) {
+                __service_worker_register__(saved.scriptURL, { scope: saved.scope || '/' });
+            }
+        }
+    } catch (e) {}
+}, 0);
 
 // ── Computed style / matchMedia ────────────────────────────────────────────
 var __BLOCK_TAGS__ = {
