@@ -21,6 +21,12 @@ use crate::{
 pub(crate) const WORKER_BOOTSTRAP: &str = r##"
 var self = globalThis;
 var __worker_listeners__ = {};
+var clients = {
+    claim: function () { return Promise.resolve(); },
+    matchAll: function () { return Promise.resolve([]); }
+};
+var registration = { scope: '/', installing: null, waiting: null, active: null };
+function skipWaiting() { return Promise.resolve(); }
 
 function __worker_add__(type, fn, options) {
     if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
@@ -51,9 +57,76 @@ function importScripts() {
         (0, eval)(code);
     }
 }
+function __worker_dispatch_type__(type, extra) {
+    var event = {
+        type: type, target: self, currentTarget: self,
+        _waits: [],
+        waitUntil: function (promise) { event._waits.push(Promise.resolve(promise)); },
+        respondWith: function (response) { event._responded = Promise.resolve(response); }
+    };
+    if (extra) for (var key in extra) event[key] = extra[key];
+    var list = (__worker_listeners__[type] || []).slice();
+    for (var i = 0; i < list.length; i++) {
+        var entry = list[i];
+        if (entry.once) __worker_remove__(type, entry.fn);
+        try {
+            if (typeof entry.fn === 'function') entry.fn.call(self, event);
+            else entry.fn.handleEvent(event);
+        } catch (e) { __native_worker_log__('[worker listener error] ' + e + '\n' + (e && e.stack ? e.stack : '')); }
+    }
+    if (typeof self['on' + type] === 'function') {
+        try { self['on' + type].call(self, event); }
+        catch (e) { __native_worker_log__('[worker on' + type + ' error] ' + e + '\n' + (e && e.stack ? e.stack : '')); }
+    }
+    return event;
+}
 function __dispatch_worker_message__(json) {
     var data;
     try { data = JSON.parse(json); } catch (e) { data = json; }
+    if (data && typeof data === 'object' && data.__noc_sw_event__) {
+        var swType = String(data.__noc_sw_event__);
+        if (swType === 'fetch') {
+            var request = {
+                url: String(data.url || ''), method: String(data.method || 'GET'),
+                headers: data.headers || {}, body: null, mode: 'same-origin', credentials: 'same-origin',
+                text: function () { return Promise.resolve(String(data.body || '')); },
+                json: function () { return Promise.resolve(JSON.parse(String(data.body || 'null'))); }
+            };
+            var fetchEvent = __worker_dispatch_type__('fetch', { request: request });
+            var id = data.id;
+            if (!fetchEvent._responded) {
+                postMessage({ __noc_sw_reply__: id, passthrough: true });
+                return;
+            }
+            Promise.resolve(fetchEvent._responded).then(function (resp) {
+                if (!resp) {
+                    postMessage({ __noc_sw_reply__: id, passthrough: true });
+                    return;
+                }
+                var status = resp.status === undefined ? 200 : Number(resp.status);
+                var ok = resp.ok === undefined ? (status >= 200 && status < 300) : !!resp.ok;
+                var headers = {};
+                try {
+                    if (resp.headers && typeof resp.headers.forEach === 'function') {
+                        resp.headers.forEach(function (value, key) { headers[key] = value; });
+                    } else if (resp.headers && typeof resp.headers === 'object') {
+                        for (var hk in resp.headers) if (typeof resp.headers[hk] === 'string') headers[hk] = resp.headers[hk];
+                    }
+                } catch (e) {}
+                return Promise.resolve(resp.text ? resp.text() : String(resp)).then(function (body) {
+                    postMessage({ __noc_sw_reply__: id, status: status, ok: ok, body: String(body), headers: headers });
+                });
+            }).catch(function (e) {
+                postMessage({ __noc_sw_reply__: id, passthrough: true, error: String(e) });
+            });
+            return;
+        }
+        var lifecycle = __worker_dispatch_type__(swType, {});
+        Promise.all(lifecycle._waits).catch(function (e) {
+            __native_worker_log__('[sw waitUntil error] ' + e);
+        });
+        return;
+    }
     var event = { type: 'message', data: data, target: self, currentTarget: self };
     var list = (__worker_listeners__['message'] || []).slice();
     for (var i = 0; i < list.length; i++) {
@@ -69,12 +142,28 @@ function __dispatch_worker_message__(json) {
         catch (e) { __native_worker_log__('[worker onmessage error] ' + e + '\n' + (e && e.stack ? e.stack : '')); }
     }
 }
-function Response(body, status, ok) {
+function Response(body, init, ok) {
+    init = init || {};
     this._body = body === undefined ? '' : String(body);
-    this.status = status === undefined ? 200 : Number(status);
-    this.ok = ok === undefined ? (this.status >= 200 && this.status < 300) : !!ok;
+    if (typeof init === 'object') {
+        this.status = init.status === undefined ? 200 : Number(init.status);
+        this.ok = init.ok === undefined ? (this.status >= 200 && this.status < 300) : !!init.ok;
+        this.headers = init.headers || {};
+    } else {
+        this.status = init === undefined ? 200 : Number(init);
+        this.ok = ok === undefined ? (this.status >= 200 && this.status < 300) : !!ok;
+        this.headers = {};
+    }
     this.statusText = '';
-    this.headers = { get: function () { return null; }, has: function () { return false; } };
+    if (typeof this.headers.get !== 'function') {
+        var rawHeaders = this.headers;
+        this.headers = {
+            _map: rawHeaders,
+            get: function (name) { return this._map[String(name).toLowerCase()] || this._map[name] || null; },
+            has: function (name) { return this.get(name) !== null; },
+            forEach: function (fn) { for (var k in this._map) fn(this._map[k], k); }
+        };
+    }
 }
 Response.prototype.text = function () { return Promise.resolve(this._body); };
 Response.prototype.json = function () { return Promise.resolve(JSON.parse(this._body)); };

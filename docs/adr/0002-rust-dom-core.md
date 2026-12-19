@@ -89,10 +89,13 @@ has indexes/cursors/range and unique queries. **Session 58 update:** slotchange
 scheduling, IDB transaction/upgrade rollback, grid `repeat`/`minmax` tracks,
 and basic `:host`/`::part` matching landed. **Session 59 update:** shadow CSS scoping and constructable/adopted
 stylesheets, grid areas/column spans, flex justify/align, and a device-agnostic
-e-ink export helper landed. Remaining convergence gaps: JS still supplies
-`ElementInfo` metadata, grid auto-fit/dense/row spans, graphical pixel
-rendering, browser-state projects (service workers/bfcache), OS confinement,
-and physical e-ink transport remain follow-up work.
+e-ink export helper landed. **Session 60 update:** service-worker lifecycle + same-origin GET fetch
+interception subset, grid auto-fit/dense/row spans, `:host-context`/`::slotted`
+and document-level `::part` CSS, and Linux Landlock write restrictions landed.
+Remaining convergence gaps: JS still supplies `ElementInfo` metadata, true
+bfcache/multi-tab JS state suspension, Windows AppContainer confinement,
+graphical pixel rendering, full service-worker offline lifecycle, and physical
+e-ink transport remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently

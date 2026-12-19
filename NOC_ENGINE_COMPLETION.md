@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-19 (session 59)
+Last updated: 2026-12-19 (session 60)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -52,11 +52,11 @@ reloading the page.
 | DOM | 84% | Partial | Data-only Rust-backed nodes + prototype methods, reflected URL/string attributes, DOMParser, Intersection/ResizeObserver, full capture/target/bubble event phases, target-first composedPath with closed-shadow filtering, custom elements, Shadow DOM slots/assignedNodes/assignedElements/getRootNode(composed)/slotchange scheduling, event retargeting, strict shadow CSS scoping with `<style>`/adopted stylesheets, `CSSStyleSheet`/`replaceSync`/`insertRule`/`deleteRule`, `:host`/`::part` matching, live form-control value/checked state synced to Rust. Some IDL attributes and live-collection semantics remain. |
 | Rust DOM core | 93% | Partial | Sole live DOM engine (mock removed): arena/generational ids, tree ops, attributes, text, clone/import/adopt, revision, limits, html5ever conversion, handle-based bindings (events, MutationObserver, custom elements, slots/shadow, HTML interfaces, TreeWalker/NodeIterator, Range/Selection, attributes/relList, template content, HTML parsing, form controls, link resource load events), live form property state, adopted stylesheet state, stable interactive control registry, and compatibility APIs used by React/Claude/ChatGPT. Some IDL/live-collection and full shadow CSS details remain. |
 | Rust CSS style engine (new) | 65% | Partial | Parser, selector engine (combinators, attribute operators, `:is/:not/:where/:has`, nth-child variants, of-type, empty/root, basic `:host`/`::part`), cascade/specificity, inheritance, custom properties with `var()` resolution, inline styles, media queries, UA defaults for hidden/script/style/head, basic color/background/font-weight/text-align/text-decoration exposure to layout, scoped shadow-root style computation (shadow styles + adopted styles only, host inheritance), and constructable stylesheets. No full property set or full CSS Grid semantics. |
-| CSS | 48% | Partial | Rust CSS engine drives `LayoutTree` and projections (display flex/inline-flex with justify-content/align-items, grid/inline-grid with px/`fr`/auto/`minmax`/`repeat`, grid-template-areas, grid-column spans, column/row gaps, position relative/absolute/fixed with offsets); a JS `getComputedStyle` subset remains for page compatibility. No auto-fit/dense grid, full box-model semantics, pseudo-element painting, or dynamic `:hover`/`:focus`. |
-| Shared layout engine | 78% | Partial | Rust layout tree with block/inline flow, flex row/column (+reverse/gap/justify/align), grid tracks (px/`fr`/auto/`minmax`/`repeat`) with areas/column spans/gaps, relative/absolute/fixed offsets, visibility and hidden handling, box model/geometry, invalidation, semantic text projection with control placeholders/markers, live form values, shadow/slot flattened children, terminal-cell Visual painting, and Rust Reader extraction over the shared Rust DOM/CSS. No auto-fit/dense grid, full positioning/fragmentation, or pixel painting. |
+| CSS | 51% | Partial | Rust CSS engine drives `LayoutTree` and projections (display flex/inline-flex with justify-content/align-items, grid/inline-grid with px/`fr`/auto/`minmax`/`repeat`/auto-fill/auto-fit/grid-template-areas/grid-column/grid-row spans/dense flow, column/row gaps, position relative/absolute/fixed with offsets); a JS `getComputedStyle` subset remains for page compatibility. No full box-model semantics, pseudo-element painting, or dynamic `:hover`/`:focus`. |
+| Shared layout engine | 80% | Partial | Rust layout tree with block/inline flow, flex row/column (+reverse/gap/justify/align), grid tracks (px/`fr`/auto/`minmax`/`repeat`/auto-fill/auto-fit) with areas/row+column spans/dense flow/gaps, relative/absolute/fixed offsets, visibility and hidden handling, box model/geometry, invalidation, semantic text projection with control placeholders/markers, live form values, shadow/slot flattened children, terminal-cell Visual painting, and Rust Reader extraction over the shared Rust DOM/CSS. No full positioning/fragmentation or pixel painting. |
 | E-ink export helper | 45% | Partial | `src/eink.rs` provides deterministic word wrap and `render_eink_article` plain-text export for device adapters; TUI `--eink`/`e` profile renders 72 columns. No physical hardware transport/protocol. |
-| Browser state | 74% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, IndexedDB object stores with indexes/cursors/range queries/unique/autoIncrement basics, transaction snapshot/abort rollback and upgrade rollback, Cache API, dedicated classic Workers. No service workers, bfcache, or multi-tab state. |
-| Security | 55% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy. No AppContainer, namespaces, or Landlock. |
+| Browser state | 78% | Partial | Navigation/hash/history, cookies, storage quotas, profile persistence for cookies/`localStorage`, HTTP cache, IndexedDB object stores with indexes/cursors/range queries/unique/autoIncrement basics, transaction snapshot/abort rollback and upgrade rollback, Cache API, dedicated classic Workers, and a Service Worker subset (registration, install/activate lifecycle in a worker thread, same-origin GET fetch interception via `respondWith`, ready/unregister). No bfcache/multi-tab, SW offline cache/navigation preload/background sync. |
+| Security | 61% | Partial | Worker process, Job Object/rlimits/seccomp, scrubbed env, policy, Linux Landlock write-restriction (profile/temp paths, Landlock ABI v1+). No Windows AppContainer, Linux namespaces, or Windows restricted-token confinement. |
 | Resource management | 46% | Partial | Heap/time/module/request limits, worker kill, source cache, visual projection row cap, project/session limits. No cache eviction policy, idle worker eviction, downloads, media. |
 | Text mode | 88% | Implemented subset | Wrapping, controls, forms, search, yank, history, mouse, Ctrl+C teardown, and in-place switching to Visual/Reader over the same page worker; Rust `text.rs` produces Text lines/control markers from the shared DOM/CSS/registry; JS only scans controls and supplies metadata. Live unauthenticated ChatGPT homepage and Claude login form pass ignored baselines. |
 | Visual mode | 32% | Partial | `noc visual <url>` and `v`: terminal-cell projection of the shared Rust `LayoutTree` (wide-cell-aware text, foreground/background palettes, modifiers, borders, control boxes/markers, scrolling, resize re-projection, click-marker -> shared control activation). Not a graphical/Servo or pixel renderer; no images, CSS Grid, or complex paint. |
@@ -597,6 +597,37 @@ style computation, layout, text-renderer migration, visual/reader modes.
   Visual rendering, grid auto-fit/dense/row spans, and physical e-ink hardware
   transport (device-agnostic export helper exists).
 
+## Session 60 changes (service worker subset, auto-fit/dense grid, slotted CSS, Landlock)
+
+- **Service Worker subset.** Added `navigator.serviceWorker`
+  (`register`, `getRegistration`, `getRegistrations`, `ready`, `unregister`),
+  `ServiceWorkerRegistration`/`ServiceWorker`, worker-thread install/activate
+  event dispatch, and same-origin GET fetch interception through
+  `FetchEvent.respondWith()` with response serialization and fallback to normal
+  fetch when no handler responds. Worker bootstrap now supports lifecycle and
+  fetch control events plus a richer `Response` constructor. Integration test
+  registers a local `/sw.js`, awaits `ready`, intercepts `/intercepted` with
+  status 201/body `from-sw`, verifies `/native` falls through, and unregisters.
+  This is a subset: no offline cache/navigation preload/background sync/clients.
+- **Grid auto-fit/dense/row spans.** Added `repeat(auto-fill/auto-fit,
+  minmax(...))`, sparse vs `grid-auto-flow: dense` placement, row-span height
+  reservation, and tests for auto-fill columns and row-spanning items.
+- **Shadow CSS edge selectors.** Added `:host-context(...)`, `::slotted(...)`,
+  and document-level `::part(...)` rules applied into matching shadow trees;
+  shadow test covers `:host-context`, `::part`, and `::slotted` matching.
+- **Linux Landlock.** `apply_worker_limits` now installs a Landlock ABI v1+
+  ruleset restricting filesystem writes to `NOC_PROFILE_DIR` and the temp dir
+  while keeping reads/network available; failures are best-effort and
+  `NOC_LANDLOCK=0` disables. Windows code is unchanged (no AppContainer yet);
+  Linux path is compiled/tested by Linux CI, not this Windows host.
+- **Verification:** 94 lib + 27 bin + 128 integration + 5 worker passed; clippy
+  and `cargo fmt --all -- --check` clean; ignored React/Svelte TodoMVC and
+  ChatGPT/Claude baselines pass.
+- **Still open:** true bfcache/multi-tab live JS suspension, Windows
+  AppContainer/restricted-token confinement, graphical Servo/pixel Visual
+  renderer, full service-worker offline/cache lifecycle, advanced shadow CSS
+  (`@import`/nested scopes), and physical e-ink transport.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -861,7 +892,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  93 lib + 27 noc bin + 127 integration + 5 worker passed
+  94 lib + 27 noc bin + 128 integration + 5 worker passed
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
 cargo fmt --all -- --check
@@ -894,19 +925,21 @@ environment; the CI workflow is the intended Linux check.
 4. **Large engine files.** The pipeline/runtime bridge and runtime shims remain
    large and hard to review.
 5. **CSS/layout coverage is partial.** Block/inline, flex row/column with
-   gaps/justify/align, grid tracks with areas/column spans, and basic
-   positioning work; grid auto-fit/dense/row spans, flex wrapping completeness,
+   gaps/justify/align, grid tracks with areas/row+column spans and auto-fit/
+   dense flow, and basic positioning work; flex wrapping completeness,
    fragmentation and pixel painting are missing.
 6. **Streaming buffer policy.** Gzip/brotli/zlib/raw-deflate decode
    incrementally with UTF-8 buffering; multi-coding headers still buffer until
    EOF.
 7. **Bytecode caching blocked by rquickjs API.** Source caching is the current
    mitigation.
-8. **No AppContainer/namespaces/Landlock.** Process boundary is strong crash
-   containment, not a complete sandbox.
-9. **Browser state gaps.** Service workers, bfcache/multi-tab, and full
-   IndexedDB transaction/upgrade rollback semantics remain unimplemented.
-   Shadow CSS scoping/`::part` and full shadow-aware selectors are partial.
+8. **No AppContainer/namespaces.** Linux adds Landlock write restrictions
+   (not compiled/tested on this Windows host; covered by Linux CI target);
+   Windows AppContainer/restricted-token confinement is still absent.
+9. **Browser state gaps.** Service Worker subset covers lifecycle and
+   same-origin GET `respondWith`, but offline cache/navigation preload/background
+   sync, bfcache/multi-tab live JS suspension, and full SW lifecycle semantics
+   remain unimplemented. Shadow CSS edge scoping remains partial.
 
 ## Recommended next milestones
 

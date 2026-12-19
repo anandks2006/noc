@@ -517,7 +517,20 @@ pub fn compute_styles(
             scoped_css.push('\n');
             scoped_css.push_str(adopted);
         }
-        let scoped_sheet = parse_stylesheet(&scoped_css);
+        let mut scoped_sheet = parse_stylesheet(&scoped_css);
+        let mut part_sheet = Stylesheet::new();
+        for rule in &document_sheet.rules {
+            if rule
+                .selectors
+                .iter()
+                .any(|selector| selector.to_ascii_lowercase().contains("::part"))
+            {
+                part_sheet.rules.push(rule.clone());
+            }
+        }
+        if !part_sheet.rules.is_empty() {
+            scoped_sheet.extend(part_sheet);
+        }
         let scoped_matches =
             match_rules_for_tree(document, &scoped_sheet, shadow_root, Some(host), viewport);
         compute_node_style(

@@ -839,7 +839,124 @@ fn apply_worker_limits() {
         let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
     }
     #[cfg(target_os = "linux")]
-    install_seccomp_filter();
+    {
+        install_landlock_write_restriction();
+        install_seccomp_filter();
+    }
+}
+
+/// Linux: restrict filesystem writes to the profile/temp directories with
+/// Landlock (ABI v1+). Reads stay available so TLS/system libraries and
+/// file:// assets keep working; kernels without Landlock continue with the
+/// process/seccomp boundary. Set NOC_LANDLOCK=0 to disable explicitly.
+#[cfg(target_os = "linux")]
+fn install_landlock_write_restriction() {
+    if std::env::var("NOC_LANDLOCK").is_ok_and(|value| value == "0") {
+        return;
+    }
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    const WRITE_FILE: u64 = 1 << 1;
+    const REMOVE_DIR: u64 = 1 << 4;
+    const REMOVE_FILE: u64 = 1 << 5;
+    const MAKE_CHAR: u64 = 1 << 6;
+    const MAKE_DIR: u64 = 1 << 7;
+    const MAKE_REG: u64 = 1 << 8;
+    const MAKE_SOCK: u64 = 1 << 9;
+    const MAKE_FIFO: u64 = 1 << 10;
+    const MAKE_BLOCK: u64 = 1 << 11;
+    const MAKE_SYM: u64 = 1 << 12;
+    const REFER: u64 = 1 << 13;
+    const TRUNCATE: u64 = 1 << 14;
+
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+    }
+    #[repr(C)]
+    struct PathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
+
+    let abi = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<RulesetAttr>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi < 1 {
+        return;
+    }
+    let mut handled = WRITE_FILE
+        | REMOVE_DIR
+        | REMOVE_FILE
+        | MAKE_CHAR
+        | MAKE_DIR
+        | MAKE_REG
+        | MAKE_SOCK
+        | MAKE_FIFO
+        | MAKE_BLOCK
+        | MAKE_SYM;
+    if abi >= 2 {
+        handled |= REFER;
+    }
+    if abi >= 3 {
+        handled |= TRUNCATE;
+    }
+    let attr = RulesetAttr {
+        handled_access_fs: handled,
+    };
+    let ruleset_fd = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr as *const RulesetAttr,
+            std::mem::size_of::<RulesetAttr>(),
+            0u32,
+        )
+    };
+    if ruleset_fd < 0 {
+        return;
+    }
+    let ruleset_fd = ruleset_fd as i32;
+    let mut allowed_paths = Vec::new();
+    if let Some(profile) = std::env::var_os("NOC_PROFILE_DIR") {
+        allowed_paths.push(std::path::PathBuf::from(profile));
+    }
+    allowed_paths.push(std::env::temp_dir());
+    for path in allowed_paths {
+        let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+            continue;
+        };
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            continue;
+        }
+        let rule = PathBeneathAttr {
+            allowed_access: handled,
+            parent_fd: fd,
+        };
+        unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &rule as *const PathBeneathAttr,
+                0u32,
+            );
+            libc::close(fd);
+        }
+    }
+    unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32);
+        libc::close(ruleset_fd);
+    }
 }
 
 /// Linux: deny process creation, namespace/mount manipulation, tracing, and

@@ -1837,6 +1837,33 @@ fn matches_pseudo(
                     .unwrap_or(true)
             }
         }
+        "host-context" => {
+            if document.shadow_root_for_host(node_id).is_none() {
+                false
+            } else if let Some(arg) = pseudo.argument.as_deref() {
+                let mut current = Some(node_id);
+                while let Some(candidate) = current {
+                    if selector_list_matches_node(document, candidate, arg) {
+                        return true;
+                    }
+                    current = document.parent(candidate).ok().flatten();
+                }
+                false
+            } else {
+                false
+            }
+        }
+        "::slotted" | "slotted" => {
+            if document.assigned_slot(node_id).is_none() {
+                false
+            } else {
+                pseudo
+                    .argument
+                    .as_deref()
+                    .map(|arg| selector_list_matches_node(document, node_id, arg))
+                    .unwrap_or(true)
+            }
+        }
         "part" | "::part" => {
             let Some(arg) = pseudo.argument.as_deref() else {
                 return false;

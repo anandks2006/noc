@@ -1,6 +1,17 @@
 # NOC Spike - Progress Log
 
-## Status: Session 59 - shadow CSS scoping, constructable sheets, grid areas/spans, flex alignment (2026-12-19)
+## Status: Session 60 - service worker subset, auto-fit/dense grid, slotted CSS, Landlock (2026-12-19)
+
+---
+
+## Session 60 - 2026-12-19
+
+- **Service Worker subset:** `navigator.serviceWorker.register/getRegistration/getRegistrations/ready/unregister`, `ServiceWorkerRegistration`/`ServiceWorker`, worker-thread install/activate lifecycle events, same-origin GET fetch interception via `FetchEvent.respondWith()` with response serialization and fallthrough when unhandled, worker bootstrap lifecycle/fetch event dispatch and richer `Response` constructor. Integration test registers local `/sw.js`, awaits ready, intercepts `/intercepted` (status 201/body from-sw), verifies `/native` falls through, and unregisters.
+- **Grid auto-fit/dense/row spans:** `repeat(auto-fill/auto-fit, minmax(...))`, sparse vs `grid-auto-flow: dense`, row-span height reservation; tests for auto-fill columns and row-spanning items.
+- **Shadow CSS edge selectors:** added `:host-context(...)`, `::slotted(...)`, and document-level `::part(...)` rules injected into matching shadow trees; updated shadow style test.
+- **Linux Landlock:** worker limits install a Landlock ABI v1+ ruleset restricting filesystem writes to `NOC_PROFILE_DIR`/temp while keeping reads/network; best-effort and `NOC_LANDLOCK=0` disables. Windows host does not compile the cfg(target_os="linux") path; Linux CI target covers it.
+- **Verification:** 94 lib + 27 bin + 128 integration + 5 worker pass; clippy and fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open:** true bfcache/multi-tab JS suspension, Windows AppContainer/restricted-token confinement, graphical Servo/pixel Visual renderer, service-worker offline cache/navigation preload/background sync, advanced shadow CSS, physical e-ink hardware transport.
 
 ---
 

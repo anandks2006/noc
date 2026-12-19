@@ -833,6 +833,10 @@ function __noc_worker_deliver__(id, json) {
     if (!worker) return;
     var data;
     try { data = JSON.parse(json); } catch (e) { data = json; }
+    if (worker._swOnReply && data && data.__noc_sw_reply__ !== undefined) {
+        worker._swOnReply(data);
+        return;
+    }
     var event = { type: 'message', data: data, target: worker, currentTarget: worker };
     worker.dispatchEvent(event);
     if (typeof worker.onmessage === 'function') {
@@ -863,6 +867,142 @@ function __noc_worker_closed__(id) {
         try { worker.onclose.call(worker, event); } catch (e) {}
     }
 }
+
+// Service Worker subset: registration, install/activate lifecycle in a worker
+// thread, and same-origin GET fetch interception through respondWith().
+var __sw_state__ = {
+    registration: null,
+    nextId: 1,
+    pending: {},
+    bypass: false,
+    readyResolve: null,
+    readyPromise: null
+};
+function __sw_reply_handler__(data) {
+    var pending = __sw_state__.pending[data.__noc_sw_reply__];
+    if (!pending) return;
+    delete __sw_state__.pending[data.__noc_sw_reply__];
+    clearTimeout(pending.timer);
+    if (data.passthrough) {
+        pending.resolve(null);
+        return;
+    }
+    pending.resolve(new Response(data.body || '', {
+        status: data.status === undefined ? 200 : data.status,
+        headers: data.headers || {},
+        url: pending.url
+    }));
+}
+function ServiceWorker(worker, scriptURL, scope) {
+    this._worker = worker;
+    this.scriptURL = scriptURL;
+    this.scope = scope;
+    this.state = 'installing';
+}
+ServiceWorker.prototype.postMessage = function (message) {
+    if (this._worker) this._worker.postMessage(message);
+};
+function ServiceWorkerRegistration(scriptURL, scope, worker) {
+    this.scriptURL = scriptURL;
+    this.scope = scope;
+    this.installing = null;
+    this.waiting = null;
+    this.active = null;
+    this._worker = worker;
+}
+ServiceWorkerRegistration.prototype.unregister = function () {
+    try { if (this._worker) this._worker.terminate(); } catch (e) {}
+    if (__sw_state__.registration === this) __sw_state__.registration = null;
+    try { localStorage.removeItem('__noc_sw_registration__'); } catch (e) {}
+    return Promise.resolve(true);
+};
+ServiceWorkerRegistration.prototype.update = function () { return Promise.resolve(this); };
+function __service_worker_register__(url, options) {
+    var absolute = __resolve_document_url__(String(url));
+    var scope = options && options.scope
+        ? __resolve_document_url__(String(options.scope))
+        : absolute.replace(/[^/]*$/, '');
+    __sw_state__.bypass = true;
+    var check;
+    try { check = fetch(absolute); } catch (e) { __sw_state__.bypass = false; return Promise.reject(e); }
+    __sw_state__.bypass = false;
+    return Promise.resolve(check).then(function (resp) {
+        if (resp && resp.ok === false) {
+            throw new TypeError('ServiceWorker registration failed: HTTP ' + resp.status);
+        }
+        return resp && resp.text ? resp.text() : '';
+    }).then(function () {
+        var worker = new Worker(absolute);
+        worker._swOnReply = __sw_reply_handler__;
+        var registration = new ServiceWorkerRegistration(absolute, scope, worker);
+        var sw = new ServiceWorker(worker, absolute, scope);
+        registration.installing = sw;
+        __sw_state__.registration = registration;
+        try {
+            localStorage.setItem('__noc_sw_registration__', JSON.stringify({ scriptURL: absolute, scope: scope }));
+        } catch (e) {}
+        setTimeout(function () { worker.postMessage({ __noc_sw_event__: 'install' }); }, 0);
+        setTimeout(function () {
+            worker.postMessage({ __noc_sw_event__: 'activate' });
+            sw.state = 'activated';
+            registration.installing = null;
+            registration.active = sw;
+            if (__sw_state__.readyResolve) {
+                var resolve = __sw_state__.readyResolve;
+                __sw_state__.readyResolve = null;
+                resolve(registration);
+            }
+        }, 10);
+        return registration;
+    });
+}
+function __service_worker_intercept_fetch__(request) {
+    if (__sw_state__.bypass) return null;
+    var registration = __sw_state__.registration;
+    if (!registration || !registration.active || !registration.active._worker
+        || registration.active._worker._closed) return null;
+    if (request.method !== 'GET' && request.method !== 'HEAD') return null;
+    if (String(request.url).indexOf(registration.scope) !== 0) return null;
+    var id = __sw_state__.nextId++;
+    var worker = registration.active._worker;
+    return new Promise(function (resolve) {
+        var timer = setTimeout(function () {
+            delete __sw_state__.pending[id];
+            resolve(null);
+        }, 300);
+        __sw_state__.pending[id] = { resolve: resolve, timer: timer, url: request.url };
+        worker.postMessage({
+            __noc_sw_event__: 'fetch', id: id, url: request.url,
+            method: request.method, headers: {}, body: ''
+        });
+    });
+}
+var __service_worker_container__ = {
+    register: function (url, options) { return __service_worker_register__(url, options); },
+    getRegistration: function (scope) {
+        var registration = __sw_state__.registration;
+        return Promise.resolve(registration && (!scope || registration.scope.indexOf(String(scope)) === 0)
+            ? registration : undefined);
+    },
+    getRegistrations: function () {
+        return Promise.resolve(__sw_state__.registration ? [__sw_state__.registration] : []);
+    },
+    addEventListener: function () {},
+    removeEventListener: function () {},
+    controller: null,
+    ready: null
+};
+__sw_state__.readyPromise = new Promise(function (resolve) { __sw_state__.readyResolve = resolve; });
+__service_worker_container__.ready = __sw_state__.readyPromise;
+if (typeof navigator !== 'undefined') {
+    try {
+        Object.defineProperty(navigator, 'serviceWorker', {
+            value: __service_worker_container__, configurable: true
+        });
+    } catch (e) { navigator.serviceWorker = __service_worker_container__; }
+}
+globalThis.ServiceWorker = ServiceWorker;
+globalThis.ServiceWorkerRegistration = ServiceWorkerRegistration;
 
 // ── Computed style / matchMedia ────────────────────────────────────────────
 var __BLOCK_TAGS__ = {

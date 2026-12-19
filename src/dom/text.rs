@@ -740,13 +740,21 @@ mod tests {
         document
             .set_text_content(
                 style,
-                "span { font-weight: bold; } :host { display: block; } ::part(label) { color: #00ff00; }",
+                "span { font-weight: bold; } :host { display: block; }",
             )
             .unwrap();
         document.append_child(root, style).unwrap();
         document.append_child(host, light).unwrap();
-        // A document-level span rule must not leak into the shadow tree.
-        let stylesheet = parse_stylesheet("span { color: #123456; }");
+        let body = document
+            .query_selector(document.root(), "body")
+            .unwrap()
+            .unwrap();
+        document.set_attribute(body, "class", "dark").unwrap();
+        // Document-level span rule must not leak into the shadow tree, while
+        // ::part and :host-context selectors apply across the boundary.
+        let stylesheet = parse_stylesheet(
+            "span { color: #123456; } ::part(label) { color: #00ff00; } :host-context(.dark) { margin-top: 4px; }",
+        );
         let projection = project_text(&document, &stylesheet, (1200, 800));
         assert!(
             projection.text.contains("light-text"),
@@ -763,6 +771,8 @@ mod tests {
         assert_eq!(computed.get("font-weight"), Some("bold"));
         let host_style = crate::dom::compute_style(&document, &stylesheet, host, (1200, 800));
         assert_eq!(host_style.get("display"), Some("block"));
+        assert_eq!(host_style.get("margin-top"), Some("4px"));
+        assert!(document.matches_selector(light, "::slotted(b)").unwrap());
     }
 
     #[test]

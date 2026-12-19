@@ -5632,6 +5632,20 @@ function __cors_validate_response__(response, credentialsInclude) {
 
 function fetch(input, init) {
     var request = input instanceof Request ? input : new Request(input, init);
+    if (typeof __service_worker_intercept_fetch__ === 'function') {
+        var intercepted = __service_worker_intercept_fetch__(request);
+        if (intercepted) {
+            return intercepted.then(function (response) {
+                if (response) return response;
+                return __noc_fetch_base__(input, init);
+            });
+        }
+    }
+    return __noc_fetch_base__(input, init);
+}
+
+function __noc_fetch_base__(input, init) {
+    var request = input instanceof Request ? input : new Request(input, init);
     return new Promise(function (resolve, reject) {
         var scheme = __fetch_scheme__(request.url);
         if (scheme !== 'http:' && scheme !== 'https:') {

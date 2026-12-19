@@ -2594,6 +2594,82 @@ fn test_shadow_dom_basics() {
 }
 
 #[test]
+fn test_service_worker_registration_and_fetch_intercept() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind sw server");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://127.0.0.1:{}/", addr.port());
+    let html = r#"<!DOCTYPE html><html><body><script>
+        navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(function (reg) {
+            return navigator.serviceWorker.ready.then(function (ready) {
+                return fetch('/intercepted').then(function (res) {
+                    return res.text().then(function (body) {
+                        return fetch('/native').then(function (r2) {
+                            return r2.text().then(function (native) {
+                                return navigator.serviceWorker.getRegistration().then(function (reg) {
+                                    return reg.unregister();
+                                }).then(function () {
+                                    document.body.innerText =
+                                        'sw=' + body + '|status=' + res.status +
+                                        '|native=' + native + '|active=' +
+                                        (ready.active && ready.active.state === 'activated');
+                                });
+                            });
+                        });
+                    });
+                });
+            });
+        }).catch(function (e) {
+            document.body.innerText = 'sw-error:' + e;
+        });
+    </script></body></html>"#;
+    let sw = r#"
+        self.addEventListener('install', function (e) { e.waitUntil(Promise.resolve()); });
+        self.addEventListener('activate', function (e) { e.waitUntil(clients.claim()); });
+        self.addEventListener('fetch', function (e) {
+            if (e.request.url.indexOf('/intercepted') !== -1) {
+                e.respondWith(new Response('from-sw', { status: 201 }));
+            }
+        });
+    "#;
+    std::thread::spawn(move || {
+        for _ in 0..12 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (content_type, body) = match path {
+                "/sw.js" => ("application/javascript", sw),
+                "/native" => ("text/plain", "native-ok"),
+                "/intercepted" => ("text/plain", "native-intercepted"),
+                _ => ("text/html", html),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let text = noc_spike::run_pipeline_from_url(&url).expect("pipeline failed");
+    assert!(
+        text.contains("sw=from-sw|status=201|native=native-ok|active=true"),
+        "{text}"
+    );
+}
+
+#[test]
 fn test_shadow_slotchange_fires_on_assignment_change() {
     let html = r#"<!DOCTYPE html><html><body><script>
     var host = document.createElement('div');

@@ -454,12 +454,19 @@ fn layout_node(
                     child_id: NodeId,
                     row: Option<usize>,
                     col: Option<usize>,
+                    row_span: usize,
                     col_span: usize,
                     absolute: bool,
                 }
+                let dense = style
+                    .get("grid-auto-flow")
+                    .map(|value| value.to_ascii_lowercase().contains("dense"))
+                    .unwrap_or(false);
                 let mut plans: Vec<GridPlan> = Vec::new();
                 let mut occupied: Vec<Vec<bool>> = Vec::new();
                 let mut max_row = 0usize;
+                let mut auto_row = 0usize;
+                let mut auto_col = 0usize;
                 for child_id in child_ids {
                     let child_style = compute_style(document, stylesheet, child_id, viewport);
                     let position = child_style.get("position").unwrap_or("static");
@@ -468,6 +475,7 @@ fn layout_node(
                             child_id,
                             row: None,
                             col: None,
+                            row_span: 1,
                             col_span: 1,
                             absolute: true,
                         });
@@ -492,8 +500,15 @@ fn layout_node(
                     }
                     col_span = col_span.max(1).min(cols);
                     row_span = row_span.max(1);
-                    let mut row = row_start.unwrap_or(0);
-                    let mut col = col_start.unwrap_or(0).min(cols.saturating_sub(col_span));
+                    let auto_item = col_start.is_none() && row_start.is_none();
+                    let (mut row, mut col) = if auto_item && !dense {
+                        (auto_row, auto_col.min(cols.saturating_sub(col_span)))
+                    } else {
+                        (
+                            row_start.unwrap_or(0),
+                            col_start.unwrap_or(0).min(cols.saturating_sub(col_span)),
+                        )
+                    };
                     loop {
                         while occupied.len() < row + row_span {
                             occupied.push(vec![false; cols]);
@@ -519,11 +534,20 @@ fn layout_node(
                             *cell = true;
                         }
                     }
+                    if auto_item && !dense {
+                        auto_row = row;
+                        auto_col = col + col_span;
+                        if auto_col >= cols {
+                            auto_col = 0;
+                            auto_row += 1;
+                        }
+                    }
                     max_row = max_row.max(row + row_span);
                     plans.push(GridPlan {
                         child_id,
                         row: Some(row),
                         col: Some(col),
+                        row_span,
                         col_span,
                         absolute: false,
                     });
@@ -555,9 +579,12 @@ fn layout_node(
                         continue;
                     }
                     let row = plan.row.unwrap_or(0);
-                    if row < row_heights.len() {
-                        row_heights[row] =
-                            row_heights[row].max(child.height + child.margin.vertical());
+                    let span = plan.row_span.min(row_count.saturating_sub(row)).max(1);
+                    let needed = child.height + child.margin.vertical();
+                    let existing: i32 = row_heights[row..row + span].iter().sum::<i32>()
+                        + row_gap * (span.saturating_sub(1) as i32);
+                    if needed > existing {
+                        row_heights[row + span - 1] += needed - existing;
                     }
                 }
                 let mut x_offsets = Vec::with_capacity(cols);
@@ -1239,11 +1266,60 @@ fn parse_grid_line(value: Option<&str>, max_span: usize) -> (Option<usize>, usiz
     (start, span.min(max_span.max(1)))
 }
 
+fn expand_grid_track_for_width(token: &str, content_width: i32, gap: i32) -> Vec<String> {
+    let lower = token.trim().to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("repeat(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let parts = split_top_level_comma(inner);
+        if parts.len() == 2 {
+            let mode = parts[0].trim();
+            if mode == "auto-fit" || mode == "auto-fill" {
+                let inner_raw = split_top_level_whitespace(parts[1]);
+                let inner_tokens: Vec<String> = inner_raw
+                    .iter()
+                    .flat_map(|part| expand_grid_track_token(part))
+                    .collect();
+                let min_size = inner_raw
+                    .first()
+                    .map(|track| {
+                        if let Some(mm) = track
+                            .strip_prefix("minmax(")
+                            .and_then(|value| value.strip_suffix(')'))
+                        {
+                            split_top_level_comma(mm)
+                                .first()
+                                .and_then(|min| parse_optional_px(Some(min)))
+                                .unwrap_or(0)
+                        } else {
+                            parse_optional_px(Some(track)).unwrap_or(0)
+                        }
+                    })
+                    .unwrap_or(0);
+                let count = if min_size > 0 {
+                    (((content_width + gap) / (min_size + gap)).max(1)) as usize
+                } else {
+                    1
+                };
+                let mut out = Vec::new();
+                for _ in 0..count.min(256) {
+                    out.extend(inner_tokens.iter().cloned());
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    expand_grid_track_token(token)
+}
+
 fn parse_grid_tracks(value: Option<&str>, content_width: i32, gap: i32) -> Vec<i32> {
     let mut tokens: Vec<String> =
         split_top_level_whitespace(&value.unwrap_or("1fr").to_ascii_lowercase())
             .into_iter()
-            .flat_map(|token| expand_grid_track_token(&token))
+            .flat_map(|token| expand_grid_track_for_width(&token, content_width, gap))
             .filter(|token| !token.is_empty())
             .collect();
     if tokens.is_empty() {
@@ -1732,6 +1808,39 @@ mod tests {
         // 20 - 8 - 1 gap = 11 extra between the two items.
         assert_eq!(between.children[0].x, 0);
         assert_eq!(between.children[1].x, 16);
+    }
+
+    #[test]
+    fn grid_auto_fill_and_row_span_reserve_space() {
+        let html = r#"<html><body>
+            <div id="auto" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(10px, 1fr)); gap:2px; width:34px">
+                <span id="a1">1</span><span id="a2">2</span><span id="a3">3</span>
+            </div>
+            <div id="tall" style="display:grid; grid-template-columns: 10px 10px; gap:1px; width:21px">
+                <span id="t1" style="grid-row: span 2; height: 3px">T</span>
+                <span id="t2">2</span><span id="t3">3</span>
+            </div>
+        </body></html>"#;
+        let document = parse_html(html).expect("parse");
+        let tree = layout_document(&document, &Stylesheet::new(), (80, 24));
+        let get = |selector: &str| {
+            let id = document
+                .query_selector(document.root(), selector)
+                .unwrap()
+                .unwrap();
+            find_layout(&tree.root, id).expect("layout node")
+        };
+        let auto = get("#auto");
+        assert_eq!(auto.children.len(), 3);
+        assert_eq!(auto.children[0].width, 10);
+        assert_eq!(auto.children[1].x, 12);
+        assert_eq!(auto.children[2].x, 24);
+        let tall = get("#tall");
+        // First item occupies column 0 across two rows; next items flow into
+        // column 1 row 0, then row 1 just after the 3px row-spanning item.
+        assert_eq!(tall.children[1].x, 11);
+        assert_eq!(tall.children[1].y, 0);
+        assert_eq!(tall.children[2].y, 2);
     }
 
     #[test]
