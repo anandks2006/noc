@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-19 (session 61)
+Last updated: 2026-12-19 (session 62)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -639,6 +639,18 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - **Verification:** 95 lib + 27 bin + 128 integration + 5 worker passed; clippy
   and fmt clean.
 
+## Session 62 changes (headless pixel compositor)
+
+- Added `src/pixel.rs`: a dependency-free pixel rasterizer that turns a
+  `VisualProjection` cell grid into a binary PPM (P6) framebuffer using the
+  built-in 3x5 bitmap font and parsed foreground/background colors. This gives
+  a real headless pixel output path for Visual mode exports/tests and future
+  window/GUI adapters; there is still no Servo/GUI window compositor.
+- Unit test verifies PPM header/dimensions and rendered foreground/background
+  pixels.
+- **Verification:** 96 lib + 27 bin + 128 integration + 5 worker passed; clippy
+  and fmt clean.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -903,7 +915,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  95 lib + 27 noc bin + 128 integration + 5 worker passed
+  96 lib + 27 noc bin + 128 integration + 5 worker passed
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
 cargo fmt --all -- --check

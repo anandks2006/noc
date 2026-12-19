@@ -175,6 +175,10 @@ cargo run --bin noc-spike -- --render https://example.com/
 cargo run --bin noc-spike -- --pbm https://example.com/ > page.pbm
 ```
 
+`noc_spike::pixel::render_visual_ppm(&projection, scale)` provides a
+dependency-free headless PPM pixel framebuffer for the shared Visual
+projection; a Servo/GUI window compositor is not bundled.
+
 `noc visual` is a terminal-cell projection, not a GUI window. It shows
 computed text/colors/backgrounds and simple boxes from the shared layout tree;
 switch back to Text (`t`) to use interactive controls. `noc reader` shows a

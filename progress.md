@@ -1,6 +1,19 @@
 # NOC Spike - Progress Log
 
-## Status: Session 60 - service worker subset, auto-fit/dense grid, slotted CSS, Landlock (2026-12-19)
+## Status: Session 62 - headless pixel compositor (2026-12-19)
+
+---
+
+## Session 62 - 2026-12-19
+
+- **Headless pixel compositor:** added `src/pixel.rs` rasterizing `VisualProjection` cells to binary PPM (P6) using a built-in 3x5 bitmap font and parsed CSS/palette colors; unit test checks header/dimensions/fg-bg pixels. This is a dependency-free pixel framebuffer output path, not a Servo/GUI window compositor.
+- **Session 61:** added PBM e-ink raster export (`render_text_pbm`/`render_eink_article_pbm`, `noc-spike --pbm <URL>`).
+- **Verification:** 96 lib + 27 bin + 128 integration + 5 worker pass; clippy/fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass.
+- **Still open:** true bfcache/multi-tab live JS suspension, Windows AppContainer/restricted-token confinement, GUI/Servo window compositor, full service-worker offline/navigation-preload/background-sync/clients lifecycle, physical e-ink hardware transport, advanced shadow/flex details.
+
+---
+
+## Session 60 - service worker subset, auto-fit/dense grid, slotted CSS, Landlock (2026-12-19)
 
 ---
 

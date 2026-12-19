@@ -71,6 +71,7 @@ use rquickjs::{
 pub mod dom;
 pub mod eink;
 pub mod interactive;
+pub mod pixel;
 mod worker;
 
 /// OS thread stack used for the whole pipeline. QuickJS executes deep
