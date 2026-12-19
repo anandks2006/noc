@@ -1,6 +1,25 @@
 # NOC Spike — Progress Log
 
-## Status: Session 49 - Rust DOM events (Phase 4 partial) (2026-12-01)
+## Status: Session 50 - MutationObserver, Custom Elements, Shadow DOM basics (2026-12-01)
+
+---
+
+## Session 50 - 2026-12-01
+
+Expanded Phase 4 on the Rust DOM bindings.
+
+- **MutationObserver:** childList/attributes/characterData records, subtree/filter support, takeRecords, disconnect, microtask delivery.
+- **Custom Elements:** customElements.define/get/whenDefined/upgrade, constructor/connectedCallback/disconnectedCallback for created and upgraded parsed elements.
+- **Shadow DOM basics:** attachShadow, shadowRoot, getRootNode, Rust-owned shadow root nodes. Slots and event retargeting are not implemented.
+- Tests: mutation records, subtree/takeRecords, open shadow root, custom element lifecycle.
+
+Verification:
+`text
+cargo test --offline -j 1
+  65 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+`
 
 ---
 
@@ -2530,6 +2549,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 - **Session 3**: Real wall-clock `setTimeout`/`clearTimeout` with `Instant` (`6 passed, 0 failed`).
 - **Session 2**: Refactored to `src/lib.rs` + `src/main.rs`; `createElement`/`appendChild`/`querySelector` (`4 passed, 0 failed`).
 - **Session 1**: Initial `noc-spike` proof of concept (`static.html` and `dynamic.html`).
+
+
 
 
 

@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use rquickjs::{Ctx, Function, Result as QjsResult};
 
-use crate::dom::{Document, NodeId};
+use crate::dom::{Document, NodeId, ShadowRootMode};
 
 type SharedDocument = Rc<RefCell<Document>>;
 
@@ -70,9 +70,17 @@ pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResul
         function Node(handle) { this.__handle__ = handle; }
         var NodeProto = Node.prototype;
 
-        function Element(handle) { Node.call(this, handle); }
+        var __pending_custom_handle__ = undefined;
+        function Element(handle) {
+            if (handle === undefined) {
+                handle = __pending_custom_handle__;
+                __pending_custom_handle__ = undefined;
+            }
+            Node.call(this, handle);
+        }
         Element.prototype = Object.create(NodeProto);
         var ElementProto = Element.prototype;
+        var HTMLElement = Element;
 
         function Document(handle) { Node.call(this, handle); }
         Document.prototype = Object.create(NodeProto);
@@ -109,26 +117,46 @@ pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResul
             return result;
         };
         NodeProto.__textContent__ = function () { return __rust_text_content__(this.__handle__); };
-        NodeProto.__setTextContent__ = function (value) { __rust_set_text_content__(this.__handle__, String(value)); };
+        NodeProto.__setTextContent__ = function (value) {
+            var type = this.nodeType;
+            var isTextLike = type === 3 || type === 8;
+            var text = String(value);
+            if (isTextLike) {
+                var oldValue = this.__textContent__();
+                __rust_set_text_content__(this.__handle__, text);
+                __queue_mutation__(this, { type: 'characterData', target: this, oldValue: oldValue });
+            } else {
+                __rust_set_text_content__(this.__handle__, text);
+                __queue_mutation__(this, { type: 'childList', target: this, addedNodes: [], removedNodes: [] });
+            }
+        };
 
         NodeProto.appendChild = function (child) {
             __rust_append_child__(this.__handle__, child.__handle__);
+            __queue_mutation__(this, { type: 'childList', target: this, addedNodes: [child], removedNodes: [] });
             return child;
         };
         NodeProto.removeChild = function (child) {
             __rust_remove_child__(this.__handle__, child.__handle__);
+            __queue_mutation__(this, { type: 'childList', target: this, addedNodes: [], removedNodes: [child] });
             return child;
         };
         NodeProto.insertBefore = function (child, reference) {
             var ref = (reference === null || reference === undefined) ? -1 : reference.__handle__;
             __rust_insert_before__(this.__handle__, child.__handle__, ref);
+            __queue_mutation__(this, { type: 'childList', target: this, addedNodes: [child], removedNodes: [] });
             return child;
         };
         NodeProto.replaceChild = function (newChild, oldChild) {
             __rust_replace_child__(this.__handle__, newChild.__handle__, oldChild.__handle__);
+            __queue_mutation__(this, { type: 'childList', target: this, addedNodes: [newChild], removedNodes: [oldChild] });
             return oldChild;
         };
-        NodeProto.remove = function () { __rust_remove__(this.__handle__); };
+        NodeProto.remove = function () {
+            var parent = this.parentNode;
+            __rust_remove__(this.__handle__);
+            if (parent) __queue_mutation__(parent, { type: 'childList', target: parent, addedNodes: [], removedNodes: [this] });
+        };
         NodeProto.cloneNode = function (deep) {
             var handle = __rust_clone_node__(this.__handle__, !!deep);
             return __wrap__(handle);
@@ -149,13 +177,19 @@ pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResul
 
         ElementProto.__tagName__ = function () { return __rust_tag_name__(this.__handle__); };
         ElementProto.getAttribute = function (name) { return __rust_get_attribute__(this.__handle__, String(name)); };
-        ElementProto.setAttribute = function (name, value) { __rust_set_attribute__(this.__handle__, String(name), String(value)); };
+        ElementProto.setAttribute = function (name, value) {
+            __rust_set_attribute__(this.__handle__, String(name), String(value));
+            __queue_mutation__(this, { type: 'attributes', target: this, attributeName: String(name) });
+        };
         ElementProto.hasAttribute = function (name) { return __rust_has_attribute__(this.__handle__, String(name)); };
-        ElementProto.removeAttribute = function (name) { __rust_remove_attribute__(this.__handle__, String(name)); };
+        ElementProto.removeAttribute = function (name) {
+            __rust_remove_attribute__(this.__handle__, String(name));
+            __queue_mutation__(this, { type: 'attributes', target: this, attributeName: String(name) });
+        };
         ElementProto.__id__ = function () { return __rust_get_attribute__(this.__handle__, 'id') || ''; };
-        ElementProto.__setId__ = function (value) { __rust_set_attribute__(this.__handle__, 'id', String(value)); };
+        ElementProto.__setId__ = function (value) { this.setAttribute('id', String(value)); };
         ElementProto.__className__ = function () { return __rust_get_attribute__(this.__handle__, 'class') || ''; };
-        ElementProto.__setClassName__ = function (value) { __rust_set_attribute__(this.__handle__, 'class', String(value)); };
+        ElementProto.__setClassName__ = function (value) { this.setAttribute('class', String(value)); };
 
         DocumentProto.__createElement__ = function (tag) { return __wrap__(__rust_create_element__(String(tag))); };
         DocumentProto.__createTextNode__ = function (text) { return __wrap__(__rust_create_text__(String(text))); };
@@ -323,6 +357,243 @@ pub fn install_dom_bindings(ctx: &Ctx<'_>, document: SharedDocument) -> QjsResul
         }
         CustomEvent.prototype = Object.create(Event.prototype);
         CustomEvent.prototype.constructor = CustomEvent;
+
+        // MutationObserver. Mutation methods call __queue_mutation__; records
+        // are delivered in a microtask.
+        var __mutation_observers__ = [];
+        function MutationObserver(callback) {
+            if (!(this instanceof MutationObserver)) return new MutationObserver(callback);
+            if (typeof callback !== 'function') throw new TypeError('MutationObserver callback must be a function');
+            this._callback = callback;
+            this._registrations = [];
+            this._records = [];
+            this._scheduled = false;
+        }
+        MutationObserver.prototype.observe = function (target, options) {
+            if (!target) throw new TypeError('MutationObserver.observe target must be a Node');
+            options = options || {};
+            var reg = {
+                target: target,
+                childList: !!options.childList,
+                attributes: !!options.attributes,
+                characterData: !!options.characterData,
+                subtree: !!options.subtree,
+                attributeFilter: options.attributeFilter || null,
+                attributeOldValue: !!options.attributeOldValue,
+                characterDataOldValue: !!options.characterDataOldValue
+            };
+            for (var i = 0; i < this._registrations.length; i++) {
+                if (this._registrations[i].target === target) {
+                    this._registrations[i] = reg;
+                    if (__mutation_observers__.indexOf(this) === -1) __mutation_observers__.push(this);
+                    return;
+                }
+            }
+            this._registrations.push(reg);
+            if (__mutation_observers__.indexOf(this) === -1) __mutation_observers__.push(this);
+        };
+        MutationObserver.prototype.disconnect = function () {
+            this._registrations = [];
+            this._records = [];
+            var idx = __mutation_observers__.indexOf(this);
+            if (idx >= 0) __mutation_observers__.splice(idx, 1);
+        };
+        MutationObserver.prototype.takeRecords = function () {
+            var records = this._records;
+            this._records = [];
+            return records;
+        };
+        MutationObserver.prototype._schedule = function () {
+            if (this._scheduled) return;
+            this._scheduled = true;
+            var observer = this;
+            Promise.resolve().then(function () {
+                observer._scheduled = false;
+                if (!observer._records.length) return;
+                var records = observer._records;
+                observer._records = [];
+                try { observer._callback.call(observer, records, observer); } catch (e) {}
+            });
+        };
+        function __is_descendant__(ancestor, node) {
+            var current = node;
+            while (current) {
+                if (current === ancestor) return true;
+                current = current.parentNode;
+            }
+            return false;
+        }
+        function __record_matches__(reg, record) {
+            if (record.type === 'childList' && !reg.childList) return false;
+            if (record.type === 'attributes' && !reg.attributes) return false;
+            if (record.type === 'characterData' && !reg.characterData) return false;
+            if (record.type === 'attributes' && reg.attributeFilter && reg.attributeFilter.indexOf(record.attributeName) === -1) return false;
+            return true;
+        }
+        function __queue_mutation__(target, record) {
+            for (var i = 0; i < __mutation_observers__.length; i++) {
+                var observer = __mutation_observers__[i];
+                var matched = false;
+                for (var j = 0; j < observer._registrations.length; j++) {
+                    var reg = observer._registrations[j];
+                    if (reg.target === target || (reg.subtree && __is_descendant__(reg.target, target))) {
+                        if (__record_matches__(reg, record)) { matched = true; break; }
+                    }
+                }
+                if (matched) {
+                    observer._records.push(record);
+                    observer._schedule();
+                }
+            }
+        }
+
+        // Shadow DOM (basic).
+        NodeProto.getRootNode = function () {
+            var current = this;
+            while (current.parentNode) current = current.parentNode;
+            return current;
+        };
+        ElementProto.attachShadow = function (options) {
+            var mode = (options && options.mode === 'closed') ? 'closed' : 'open';
+            var handle = __rust_attach_shadow__(this.__handle__, mode);
+            if (handle < 0) throw new Error('attachShadow: failed to create shadow root');
+            var root = __wrap__(handle);
+            this.__shadowRoot__ = root;
+            this.__shadowMode__ = mode;
+            return root;
+        };
+        Object.defineProperty(ElementProto, 'shadowRoot', {
+            get: function () { return this.__shadowMode__ === 'open' ? this.__shadowRoot__ : null; }
+        });
+
+        // Custom Elements.
+        var __custom_elements__ = {};
+        var __custom_waiters__ = {};
+        function __is_connected__(node) {
+            var current = node;
+            while (current) {
+                if (current === document) return true;
+                current = current.parentNode;
+            }
+            return false;
+        }
+        function __call_connected__(node) {
+            if (!node) return;
+            if (node.__upgraded__ && typeof node.connectedCallback === 'function' && !node.__connected__) {
+                node.__connected__ = true;
+                try { node.connectedCallback(); } catch (e) {}
+            }
+            var nodes = node.childNodes;
+            for (var i = 0; i < nodes.length; i++) __call_connected__(nodes[i]);
+        }
+        function __call_disconnected__(node) {
+            if (!node) return;
+            if (node.__upgraded__ && typeof node.disconnectedCallback === 'function' && node.__connected__) {
+                node.__connected__ = false;
+                try { node.disconnectedCallback(); } catch (e) {}
+            }
+            var nodes = node.childNodes;
+            for (var i = 0; i < nodes.length; i++) __call_disconnected__(nodes[i]);
+        }
+        function __upgrade_existing__(name, ctor) {
+            var matches = document.querySelectorAll(name);
+            for (var i = 0; i < matches.length; i++) {
+                var wrapper = matches[i];
+                if (wrapper.__upgraded__) continue;
+                var handle = wrapper.__handle__;
+                __pending_custom_handle__ = handle;
+                var instance;
+                try { instance = new ctor(); } catch (e) { continue; }
+                if (instance.__handle__ === undefined) instance.__handle__ = handle;
+                Object.setPrototypeOf(instance, ctor.prototype);
+                instance.__upgraded__ = true;
+                __node_cache__[handle] = instance;
+                if (typeof instance.connectedCallback === 'function' && __is_connected__(instance)) {
+                    instance.__connected__ = true;
+                    try { instance.connectedCallback(); } catch (e) {}
+                }
+            }
+        }
+        var customElements = {
+            define: function (name, ctor) {
+                name = String(name);
+                if (typeof ctor !== 'function') throw new TypeError('custom element constructor must be a function');
+                if (name.indexOf('-') === -1) throw new Error("custom element name must contain '-'");
+                if (__custom_elements__[name]) throw new Error('custom element already defined: ' + name);
+                __custom_elements__[name] = ctor;
+                if (__custom_waiters__[name]) {
+                    __custom_waiters__[name].resolve(ctor);
+                    delete __custom_waiters__[name];
+                }
+                __upgrade_existing__(name, ctor);
+            },
+            get: function (name) { return __custom_elements__[String(name)]; },
+            whenDefined: function (name) {
+                name = String(name);
+                if (__custom_elements__[name]) return Promise.resolve(__custom_elements__[name]);
+                if (!__custom_waiters__[name]) {
+                    var resolve;
+                    var promise = new Promise(function (r) { resolve = r; });
+                    __custom_waiters__[name] = { promise: promise, resolve: resolve };
+                }
+                return __custom_waiters__[name].promise;
+            },
+            upgrade: function (root) {
+                var all = (root || document).querySelectorAll('*');
+                for (var i = 0; i < all.length; i++) {
+                    var node = all[i];
+                    var ctor = __custom_elements__[node.tagName ? node.tagName.toLowerCase() : ''];
+                    if (!ctor || node.__upgraded__) continue;
+                    var handle = node.__handle__;
+                    __pending_custom_handle__ = handle;
+                    var instance;
+                    try { instance = new ctor(); } catch (e) { continue; }
+                    if (instance.__handle__ === undefined) instance.__handle__ = handle;
+                    Object.setPrototypeOf(instance, ctor.prototype);
+                    instance.__upgraded__ = true;
+                    __node_cache__[handle] = instance;
+                    if (typeof instance.connectedCallback === 'function' && __is_connected__(instance)) {
+                        instance.__connected__ = true;
+                        try { instance.connectedCallback(); } catch (e) {}
+                    }
+                }
+            }
+        };
+
+        // Override createElement to upgrade defined custom elements.
+        DocumentProto.__createElement__ = function (tag) {
+            var name = String(tag).toLowerCase();
+            var handle = __rust_create_element__(name);
+            var ctor = __custom_elements__[name];
+            if (ctor) {
+                __pending_custom_handle__ = handle;
+                var instance;
+                try { instance = new ctor(); } catch (e) { instance = __wrap__(handle); }
+                if (instance.__handle__ === undefined) instance.__handle__ = handle;
+                Object.setPrototypeOf(instance, ctor.prototype);
+                instance.__upgraded__ = true;
+                __node_cache__[handle] = instance;
+                return instance;
+            }
+            return __wrap__(handle);
+        };
+        DocumentProto.createElement = DocumentProto.__createElement__;
+        var __base_appendChild__ = NodeProto.appendChild;
+        NodeProto.appendChild = function (child) {
+            var result = __base_appendChild__.call(this, child);
+            __call_connected__(child);
+            return result;
+        };
+        var __base_removeChild__ = NodeProto.removeChild;
+        NodeProto.removeChild = function (child) {
+            __call_disconnected__(child);
+            return __base_removeChild__.call(this, child);
+        };
+        var __base_remove__ = NodeProto.remove;
+        NodeProto.remove = function () {
+            __call_disconnected__(this);
+            __base_remove__.call(this);
+        };
 
         var document = __wrap__(__rust_document_root__());
         document.body;
@@ -846,6 +1117,25 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_attach_shadow__", {
+        let registry = registry.clone();
+        move |handle: f64, mode: String| -> f64 {
+            let Some(host) = registry.node_for(handle as usize) else {
+                return -1.0;
+            };
+            let mode = if mode == "closed" {
+                ShadowRootMode::Closed
+            } else {
+                ShadowRootMode::Open
+            };
+            let created = registry.document.borrow_mut().create_shadow_root(host, mode);
+            match created {
+                Ok(root_id) => registry.handle_for(root_id) as f64,
+                Err(_) => -1.0,
+            }
+        }
+    });
+
     native!("__rust_event_path__", {
         let registry = registry.clone();
         move |handle: f64| -> Vec<f64> {
@@ -1130,6 +1420,127 @@ mod tests {
                     )
                     .expect("eval");
                 assert_eq!(result, "first|default:true|returned:false|stop:true|parentCount:0");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_mutation_observer_delivers_childlist_and_attribute_records() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(&ctx, "<html><body><div id=\"app\"></div></body></html>")
+                    .expect("install html");
+                ctx.eval::<(), _>(
+                    r#"
+                    var __records__ = [];
+                    var __observer__ = new MutationObserver(function (records) { __records__ = records; });
+                    var __app__ = document.getElementById('app');
+                    __observer__.observe(__app__, { childList: true, attributes: true, subtree: true });
+                    var __child__ = document.createElement('span');
+                    __app__.appendChild(__child__);
+                    __app__.setAttribute('class', 'changed');
+                    "#,
+                )
+                .expect("setup");
+                ctx.drain_jobs().expect("drain jobs");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        __records__.length + '|' + __records__[0].type + '|' + (__records__[0].addedNodes[0] === __child__) + '|' + __records__[1].type + '|' + __records__[1].attributeName;
+                        "#,
+                    )
+                    .expect("eval");
+                assert_eq!(result, "2|childList|true|attributes|class");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_mutation_observer_subtree_and_take_records() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(&ctx, "<html><body><div id=\"app\"><span id=\"child\"></span></div></body></html>")
+                    .expect("install html");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        var __records__ = [];
+                        var __observer__ = new MutationObserver(function (records) { __records__ = records; });
+                        var __app__ = document.getElementById('app');
+                        var __child__ = document.getElementById('child');
+                        __observer__.observe(__app__, { attributes: true, subtree: true });
+                        __child__.setAttribute('data-x', '1');
+                        var taken = __observer__.takeRecords();
+                        __observer__.disconnect();
+                        taken.length + '|' + taken[0].type + '|' + taken[0].target.__handle__;
+                        "#,
+                    )
+                    .expect("eval");
+                let prefix = result.split('|').take(2).collect::<Vec<_>>().join("|");
+                assert_eq!(prefix, "1|attributes");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_shadow_root_basics() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(&ctx, "<html><body></body></html>").expect("install html");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        const host = document.createElement('div');
+                        document.body.appendChild(host);
+                        const root = host.attachShadow({ mode: 'open' });
+                        const span = document.createElement('span');
+                        root.appendChild(span);
+                        (host.shadowRoot === root) + '|' + (root.nodeType === 11) + '|' + (host.getRootNode() === document) + '|' + (span.parentNode === root) + '|' + (host.textContent === '');
+                        "#,
+                    )
+                    .expect("eval");
+                assert_eq!(result, "true|true|true|true|true");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_custom_elements_lifecycle() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(&ctx, "<html><body></body></html>").expect("install html");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        class MyThing extends HTMLElement {
+                            constructor() { super(); this.__constructed__ = true; }
+                            connectedCallback() { this.__connected__ = true; }
+                            disconnectedCallback() { this.__disconnected__ = true; }
+                        }
+                        customElements.define('my-thing', MyThing);
+                        const el = document.createElement('my-thing');
+                        document.body.appendChild(el);
+                        const constructed = el.__constructed__ === true;
+                        const connected = el.__connected__ === true;
+                        const instance = (el instanceof MyThing) && (el instanceof HTMLElement);
+                        el.remove();
+                        constructed + '|' + connected + '|' + instance + '|' + (el.__disconnected__ === true) + '|' + (customElements.get('my-thing') === MyThing);
+                        "#,
+                    )
+                    .expect("eval");
+                assert_eq!(result, "true|true|true|true|true");
                 Ok::<(), rquickjs::Error>(())
             })
             .expect("context");

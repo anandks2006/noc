@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 49)
+Last updated: 2026-12-01 (session 50)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -245,6 +245,21 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - Still pending: live-engine switchover, MutationObserver, Custom Elements,
   Shadow DOM event retargeting, and Phase 7 text-mode layout consumption.
 
+## Session 50 changes (Rust DOM MutationObserver, Custom Elements, Shadow DOM basics)
+
+- **MutationObserver:** childList/attributes/characterData records, subtree and
+  attribute filters, `takeRecords`, `disconnect`, microtask delivery.
+- **Custom Elements:** `customElements.define/get/whenDefined/upgrade`,
+  constructor/connectedCallback/disconnectedCallback lifecycle for elements
+  created through `document.createElement` and for upgraded parsed elements.
+- **Shadow DOM basics:** `element.attachShadow({mode})`, `shadowRoot`,
+  `getRootNode`, and Rust-owned shadow root nodes. Slots and event retargeting
+  are not implemented.
+- Tests: childList/attribute records, subtree + takeRecords, open shadow root,
+  custom element construction/connection/disconnection.
+- Still pending: live-engine switchover, full Shadow DOM/slots, Phase 7 text
+  layout consumption, and Phase 8.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -463,7 +478,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  61 lib + 24 noc bin + 122 integration + 4 worker passed
+  65 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean
