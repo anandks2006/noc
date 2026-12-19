@@ -90,6 +90,16 @@ pub struct Document {
     /// through app JavaScript or interactive commands.
     live_values: HashMap<NodeId, String>,
     live_checked: HashMap<NodeId, bool>,
+    /// Stable interactive control indices owned by the shared document. JS
+    /// commands use the same indices; Rust text/visual projections read them
+    /// without re-formatting the page in JavaScript.
+    interactive_indices: HashMap<NodeId, usize>,
+    interactive_labels: HashMap<NodeId, String>,
+    interactive_kinds: HashMap<NodeId, String>,
+    next_interactive_index: usize,
+    /// Shadow host -> shadow root mapping. Shadow roots are not regular
+    /// children of their host, so this keeps shadow traversal explicit.
+    shadow_roots: HashMap<NodeId, NodeId>,
 }
 
 struct Snapshot {
@@ -112,6 +122,11 @@ impl Document {
             limits,
             live_values: HashMap::new(),
             live_checked: HashMap::new(),
+            interactive_indices: HashMap::new(),
+            interactive_labels: HashMap::new(),
+            interactive_kinds: HashMap::new(),
+            next_interactive_index: 0,
+            shadow_roots: HashMap::new(),
         };
         let root = document.alloc(NodeKind::Document)?;
         document.root = root;
@@ -163,6 +178,35 @@ impl Document {
 
     pub fn live_checked(&self, id: NodeId) -> Option<bool> {
         self.live_checked.get(&id).copied()
+    }
+
+    /// Register or refresh an interactive control, assigning a stable 1-based
+    /// index for the lifetime of this document.
+    pub fn register_interactive(&mut self, id: NodeId, kind: &str, label: &str) -> Result<usize> {
+        self.node(id)?;
+        let index = if let Some(&index) = self.interactive_indices.get(&id) {
+            index
+        } else {
+            self.next_interactive_index += 1;
+            let index = self.next_interactive_index;
+            self.interactive_indices.insert(id, index);
+            index
+        };
+        self.interactive_labels.insert(id, label.to_string());
+        self.interactive_kinds.insert(id, kind.to_string());
+        Ok(index)
+    }
+
+    pub fn interactive_index(&self, id: NodeId) -> Option<usize> {
+        self.interactive_indices.get(&id).copied()
+    }
+
+    pub fn interactive_label(&self, id: NodeId) -> Option<&str> {
+        self.interactive_labels.get(&id).map(String::as_str)
+    }
+
+    pub fn interactive_kind(&self, id: NodeId) -> Option<&str> {
+        self.interactive_kinds.get(&id).map(String::as_str)
     }
 
     pub fn node_count(&self) -> usize {
@@ -271,10 +315,12 @@ impl Document {
         if !self.node(host)?.kind().is_element() {
             return Err(DomError::InvalidNodeType("shadow host must be an element"));
         }
-        self.alloc(NodeKind::ShadowRoot(ShadowRootData {
+        let root = self.alloc(NodeKind::ShadowRoot(ShadowRootData {
             host: Some(host),
             mode,
-        }))
+        }))?;
+        self.shadow_roots.insert(host, root);
+        Ok(root)
     }
 
     // ── Traversal ───────────────────────────────────────────────────────────
@@ -848,6 +894,151 @@ impl Document {
             NodeKind::ShadowRoot(shadow) => Ok(shadow.host),
             _ => Err(DomError::InvalidNodeType("not a ShadowRoot")),
         }
+    }
+
+    pub fn shadow_root_for_host(&self, host: NodeId) -> Option<NodeId> {
+        self.shadow_roots.get(&host).copied()
+    }
+
+    /// Parent in the composed (shadow-crossing) tree, used for event paths.
+    pub fn composed_parent(&self, id: NodeId) -> Result<Option<NodeId>> {
+        match self.node(id)?.kind() {
+            NodeKind::ShadowRoot(shadow) => Ok(shadow.host),
+            _ => self.parent(id),
+        }
+    }
+
+    /// Root of the node's own tree: Document, ShadowRoot, or detached root.
+    pub fn tree_root(&self, id: NodeId) -> Result<NodeId> {
+        let mut current = id;
+        for _ in 0..1_000_000 {
+            match self.parent(current)? {
+                Some(parent) => current = parent,
+                None => return Ok(current),
+            }
+        }
+        Err(DomError::Limit("tree depth exceeded while finding root"))
+    }
+
+    /// Retarget an event target for a listener on `current_target`: listeners
+    /// outside a shadow tree see the shadow host instead of its internal node.
+    pub fn retarget(&self, target: NodeId, current_target: NodeId) -> Result<NodeId> {
+        let current_root = self.tree_root(current_target)?;
+        let mut candidate = target;
+        for _ in 0..1_000 {
+            let candidate_root = self.tree_root(candidate)?;
+            if candidate_root == current_root {
+                return Ok(candidate);
+            }
+            match self.node(candidate_root)?.kind() {
+                NodeKind::ShadowRoot(shadow) => match shadow.host {
+                    Some(host) => candidate = host,
+                    None => return Ok(candidate),
+                },
+                _ => return Ok(candidate),
+            }
+        }
+        Ok(candidate)
+    }
+
+    fn slot_name(&self, slot: NodeId) -> String {
+        self.get_attribute(slot, "name")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    fn find_slots_in(&self, root: NodeId) -> Vec<NodeId> {
+        let mut slots = Vec::new();
+        let mut stack = vec![root];
+        while let Some(current) = stack.pop() {
+            let Ok(node) = self.node(current) else {
+                continue;
+            };
+            if let NodeKind::Element(element) = node.kind() {
+                if element.tag_name == "slot" {
+                    slots.push(current);
+                }
+            }
+            for child in node.children().iter().rev() {
+                stack.push(*child);
+            }
+        }
+        slots
+    }
+
+    fn shadow_root_host_of_subtree(&self, node: NodeId) -> Option<(NodeId, NodeId)> {
+        let root = self.tree_root(node).ok()?;
+        match self.node(root).ok()?.kind() {
+            NodeKind::ShadowRoot(shadow) => shadow.host.map(|host| (root, host)),
+            _ => None,
+        }
+    }
+
+    fn slot_for_host_child(&self, host: NodeId, child: NodeId) -> Option<NodeId> {
+        let shadow_root = self.shadow_roots.get(&host).copied()?;
+        let wanted_name = match self.node(child).ok()?.kind() {
+            NodeKind::Element(element) => {
+                let _ = element;
+                self.get_attribute(child, "slot")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            }
+            NodeKind::Text(_) => String::new(),
+            _ => return None,
+        };
+        let slots = self.find_slots_in(shadow_root);
+        slots
+            .into_iter()
+            .find(|slot| self.slot_name(*slot) == wanted_name)
+    }
+
+    /// Distribute a host's light-DOM children into the matching slot.
+    pub fn assigned_nodes_for_slot(&self, slot: NodeId, flatten: bool) -> Result<Vec<NodeId>> {
+        let (_, host) = match self.shadow_root_host_of_subtree(slot) {
+            Some(pair) => pair,
+            None => return Ok(Vec::new()),
+        };
+        let mut assigned = Vec::new();
+        for child in self.children(host)? {
+            if self.slot_for_host_child(host, *child) == Some(slot) {
+                assigned.push(*child);
+            }
+        }
+        if assigned.is_empty() && flatten {
+            return Ok(self.children(slot)?.to_vec());
+        }
+        Ok(assigned)
+    }
+
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let host = self.parent(node).ok().flatten()?;
+        self.slot_for_host_child(host, node)
+    }
+
+    /// Children in the flattened (shadow-crossing) tree: shadow roots replace
+    /// their host's light children, and slots yield assigned nodes (or their
+    /// fallback children when nothing is assigned).
+    pub fn flattened_children(&self, node: NodeId) -> Result<Vec<NodeId>> {
+        if let Some(shadow_root) = self.shadow_roots.get(&node).copied() {
+            return Ok(self.children(shadow_root)?.to_vec());
+        }
+        if let Ok(node_ref) = self.node(node) {
+            if let NodeKind::Element(element) = node_ref.kind() {
+                if element.tag_name == "slot" {
+                    let assigned = self.assigned_nodes_for_slot(node, false)?;
+                    if !assigned.is_empty() {
+                        return Ok(assigned);
+                    }
+                }
+            }
+        }
+        Ok(self.children(node)?.to_vec())
     }
 }
 

@@ -1,6 +1,21 @@
 # NOC Spike - Progress Log
 
-## Status: Session 55 - Shared Text/Visual/Reader projections + streaming decompression (2026-12-19)
+## Status: Session 56 - Rust text projection, slots/retargeting, flex/positioning, e-ink (2026-12-19)
+
+---
+
+## Session 56 - 2026-12-19
+
+Closed several honest gaps across the shared engine and projections.
+
+- **Rust Text projection:** added `src/dom/text.rs` producing semantic lines and stable `[n]` control markers from the shared Rust DOM/CSS. `Document` now owns the interactive control registry (`register_interactive`, `interactive_index/label/kind`), native `__rust_ix_register__` syncs JS wrappers/indices, and `__interactive_render__` now only scans controls and returns `ElementInfo` metadata. `snapshot_with_page` evaluates the scan first, projects text in Rust, and merges control line numbers; existing interactive tests now exercise the Rust text path.
+- **Shadow DOM slots/retargeting:** `Document` tracks host→shadow-root, slot assignment, flattened children, composed parents/roots and event target retargeting. JS adds `slot`/`assignedSlot`/`assignedNodes`/`assignedElements`, `getRootNode({composed})`, ShadowRoot/DocumentFragment `innerHTML`, and target-first `composedPath()` (fixing Svelte 5 delegated events). Non-composed paths stop at shadow boundaries; layout/text use flattened shadow/slot children.
+- **Layout:** `LayoutNode` now supports `display:flex/inline-flex`, row/column/reverse, gap/column-gap/row-gap, intrinsic item widths, and relative/sticky/absolute/fixed offsets. Tests assert geometry for flex rows/columns and positioning; absolute boxes leave flow.
+- **Visual:** blank cells are spaces; `VisualCell.width` tracks CJK/emoji wide cells with continuation cells skipped in row text and TUI spans. Layout control placeholders include `[n]` markers; clicking a marker in Visual mode maps back to the shared Text control (click/toggle/select or switch-to-Text input).
+- **Streaming decoding:** added incremental `Utf8StreamDecoder` so UTF-8 code points split across chunks survive; zlib and raw deflate now decode incrementally via header probe in `HttpStreamDecoder` (gzip/brotli already incremental). Tests cover split multibyte chunks and raw deflate.
+- **Reader/e-ink:** Reader scoring uses positive/negative class/id hints and prunes sidebar/comment/ad chrome; TUI adds `--eink` and Reader `e` toggle with 72-column plain-text profile and `READER EINK` status.
+- **Verification:** 84 lib + 27 bin + 124 integration + 5 worker pass; clippy and `cargo fmt --all -- --check` clean; ignored React/Svelte TodoMVC (2) and ChatGPT/Claude baselines (2) pass.
+- **Still open (honest):** full IndexedDB indexes/cursors/schema, service workers, bfcache/multi-tab, Windows AppContainer/Linux Landlock sandboxing, graphical Servo/pixel Visual mode, CSS Grid/full flex alignment, closed-shadow `composedPath` filtering/shadow-aware CSS, and moving remaining `ElementInfo` metadata construction fully into Rust.
 
 ---
 

@@ -452,6 +452,14 @@ fn deflate_bytes(data: &[u8]) -> Vec<u8> {
     encoder.finish().expect("deflate finish")
 }
 
+fn raw_deflate_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("raw deflate write");
+    encoder.finish().expect("raw deflate finish")
+}
+
 fn brotli_bytes(data: &[u8]) -> Vec<u8> {
     use std::io::Write as _;
     let mut output = Vec::new();
@@ -469,9 +477,10 @@ fn test_fetch_streaming_decompresses_gzip_deflate_and_brotli() {
         "test_fetch_streaming_decompresses_gzip_deflate_and_brotli",
         || {
             let body = b"compressed-stream-alpha-beta-gamma-0123456789";
-            let cases: [(&'static str, Vec<u8>); 3] = [
+            let cases: [(&'static str, Vec<u8>); 4] = [
                 ("gzip", gzip_bytes(body)),
                 ("deflate", deflate_bytes(body)),
+                ("deflate", raw_deflate_bytes(body)),
                 ("br", brotli_bytes(body)),
             ];
             for (encoding, compressed) in cases {
@@ -484,6 +493,25 @@ fn test_fetch_streaming_decompresses_gzip_deflate_and_brotli() {
             }
         },
     );
+}
+
+#[test]
+fn test_fetch_streaming_utf8_split_across_chunks() {
+    timed("test_fetch_streaming_utf8_split_across_chunks", || {
+        let body = "alpha-é-🙂-omega";
+        let chunks: Vec<Vec<u8>> = body
+            .as_bytes()
+            .chunks(1)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        let url = spawn_chunked_encoded_server("identity", chunks, 2);
+        let output = run_streaming_fetch(&url);
+        assert!(
+            output.ends_with(&format!("|body={body}")),
+            "split multibyte UTF-8 must survive streaming: {output}"
+        );
+        assert!(!output.contains('\u{FFFD}'), "{output}");
+    });
 }
 
 // ── Session 7: parsed DOM registry + attributes/dataset ──────────────────────

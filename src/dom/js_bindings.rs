@@ -220,6 +220,7 @@ pub fn install_dom_bindings_with_css(
         var HTMLMediaElement = __make_interface__('HTMLMediaElement');
         var HTMLVideoElement = __make_interface__('HTMLVideoElement', HTMLMediaElement);
         var HTMLAudioElement = __make_interface__('HTMLAudioElement', HTMLMediaElement);
+        var HTMLSlotElement = __make_interface__('HTMLSlotElement');
         var HTMLBodyElement = __make_interface__('HTMLBodyElement');
         var HTMLHeadElement = __make_interface__('HTMLHeadElement');
         var HTMLHtmlElement = __make_interface__('HTMLHtmlElement');
@@ -268,7 +269,7 @@ pub fn install_dom_bindings_with_css(
             tbody: HTMLTableSectionElement, tfoot: HTMLTableSectionElement,
             source: HTMLSourceElement, base: HTMLBaseElement, template: HTMLTemplateElement,
             fieldset: HTMLFieldSetElement, legend: HTMLLegendElement, dl: HTMLDListElement,
-            blockquote: HTMLQuoteElement, q: HTMLQuoteElement
+            blockquote: HTMLQuoteElement, q: HTMLQuoteElement, slot: HTMLSlotElement
         };
 
         function __wrap__(handle) {
@@ -513,9 +514,13 @@ pub fn install_dom_bindings_with_css(
             this.eventPhase = 0;
             this._stop = false;
             this._stopImmediate = false;
+            this._path = [];
         }
         Event.prototype.preventDefault = function () {
             if (this.cancelable) this.defaultPrevented = true;
+        };
+        Event.prototype.composedPath = function () {
+            return (this._path || []).slice().reverse();
         };
         Event.prototype.stopPropagation = function () { this._stop = true; };
         Event.prototype.stopImmediatePropagation = function () {
@@ -575,30 +580,40 @@ pub fn install_dom_bindings_with_css(
             event._stop = false;
             event._stopImmediate = false;
             event.target = this;
-            var pathHandles = __rust_event_path__(this.__handle__);
+            var pathHandles = __rust_event_path__(this.__handle__, !!event.composed);
             var path = [];
             for (var i = 0; i < pathHandles.length; i++) path.push(__wrap__(pathHandles[i]));
+            event._path = path.slice();
+            var targetHandle = this.__handle__;
+            function setTargetFor(current) {
+                var handle = __rust_retarget__(targetHandle, current.__handle__);
+                event.target = handle < 0 ? event.target : __wrap__(handle);
+            }
             for (var ci = 0; ci < path.length - 1; ci++) {
                 event.currentTarget = path[ci];
                 event.eventPhase = 1;
+                setTargetFor(path[ci]);
                 __call_event_listeners__(path[ci], event, 'capture');
                 if (event._stop) break;
             }
             if (!event._stop) {
                 event.currentTarget = this;
                 event.eventPhase = 2;
+                event.target = this;
                 __call_event_listeners__(this, event, 'target');
             }
             if (!event._stop && event.bubbles) {
                 for (var bi = path.length - 2; bi >= 0; bi--) {
                     event.currentTarget = path[bi];
                     event.eventPhase = 3;
+                    setTargetFor(path[bi]);
                     __call_event_listeners__(path[bi], event, 'bubble');
                     if (event._stop) break;
                 }
             }
             event.currentTarget = null;
             event.eventPhase = 0;
+            event.target = this;
             return !event.defaultPrevented;
         };
         function CustomEvent(type, options) {
@@ -762,11 +777,50 @@ pub fn install_dom_bindings_with_css(
             }
         }
 
-        // Shadow DOM (basic).
-        NodeProto.getRootNode = function () {
+        // Shadow DOM.
+        NodeProto.getRootNode = function (options) {
             var current = this;
-            while (current.parentNode) current = current.parentNode;
+            while (true) {
+                if (current.parentNode) {
+                    current = current.parentNode;
+                    continue;
+                }
+                if (options && options.composed && current.host) {
+                    current = current.host;
+                    continue;
+                }
+                break;
+            }
             return current;
+        };
+        Object.defineProperty(NodeProto, 'assignedSlot', {
+            get: function () {
+                var handle = typeof __rust_assigned_slot__ === 'function'
+                    ? __rust_assigned_slot__(this.__handle__)
+                    : -1;
+                return handle < 0 ? null : __wrap__(handle);
+            },
+            configurable: true
+        });
+        Object.defineProperty(ElementProto, 'slot', {
+            get: function () { return this.getAttribute('slot') || ''; },
+            set: function (value) { this.setAttribute('slot', String(value)); },
+            configurable: true
+        });
+        ElementProto.assignedNodes = function (options) {
+            if (String(this._tag || '').toLowerCase() !== 'slot') return [];
+            var handles = __rust_slot_assigned_nodes__(this.__handle__, !!(options && options.flatten));
+            var out = [];
+            for (var i = 0; i < handles.length; i++) out.push(__wrap__(handles[i]));
+            return out;
+        };
+        ElementProto.assignedElements = function (options) {
+            var nodes = this.assignedNodes(options);
+            var out = [];
+            for (var i = 0; i < nodes.length; i++) {
+                if (nodes[i].nodeType === 1) out.push(nodes[i]);
+            }
+            return out;
         };
         ElementProto.attachShadow = function (options) {
             var mode = (options && options.mode === 'closed') ? 'closed' : 'open';
@@ -1530,6 +1584,15 @@ pub fn install_dom_bindings_with_css(
         });
 
         Object.defineProperty(ElementProto, 'innerHTML', {
+            get: function () { return __rust_get_inner_html__(this.__handle__); },
+            set: function (value) {
+                if (__rust_set_inner_html__(this.__handle__, String(value))) {
+                    __queue_mutation__(this, { type: 'childList', target: this, addedNodes: [], removedNodes: [] });
+                }
+            },
+            configurable: true
+        });
+        Object.defineProperty(DocumentFragment.prototype, 'innerHTML', {
             get: function () { return __rust_get_inner_html__(this.__handle__); },
             set: function (value) {
                 if (__rust_set_inner_html__(this.__handle__, String(value))) {
@@ -2991,6 +3054,21 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_ix_register__", {
+        let registry = registry.clone();
+        move |handle: f64, kind: String, label: String| -> f64 {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return 0.0;
+            };
+            registry
+                .document
+                .borrow_mut()
+                .register_interactive(id, &kind, &label)
+                .map(|index| index as f64)
+                .unwrap_or(0.0)
+        }
+    });
+
     native!("__rust_set_live_checked__", {
         let registry = registry.clone();
         move |handle: f64, checked: bool| {
@@ -3280,21 +3358,78 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
 
     native!("__rust_event_path__", {
         let registry = registry.clone();
-        move |handle: f64| -> Vec<f64> {
+        move |handle: f64, composed: bool| -> Vec<f64> {
             let Some(mut id) = registry.node_for(handle as usize) else {
                 return Vec::new();
             };
             let mut path = Vec::new();
             loop {
                 path.push(registry.handle_for(id) as f64);
-                let parent = registry.document.borrow().parent(id).ok().flatten();
-                match parent {
+                let next = {
+                    let document = registry.document.borrow();
+                    match document.node(id).map(|node| node.kind().clone()) {
+                        Ok(crate::dom::node::NodeKind::ShadowRoot(_)) if !composed => None,
+                        _ => document.composed_parent(id).ok().flatten(),
+                    }
+                };
+                match next {
                     Some(parent_id) => id = parent_id,
                     None => break,
                 }
             }
             path.reverse();
             path
+        }
+    });
+
+    native!("__rust_retarget__", {
+        let registry = registry.clone();
+        move |target: f64, current: f64| -> f64 {
+            let (Some(target_id), Some(current_id)) = (
+                registry.node_for(target as usize),
+                registry.node_for(current as usize),
+            ) else {
+                return -1.0;
+            };
+            registry
+                .document
+                .borrow()
+                .retarget(target_id, current_id)
+                .map(|id| registry.handle_for(id) as f64)
+                .unwrap_or(-1.0)
+        }
+    });
+
+    native!("__rust_assigned_slot__", {
+        let registry = registry.clone();
+        move |handle: f64| -> f64 {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return -1.0;
+            };
+            registry
+                .document
+                .borrow()
+                .assigned_slot(id)
+                .map(|slot| registry.handle_for(slot) as f64)
+                .unwrap_or(-1.0)
+        }
+    });
+
+    native!("__rust_slot_assigned_nodes__", {
+        let registry = registry.clone();
+        move |handle: f64, flatten: bool| -> Vec<f64> {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return Vec::new();
+            };
+            let nodes = registry
+                .document
+                .borrow()
+                .assigned_nodes_for_slot(id, flatten)
+                .unwrap_or_default();
+            nodes
+                .into_iter()
+                .map(|node| registry.handle_for(node) as f64)
+                .collect()
         }
     });
 
@@ -3860,6 +3995,72 @@ mod tests {
                     )
                     .expect("eval");
                 assert_eq!(result, "true|true|true|true|true");
+                Ok::<(), rquickjs::Error>(())
+            })
+            .expect("context");
+    }
+
+    #[test]
+    fn js_shadow_slots_and_event_retargeting() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context
+            .with(|ctx| {
+                install_dom_bindings_for_html(&ctx, "<html><body></body></html>")
+                    .expect("install html");
+                let result: String = ctx
+                    .eval(
+                        r#"
+                        const host = document.createElement('div');
+                        document.body.appendChild(host);
+                        const root = host.attachShadow({ mode: 'open' });
+                        root.innerHTML = '<slot name="title"></slot><slot></slot><slot name="empty">fallback</slot>';
+                        const namedSlot = root.querySelectorAll('slot')[0];
+                        const defaultSlot = root.querySelectorAll('slot')[1];
+                        const emptySlot = root.querySelectorAll('slot')[2];
+                        const a = document.createElement('span');
+                        a.slot = 'title';
+                        a.textContent = 'A';
+                        host.appendChild(a);
+                        const b = document.createElement('span');
+                        b.textContent = 'B';
+                        host.appendChild(b);
+                        const inner = document.createElement('button');
+                        inner.textContent = 'in';
+                        root.appendChild(inner);
+                        const log = [];
+                        log.push('slot=' + (a.assignedSlot === namedSlot));
+                        log.push('named=' + (namedSlot.assignedNodes()[0] === a));
+                        log.push('default=' + (defaultSlot.assignedElements()[0] === b));
+                        log.push('empty=' + (emptySlot.assignedNodes().length === 0));
+                        log.push('fallback=' + (emptySlot.assignedNodes({ flatten: true })[0].textContent === 'fallback'));
+                        root.addEventListener('x', function (e) {
+                            log.push('rootTarget=' + (e.target === inner));
+                        });
+                        host.addEventListener('x', function (e) {
+                            log.push('hostTarget=' + (e.target === host));
+                        });
+                        document.addEventListener('x', function (e) {
+                            log.push('docTarget=' + (e.target === host));
+                        });
+                        const composed = new Event('x', { bubbles: true, composed: true });
+                        inner.dispatchEvent(composed);
+                        log.push('pathHasHost=' + (composed.composedPath().indexOf(host) >= 0));
+                        const localLog = [];
+                        host.addEventListener('y', function () { localLog.push('host'); });
+                        inner.dispatchEvent(new Event('y', { bubbles: true }));
+                        log.push('nonComposed=' + (localLog.length === 0));
+                        const closedHost = document.createElement('div');
+                        const closed = closedHost.attachShadow({ mode: 'closed' });
+                        log.push('closed=' + (closedHost.shadowRoot === null) + '/' + (closed.host === closedHost));
+                        log.join('|');
+                        "#,
+                    )
+                    .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)));
+                assert_eq!(
+                    result,
+                    "slot=true|named=true|default=true|empty=true|fallback=true|rootTarget=true|hostTarget=true|docTarget=true|pathHasHost=true|nonComposed=true|closed=true/true"
+                );
                 Ok::<(), rquickjs::Error>(())
             })
             .expect("context");

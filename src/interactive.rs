@@ -334,7 +334,19 @@ fn fetch_document(url: &str, post: Option<&FormRequest>) -> Result<(String, Stri
     Ok((final_url, body))
 }
 
-fn snapshot(ctx: &Ctx<'_>) -> Result<Snapshot> {
+#[derive(Deserialize)]
+struct ControlScan {
+    #[serde(default)]
+    elements: Vec<ElementInfo>,
+}
+
+fn snapshot_with_page(
+    ctx: &Ctx<'_>,
+    document: Option<&Rc<RefCell<crate::dom::Document>>>,
+    stylesheet: Option<&crate::dom::Stylesheet>,
+) -> Result<Snapshot> {
+    // Evaluate the JS control scan before borrowing the Rust document: the
+    // scan registers controls via a native binding that mutates the document.
     let guard = crate::ScriptBudgetGuard::arm_snapshot();
     let result = ctx.eval::<String, _>("__interactive_render__()");
     let tripped = crate::budget_tripped();
@@ -343,7 +355,22 @@ fn snapshot(ctx: &Ctx<'_>) -> Result<Snapshot> {
         return Err(crate::page_unresponsive_error("snapshot"));
     }
     let raw = result.map_err(|e| anyhow!("snapshot: {}", CaughtError::from_error(ctx, e)))?;
-    serde_json::from_str(&raw).context("parse interactive snapshot")
+    let mut scan: ControlScan =
+        serde_json::from_str(&raw).context("parse interactive control scan")?;
+    let (Some(document), Some(stylesheet)) = (document, stylesheet) else {
+        return Err(anyhow!("page document not bound for snapshot"));
+    };
+    let document = document.borrow();
+    let projection = crate::dom::project_text(&document, stylesheet, (1200, 800));
+    for element in &mut scan.elements {
+        if let Some(&line) = projection.control_lines.get(&element.index) {
+            element.line = line;
+        }
+    }
+    Ok(Snapshot {
+        text: projection.text,
+        elements: scan.elements,
+    })
 }
 
 fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<(Option<String>, Option<FormRequest>)> {
@@ -430,11 +457,19 @@ fn dom_version(ctx: &Ctx<'_>) -> u64 {
 }
 
 impl SessionDriver<'_> {
+    fn take_snapshot(&self, ctx: &Ctx<'_>) -> Result<Snapshot> {
+        snapshot_with_page(
+            ctx,
+            self.page_document.as_ref(),
+            self.page_stylesheet.as_ref(),
+        )
+    }
+
     /// Send the smallest update the UI can apply. The first update after
     /// `Loaded` (or a forced full refresh) sends a full snapshot; later updates
     /// send a line patch and include elements only when they changed.
     fn publish(&mut self, ctx: &Ctx<'_>, summary: Option<String>, force_full: bool) -> Result<()> {
-        let snapshot = snapshot(ctx)?;
+        let snapshot = self.take_snapshot(ctx)?;
         if !force_full {
             if let Some(previous) = &self.last_snapshot {
                 let text_changed = previous.text != snapshot.text;
@@ -502,7 +537,7 @@ impl InteractiveDriver for SessionDriver<'_> {
     }
 
     fn on_preview(&mut self, ctx: &Ctx<'_>) -> Result<()> {
-        let snap = snapshot(ctx)?;
+        let snap = self.take_snapshot(ctx)?;
         let _ = self.tx.send(UiEvent::Preview {
             url: self.url.clone(),
             snapshot: snap,
@@ -521,7 +556,7 @@ impl InteractiveDriver for SessionDriver<'_> {
             return Ok(());
         }
         let version = dom_version(ctx);
-        let snap = snapshot(ctx)?;
+        let snap = self.take_snapshot(ctx)?;
         self.revision = 0;
         self.last_snapshot = Some(snap.clone());
         if self
@@ -1026,36 +1061,36 @@ function __ix_kind__(el) {
 
 function __ix_add__(el, kind, label) {
     // Commands are asynchronous relative to snapshots, and pages can mutate
-    // the DOM in the background (streaming replies, injected bars). Keep each
-    // element's control number stable for its lifetime so an index read from
-    // one snapshot never silently retargets a different element.
+    // the DOM in the background (streaming replies, injected bars). The Rust
+    // document owns the stable 1-based control index so both JS commands and
+    // Rust projections agree without re-formatting text in JS.
     var key = __ix_node_key__(el);
-    var idx = __interactive_index_by_key__[key];
+    var idx = 0;
+    if (el.__handle__ !== undefined && typeof __rust_ix_register__ === 'function') {
+        idx = Number(__rust_ix_register__(el.__handle__, String(kind), String(label))) | 0;
+    }
     if (!idx) {
-        idx = __interactive_elements__.length + 1;
-        __interactive_index_by_key__[key] = idx;
-        __interactive_elements__.push(el);
+        idx = __interactive_index_by_key__[key];
+        if (!idx) {
+            idx = __interactive_elements__.length + 1;
+            __interactive_index_by_key__[key] = idx;
+            __interactive_elements__.push(el);
+        } else {
+            __interactive_elements__[idx - 1] = el;
+        }
     } else {
+        __interactive_index_by_key__[key] = idx;
         __interactive_elements__[idx - 1] = el;
     }
     return { idx: idx, kind: kind, label: label };
 }
 
 function __interactive_render__() {
-    var out = '';
-    var line = 0;
-    function add(s) {
-        s = String(s);
-        out += s;
-        for (var ai = 0; ai < s.length; ai++) if (s.charCodeAt(ai) === 10) line++;
-    }
+    // Register controls and return element metadata only. Line text and
+    // control markers are produced by the Rust shared DOM/CSS/LayoutTree
+    // projection (src/dom/text.rs); this scan keeps the JS command registry
+    // and element metadata in sync with DOM order.
     var elements = [];
-    function line_no() { return line; }
-    function block_break() {
-        if (!out) return;
-        if (out.slice(-2) === '\n\n') return;
-        add(out.charAt(out.length - 1) === '\n' ? '\n' : '\n\n');
-    }
     function add_control(node, kind, label) {
         var added = __ix_add__(node, kind, label);
         var desc = {
@@ -1072,7 +1107,7 @@ function __interactive_render__() {
             selectedIndex: node.selectedIndex === undefined ? -1 : node.selectedIndex,
             options: [],
             disabled: !!node.disabled,
-            line: line_no()
+            line: 0
         };
         if (node._tag === 'select') {
             var opts = node.options;
@@ -1083,75 +1118,8 @@ function __interactive_render__() {
         elements.push(desc);
         return added.idx;
     }
-    function control_text(node, kind, label) {
-        var idx = add_control(node, kind, label);
-        var parts = ['[' + idx + '] '];
-        var t = node.type;
-        if (node._tag === 'input') {
-            if (t === 'checkbox' || t === 'radio') parts.push((node.checked ? '[x]' : '[ ]') + ' ');
-            else if (t === 'submit' || t === 'button' || t === 'reset') parts.push('[' + (label || node.value || t) + ']');
-            else parts.push('[' + (String(node.value || '') || node.getAttribute('placeholder') || label || 'text') + ']');
-        } else if (node._tag === 'textarea' || node._tag === 'select') {
-            parts.push('[' + String(node.value || '') + ']');
-        } else {
-            parts.push(label);
-        }
-        return parts.join('');
-    }
-    // Flatten a table cell into one string, still registering controls inside
-    // it so links/buttons in tables remain reachable.
-    function cell_text(node) {
-        var parts = [];
-        function visit(n) {
-            if (!n) return;
-            if (n.nodeType === 3) {
-                parts.push(n._text || '');
-                return;
-            }
-            if (n.nodeType !== 1) return;
-            var st = __computed_style__(n);
-            if (st.display === 'none' || st.visibility === 'hidden') return;
-            var kind = __ix_kind__(n);
-            if (kind) {
-                parts.push(control_text(n, kind, __ix_label__(n)));
-                return;
-            }
-            for (var i = 0; i < n._children.length; i++) visit(n._children[i]);
-            if (n._tag === 'br') parts.push(' ');
-        }
-        visit(node);
-        return parts.join('').replace(/\s+/g, ' ').trim();
-    }
-    function list_depth_of(node) {
-        var depth = 0;
-        var p = node._parent;
-        while (p) {
-            if (p._tag === 'ul' || p._tag === 'ol') depth++;
-            p = p._parent;
-        }
-        return depth;
-    }
-    function list_marker(node) {
-        var indent = new Array(Math.max(0, list_depth_of(node) - 1) + 1).join('  ');
-        var parent = node._parent;
-        if (parent && parent._tag === 'ol') {
-            var n = 0;
-            for (var i = 0; i < parent._children.length; i++) {
-                var c = parent._children[i];
-                if (c === node) break;
-                if (c.nodeType === 1 && c._tag === 'li') n++;
-            }
-            return indent + (n + 1) + '. ';
-        }
-        return indent + '- ';
-    }
-    function walk(node, inheritedVisibility) {
-        if (!node) return;
-        if (node.nodeType === 3) {
-            if (inheritedVisibility !== 'hidden') add(node._text || '');
-            return;
-        }
-        if (node.nodeType !== 1) return;
+    function visit(node, inheritedVisibility) {
+        if (!node || node.nodeType !== 1) return;
         var tag = node._tag;
         if (tag === 'script' || tag === 'style' || tag === 'noscript' ||
             tag === 'template' || tag === 'head' || tag === 'title' ||
@@ -1160,51 +1128,21 @@ function __interactive_render__() {
         if (style.display === 'none') return;
         var visibility = style.visibility || inheritedVisibility || 'visible';
         if (visibility === 'hidden') return;
-        var isBlock = __BLOCK_TAGS__[tag] === 1;
-        if (tag === 'tr') {
-            // One line per row: cells separated by " | ".
-            block_break();
-            var cells = [];
-            for (var ci = 0; ci < node._children.length; ci++) {
-                var cell = node._children[ci];
-                if (cell.nodeType === 1 && (cell._tag === 'td' || cell._tag === 'th')) {
-                    var text = cell_text(cell);
-                    if (text) cells.push(text);
-                }
-            }
-            if (cells.length) add(cells.join(' | '));
-            block_break();
-            return;
-        }
-        if (isBlock) block_break();
-        if (tag === 'li') {
-            add(list_marker(node));
-        } else if (/^h[1-6]$/.test(tag)) {
-            add(new Array(Number(tag.charAt(1)) + 1).join('#') + ' ');
-        }
-        if (tag === 'img') {
-            var alt = (node.getAttribute('alt') || '').trim();
-            add(alt ? '[image: ' + alt + ']' : '[image]');
-            return;
-        }
         var kind = __ix_kind__(node);
-        var label = kind ? __ix_label__(node) : '';
         if (kind) {
-            add(control_text(node, kind, label));
+            add_control(node, kind, __ix_label__(node));
             return;
         }
-        if (node._children && node._children.length) {
-            for (var i = 0; i < node._children.length; i++) walk(node._children[i], visibility);
-        } else if (node._text) {
-            add(node._text);
+        if (node._children) {
+            for (var i = 0; i < node._children.length; i++) {
+                visit(node._children[i], visibility);
+            }
         }
-        if (tag === 'br') add('\n');
-        if (isBlock) block_break();
     }
-    walk(document.body || document.documentElement, 'visible');
-    return JSON.stringify({ text: out, elements: elements });
+    var root = document.body || document.documentElement;
+    if (root) visit(root, 'visible');
+    return JSON.stringify({ elements: elements });
 }
-
 function __ix_el__(index) {
     var el = __interactive_elements__[index - 1];
     if (!el) return null;
@@ -1408,17 +1346,42 @@ mod tests {
         summaries: Vec<Option<String>>,
         navigation: Option<String>,
         pending_post: Option<FormRequest>,
+        page_document: Option<Rc<RefCell<crate::dom::Document>>>,
+        page_stylesheet: Option<crate::dom::Stylesheet>,
+    }
+
+    struct TestResult {
+        snapshots: Vec<Snapshot>,
+        summaries: Vec<Option<String>>,
+        navigation: Option<String>,
+        pending_post: Option<FormRequest>,
+    }
+
+    impl TestDriver {
+        fn snap(&self, ctx: &Ctx<'_>) -> Result<Snapshot> {
+            snapshot_with_page(
+                ctx,
+                self.page_document.as_ref(),
+                self.page_stylesheet.as_ref(),
+            )
+        }
     }
 
     impl InteractiveDriver for TestDriver {
+        fn bind_page(&mut self, document: Rc<RefCell<crate::dom::Document>>, css_text: String) {
+            self.page_document = Some(document);
+            self.page_stylesheet = Some(crate::dom::parse_stylesheet(&css_text));
+        }
+
         fn on_ready(
             &mut self,
             ctx: &Ctx<'_>,
             navigation: &Rc<RefCell<Option<String>>>,
             pump: &mut dyn FnMut() -> Result<()>,
         ) -> Result<()> {
-            self.snapshots.push(snapshot(ctx)?);
-            for command in self.commands.drain(..) {
+            self.snapshots.push(self.snap(ctx)?);
+            let commands = std::mem::take(&mut self.commands);
+            for command in commands {
                 let (summary, request) = run_command(ctx, command)?;
                 if let Some(request) = request {
                     if !request.method.eq_ignore_ascii_case("GET") {
@@ -1434,7 +1397,7 @@ mod tests {
                     }
                 }
                 pump()?;
-                self.snapshots.push(snapshot(ctx)?);
+                self.snapshots.push(self.snap(ctx)?);
                 self.summaries.push(summary);
                 if let Some(next) = navigation.borrow().clone() {
                     self.navigation = Some(next);
@@ -1445,7 +1408,7 @@ mod tests {
         }
     }
 
-    fn run_test_page(html: &'static str, commands: Vec<Command>) -> TestDriver {
+    fn run_test_page(html: &'static str, commands: Vec<Command>) -> TestResult {
         let handle = thread::Builder::new()
             .name("interactive-test".to_string())
             .stack_size(crate::PIPELINE_THREAD_STACK_SIZE)
@@ -1457,6 +1420,8 @@ mod tests {
                     summaries: Vec::new(),
                     navigation: None,
                     pending_post: None,
+                    page_document: None,
+                    page_stylesheet: None,
                 };
                 crate::run_interactive_page(
                     html,
@@ -1465,7 +1430,12 @@ mod tests {
                     INTERACTIVE_JS,
                 )
                 .expect("run page");
-                driver
+                TestResult {
+                    snapshots: driver.snapshots,
+                    summaries: driver.summaries,
+                    navigation: driver.navigation,
+                    pending_post: driver.pending_post,
+                }
             })
             .expect("spawn");
         handle.join().expect("join")
@@ -1765,6 +1735,44 @@ mod tests {
     }
 
     #[test]
+    fn keydown_handler_can_clear_input_and_append_control() {
+        let html = r#"<html><body>
+<input id="t">
+<ul id="list"></ul>
+<script>
+  document.getElementById('t').addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter') return;
+    var n = e.target.value.trim();
+    if (!n.length) return;
+    var li = document.createElement('li');
+    var label = document.createElement('label');
+    label.textContent = n;
+    li.appendChild(label);
+    document.getElementById('list').appendChild(li);
+    e.target.value = '';
+  });
+</script>
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let input = find(&first.snapshots[0], "input", "");
+        let driver = run_test_page(
+            html,
+            vec![Command::SetValue(input.index, "Buy milk".to_string(), true)],
+        );
+        let snap = &driver.snapshots[1];
+        let input_after = find(snap, "input", "");
+        assert_eq!(input_after.value, "", "{}", snap.text);
+        assert!(
+            snap.elements
+                .iter()
+                .any(|element| element.tag == "label" && element.label == "Buy milk"),
+            "missing label in elements: {:#?}\ntext: {}",
+            snap.elements,
+            snap.text
+        );
+    }
+
+    #[test]
     fn double_click_dispatches_dblclick_on_labels() {
         let html = r#"<html><body>
 <label id="item">Buy milk</label>
@@ -1831,16 +1839,7 @@ mod tests {
   });
 </script>
 </body></html>"#;
-        let mut driver = TestDriver {
-            url: "https://example.test/".to_string(),
-            commands: vec![Command::Select(2, 1), Command::Click(1)],
-            snapshots: Vec::new(),
-            summaries: Vec::new(),
-            navigation: None,
-            pending_post: None,
-        };
-        crate::run_interactive_page(html, "https://example.test/", &mut driver, INTERACTIVE_JS)
-            .expect("run Rust DOM page");
+        let driver = run_test_page(html, vec![Command::Select(2, 1), Command::Click(1)]);
         assert!(
             driver.snapshots[0].text.contains("[1] Go"),
             "{:?}",

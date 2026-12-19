@@ -700,10 +700,65 @@ enum HttpStreamDecoder {
         decoder: Box<brotli::DecompressorWriter<DecodedSink>>,
         sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     },
+    DeflateProbe {
+        raw: Vec<u8>,
+    },
+    DeflateZlib {
+        decoder: Box<flate2::write::ZlibDecoder<DecodedSink>>,
+        sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    },
+    DeflateRaw {
+        decoder: Box<flate2::write::DeflateDecoder<DecodedSink>>,
+        sink: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    },
     Buffered {
         encoding: String,
         raw: Vec<u8>,
     },
+}
+
+/// Incremental UTF-8 decoder for streamed fetch chunks. Complete prefixes are
+/// returned immediately; an incomplete trailing code point is buffered until
+/// the next chunk so multi-byte characters split across chunks survive.
+#[derive(Default)]
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        match std::str::from_utf8(&self.pending) {
+            Ok(text) => {
+                let out = text.to_string();
+                self.pending.clear();
+                out
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                let out = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+                if error.error_len().is_none() {
+                    self.pending.drain(..valid);
+                    out
+                } else {
+                    let rest = String::from_utf8_lossy(&self.pending[valid..]).into_owned();
+                    self.pending.clear();
+                    format!("{out}{rest}")
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let rest = std::mem::take(&mut self.pending);
+        String::from_utf8_lossy(&rest).into_owned()
+    }
 }
 
 impl HttpStreamDecoder {
@@ -739,6 +794,9 @@ impl HttpStreamDecoder {
                 sink,
             };
         }
+        if codings.len() == 1 && codings[0] == "deflate" {
+            return Self::DeflateProbe { raw: Vec::new() };
+        }
         Self::Buffered {
             encoding,
             raw: Vec::new(),
@@ -747,6 +805,40 @@ impl HttpStreamDecoder {
 
     fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
         use std::io::Write;
+        if let Self::DeflateProbe { raw } = self {
+            raw.extend_from_slice(data);
+            if raw.len() < 2 {
+                return Ok(Vec::new());
+            }
+            let pending = std::mem::take(raw);
+            let cmf = pending[0];
+            let flg = pending[1];
+            let zlib_header = (cmf & 0x0f) == 8
+                && (cmf >> 4) <= 7
+                && (((cmf as u16) << 8) | flg as u16).is_multiple_of(31);
+            let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            if zlib_header {
+                let mut decoder =
+                    Box::new(flate2::write::ZlibDecoder::new(DecodedSink(sink.clone())));
+                decoder.write_all(&pending)?;
+                decoder.flush()?;
+                *self = Self::DeflateZlib {
+                    decoder,
+                    sink: sink.clone(),
+                };
+            } else {
+                let mut decoder = Box::new(flate2::write::DeflateDecoder::new(DecodedSink(
+                    sink.clone(),
+                )));
+                decoder.write_all(&pending)?;
+                decoder.flush()?;
+                *self = Self::DeflateRaw {
+                    decoder,
+                    sink: sink.clone(),
+                };
+            }
+            return Ok(take_decoded(&sink));
+        }
         match self {
             Self::Identity => Ok(data.to_vec()),
             Self::Gzip { decoder, sink } => {
@@ -758,6 +850,20 @@ impl HttpStreamDecoder {
                 decoder.write_all(data)?;
                 decoder.flush()?;
                 Ok(take_decoded(sink))
+            }
+            Self::DeflateZlib { decoder, sink } => {
+                decoder.write_all(data)?;
+                decoder.flush()?;
+                Ok(take_decoded(sink))
+            }
+            Self::DeflateRaw { decoder, sink } => {
+                decoder.write_all(data)?;
+                decoder.flush()?;
+                Ok(take_decoded(sink))
+            }
+            Self::DeflateProbe { raw } => {
+                raw.extend_from_slice(data);
+                Ok(Vec::new())
             }
             Self::Buffered { raw, .. } => {
                 raw.extend_from_slice(data);
@@ -780,6 +886,24 @@ impl HttpStreamDecoder {
                     .close()
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 Ok(take_decoded(sink))
+            }
+            Self::DeflateZlib { decoder, sink } => {
+                decoder
+                    .try_finish()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                Ok(take_decoded(sink))
+            }
+            Self::DeflateRaw { decoder, sink } => {
+                decoder
+                    .try_finish()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                Ok(take_decoded(sink))
+            }
+            Self::DeflateProbe { raw } => {
+                let raw = std::mem::take(raw);
+                decode_content_encoding("deflate", raw).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                })
             }
             Self::Buffered { encoding, raw } => {
                 let raw = std::mem::take(raw);
@@ -4005,6 +4129,7 @@ fn run_pipeline_inner_ext(
                                         stream_handle.spawn(async move {
                                             let mut stream = resp.bytes_stream();
                                             let mut finished = false;
+                                            let mut utf8 = Utf8StreamDecoder::default();
                                             while let Some(read_id) = cmd_rx.recv().await {
                                                 let result = if finished {
                                                     Ok(None)
@@ -4014,10 +4139,13 @@ fn run_pipeline_inner_ext(
                                                             Some(Ok(bytes)) => {
                                                                 match decoder.push(&bytes) {
                                                                     Ok(decoded) if decoded.is_empty() => continue,
-                                                                    Ok(decoded) => break Ok(Some(
-                                                                        String::from_utf8_lossy(&decoded)
-                                                                            .into_owned(),
-                                                                    )),
+                                                                    Ok(decoded) => {
+                                                                        let text = utf8.push(&decoded);
+                                                                        if text.is_empty() {
+                                                                            continue;
+                                                                        }
+                                                                        break Ok(Some(text));
+                                                                    }
                                                                     Err(e) => break Err(e.to_string()),
                                                                 }
                                                             }
@@ -4025,11 +4153,15 @@ fn run_pipeline_inner_ext(
                                                             None => {
                                                                 finished = true;
                                                                 match decoder.finish() {
-                                                                    Ok(decoded) if decoded.is_empty() => break Ok(None),
-                                                                    Ok(decoded) => break Ok(Some(
-                                                                        String::from_utf8_lossy(&decoded)
-                                                                            .into_owned(),
-                                                                    )),
+                                                                    Ok(decoded) => {
+                                                                        let mut text =
+                                                                            utf8.push(&decoded);
+                                                                        text.push_str(&utf8.finish());
+                                                                        if text.is_empty() {
+                                                                            break Ok(None);
+                                                                        }
+                                                                        break Ok(Some(text));
+                                                                    }
                                                                     Err(e) => break Err(e.to_string()),
                                                                 }
                                                             }
@@ -5640,6 +5772,7 @@ WebSocket.prototype.close = function (code, reason) {
             // "Loading" screen while slow modules/fetches settle.
             phase!("DOMContentLoaded");
             if let Some(driver) = driver.as_mut() {
+                driver.bind_page(rust_doc.clone(), css_text.clone());
                 if let Err(e) = driver.on_preview(&ctx) {
                     eprintln!("[noc-spike] preview error: {e}");
                 }
@@ -5733,7 +5866,6 @@ WebSocket.prototype.close = function (code, reason) {
                         Some(std::time::Duration::from_millis(30)),
                     )
                 };
-                driver.bind_page(rust_doc.clone(), css_text.clone());
                 driver.on_ready(&ctx, &navigation, &mut pump)?;
             }
             phase!("interactive ready");

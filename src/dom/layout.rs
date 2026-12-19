@@ -51,6 +51,13 @@ pub struct LayoutNode {
     pub font_weight: String,
     pub text_align: String,
     pub text_decoration: String,
+    pub position: String,
+    pub left: Option<i32>,
+    pub top: Option<i32>,
+    pub right: Option<i32>,
+    pub bottom: Option<i32>,
+    pub specified_width: i32,
+    pub specified_height: i32,
     pub children: Vec<LayoutNode>,
 }
 
@@ -74,6 +81,13 @@ impl LayoutNode {
             font_weight: String::new(),
             text_align: String::new(),
             text_decoration: String::new(),
+            position: "static".to_string(),
+            left: None,
+            top: None,
+            right: None,
+            bottom: None,
+            specified_width: 0,
+            specified_height: 0,
             children: Vec::new(),
         }
     }
@@ -175,9 +189,19 @@ fn layout_node(
     node.font_weight = style.get("font-weight").unwrap_or("").to_string();
     node.text_align = style.get("text-align").unwrap_or("").to_string();
     node.text_decoration = style.get("text-decoration").unwrap_or("").to_string();
+    node.position = style
+        .get("position")
+        .unwrap_or("static")
+        .to_ascii_lowercase();
+    node.left = parse_optional_px(style.get("left"));
+    node.top = parse_optional_px(style.get("top"));
+    node.right = parse_optional_px(style.get("right"));
+    node.bottom = parse_optional_px(style.get("bottom"));
 
     let specified_width = parse_px(style.get("width"));
     let specified_height = parse_px(style.get("height"));
+    node.specified_width = specified_width;
+    node.specified_height = specified_height;
     let content_width = if specified_width > 0 {
         specified_width
     } else {
@@ -238,46 +262,24 @@ fn layout_node(
                 return node;
             }
             let preformatted = tag == "pre";
-            let children = document.children(node_id).unwrap_or(&[]).to_vec();
-            let mut inline_buffer = String::new();
+            let children = document.flattened_children(node_id).unwrap_or_default();
+            let is_flex = matches!(display.as_str(), "flex" | "inline-flex");
             let mut block_children = Vec::new();
-            for child_id in children {
-                match document
-                    .node(child_id)
-                    .map(|child| child.kind().clone())
-                    .ok()
-                {
-                    Some(NodeKind::Text(text)) => {
-                        if visible {
-                            if preformatted {
-                                inline_buffer.push_str(&text);
-                            } else {
-                                push_collapsed_text(&mut inline_buffer, &text);
+            let content_x = node.padding.left + node.border.left;
+            let content_y = node.padding.top + node.border.top;
+            let content_height;
+
+            if is_flex {
+                for child_id in children {
+                    match document
+                        .node(child_id)
+                        .map(|child| child.kind().clone())
+                        .ok()
+                    {
+                        Some(NodeKind::Text(text)) => {
+                            if !visible || text.trim().is_empty() {
+                                continue;
                             }
-                        }
-                    }
-                    Some(NodeKind::Element(child_element)) => {
-                        let child_style = compute_style(document, stylesheet, child_id, viewport);
-                        let child_display = child_style.get("display").unwrap_or("inline");
-                        if child_display == "none" {
-                            continue;
-                        }
-                        if child_display == "inline" && child_element.tag_name != "tr" {
-                            collect_inline_content(
-                                document,
-                                stylesheet,
-                                child_id,
-                                viewport,
-                                &mut inline_buffer,
-                                preformatted,
-                            );
-                        } else {
-                            flush_inline_buffer(
-                                &mut inline_buffer,
-                                &mut block_children,
-                                content_width,
-                                preformatted,
-                            );
                             block_children.push(layout_node(
                                 document,
                                 stylesheet,
@@ -286,29 +288,158 @@ fn layout_node(
                                 viewport,
                             ));
                         }
+                        Some(NodeKind::Element(child_element)) => {
+                            let child_style =
+                                compute_style(document, stylesheet, child_id, viewport);
+                            if child_style.get("display") == Some("none") {
+                                continue;
+                            }
+                            let _ = child_element;
+                            block_children.push(layout_node(
+                                document,
+                                stylesheet,
+                                child_id,
+                                content_width,
+                                viewport,
+                            ));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            flush_inline_buffer(
-                &mut inline_buffer,
-                &mut block_children,
-                content_width,
-                preformatted,
-            );
+                let direction = style
+                    .get("flex-direction")
+                    .unwrap_or("row")
+                    .to_ascii_lowercase();
+                let row = direction.starts_with("row");
+                let column_gap = parse_gap(style.get("gap"), style.get("column-gap"));
+                let row_gap = parse_gap(style.get("gap"), style.get("row-gap"));
+                let reverse = direction.ends_with("reverse");
+                if row {
+                    let mut cursor_x = content_x;
+                    let mut max_height = 0;
+                    for child in &mut block_children {
+                        if matches!(child.position.as_str(), "absolute" | "fixed") {
+                            place_absolute(child, content_x, content_y);
+                            continue;
+                        }
+                        let width = if child.specified_width > 0 {
+                            child.width
+                        } else {
+                            intrinsic_outer_width(child).max(1)
+                        };
+                        child.width = width;
+                        child.x = cursor_x + child.margin.left;
+                        child.y = content_y + child.margin.top;
+                        apply_relative_offset(child);
+                        cursor_x += width + column_gap;
+                        max_height = max_height.max(child.height + child.margin.vertical());
+                    }
+                    if reverse && !block_children.is_empty() {
+                        let start = content_x;
+                        let end = (cursor_x - column_gap).max(content_x);
+                        for child in &mut block_children {
+                            if matches!(child.position.as_str(), "absolute" | "fixed") {
+                                continue;
+                            }
+                            let right_edge = child.x + child.width;
+                            child.x = start + end - right_edge;
+                        }
+                    }
+                    content_height = max_height.max(1);
+                } else {
+                    if reverse {
+                        block_children.reverse();
+                    }
+                    let mut cursor_y = content_y;
+                    for child in &mut block_children {
+                        if matches!(child.position.as_str(), "absolute" | "fixed") {
+                            place_absolute(child, content_x, content_y);
+                            continue;
+                        }
+                        child.x = content_x + child.margin.left;
+                        child.y = cursor_y + child.margin.top;
+                        apply_relative_offset(child);
+                        cursor_y += child.margin.top + child.height + child.margin.bottom + row_gap;
+                    }
+                    content_height = (cursor_y - row_gap - content_y).max(1);
+                }
+            } else {
+                let mut inline_buffer = String::new();
+                for child_id in children {
+                    match document
+                        .node(child_id)
+                        .map(|child| child.kind().clone())
+                        .ok()
+                    {
+                        Some(NodeKind::Text(text)) => {
+                            if visible {
+                                if preformatted {
+                                    inline_buffer.push_str(&text);
+                                } else {
+                                    push_collapsed_text(&mut inline_buffer, &text);
+                                }
+                            }
+                        }
+                        Some(NodeKind::Element(child_element)) => {
+                            let child_style =
+                                compute_style(document, stylesheet, child_id, viewport);
+                            let child_display = child_style.get("display").unwrap_or("inline");
+                            if child_display == "none" {
+                                continue;
+                            }
+                            if child_display == "inline" && child_element.tag_name != "tr" {
+                                collect_inline_content(
+                                    document,
+                                    stylesheet,
+                                    child_id,
+                                    viewport,
+                                    &mut inline_buffer,
+                                    preformatted,
+                                );
+                            } else {
+                                flush_inline_buffer(
+                                    &mut inline_buffer,
+                                    &mut block_children,
+                                    content_width,
+                                    preformatted,
+                                );
+                                block_children.push(layout_node(
+                                    document,
+                                    stylesheet,
+                                    child_id,
+                                    content_width,
+                                    viewport,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                flush_inline_buffer(
+                    &mut inline_buffer,
+                    &mut block_children,
+                    content_width,
+                    preformatted,
+                );
 
-            let mut cursor_y = node.padding.top + node.border.top;
-            for child in &mut block_children {
-                child.x = node.padding.left + node.border.left + child.margin.left;
-                child.y = cursor_y + child.margin.top;
-                cursor_y += child.margin.top + child.height + child.margin.bottom;
+                let mut cursor_y = content_y;
+                for child in &mut block_children {
+                    if matches!(child.position.as_str(), "absolute" | "fixed") {
+                        place_absolute(child, content_x, content_y);
+                        continue;
+                    }
+                    child.x = content_x + child.margin.left;
+                    child.y = cursor_y + child.margin.top;
+                    apply_relative_offset(child);
+                    cursor_y += child.margin.top + child.height + child.margin.bottom;
+                }
+                content_height =
+                    (cursor_y + node.padding.bottom + node.border.bottom - content_y).max(0);
             }
             let content_height = if specified_height > 0 {
                 specified_height
             } else {
-                (cursor_y + node.padding.bottom + node.border.bottom
-                    - (node.padding.top + node.border.top))
-                    .max(0)
+                content_height
             };
             node.width = if specified_width > 0 {
                 specified_width
@@ -329,7 +460,7 @@ fn layout_node(
         _ => {
             // Document, fragments, shadow roots and doctypes: lay out children
             // as a transparent block container.
-            let children = document.children(node_id).unwrap_or(&[]).to_vec();
+            let children = document.flattened_children(node_id).unwrap_or_default();
             let mut block_children = Vec::new();
             for child_id in children {
                 block_children.push(layout_node(
@@ -342,8 +473,13 @@ fn layout_node(
             }
             let mut cursor_y = 0;
             for child in &mut block_children {
+                if matches!(child.position.as_str(), "absolute" | "fixed") {
+                    place_absolute(child, 0, 0);
+                    continue;
+                }
                 child.x = child.margin.left;
                 child.y = cursor_y + child.margin.top;
+                apply_relative_offset(child);
                 cursor_y += child.margin.top + child.height + child.margin.bottom;
             }
             node.width = available_width;
@@ -426,11 +562,11 @@ fn collect_inline_content(
                 }
             }
             _ => {
-                for child in node.children() {
+                for child in document.flattened_children(node_id).unwrap_or_default() {
                     collect_inline_content(
                         document,
                         stylesheet,
-                        *child,
+                        child,
                         viewport,
                         buffer,
                         preformatted,
@@ -485,6 +621,10 @@ fn table_row_text(
 /// Text projection of a form control so semantic text and visual layout show
 /// the same value the interactive Text mode exposes.
 fn control_placeholder(document: &Document, node_id: NodeId, tag: &str) -> Option<String> {
+    let prefix = document
+        .interactive_index(node_id)
+        .map(|index| format!("[{index}] "))
+        .unwrap_or_default();
     let attr = |name: &str| {
         document
             .get_attribute(node_id, name)
@@ -492,7 +632,7 @@ fn control_placeholder(document: &Document, node_id: NodeId, tag: &str) -> Optio
             .flatten()
             .unwrap_or_default()
     };
-    match tag {
+    let placeholder = match tag {
         "input" => {
             let input_type = attr("type").to_ascii_lowercase();
             if input_type == "hidden" {
@@ -504,25 +644,26 @@ fn control_placeholder(document: &Document, node_id: NodeId, tag: &str) -> Optio
                     .unwrap_or_else(|| document.has_attribute(node_id, "checked").unwrap_or(false));
                 let marker = if checked { "[x]" } else { "[ ]" };
                 let label = attr("aria-label");
-                return Some(if label.is_empty() {
+                if label.is_empty() {
                     marker.to_string()
                 } else {
                     format!("{marker} {label}")
-                });
-            }
-            let value = document
-                .live_value(node_id)
-                .map(str::to_string)
-                .unwrap_or_else(|| attr("value"));
-            let placeholder = attr("placeholder");
-            let shown = if !value.is_empty() {
-                value
-            } else if !placeholder.is_empty() {
-                placeholder
+                }
             } else {
-                String::new()
-            };
-            Some(format!("[{shown}]"))
+                let value = document
+                    .live_value(node_id)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| attr("value"));
+                let placeholder = attr("placeholder");
+                let shown = if !value.is_empty() {
+                    value
+                } else if !placeholder.is_empty() {
+                    placeholder
+                } else {
+                    String::new()
+                };
+                format!("[{shown}]")
+            }
         }
         "textarea" => {
             let live = document.live_value(node_id).map(str::to_string);
@@ -535,50 +676,49 @@ fn control_placeholder(document: &Document, node_id: NodeId, tag: &str) -> Optio
             } else {
                 attr("placeholder")
             };
-            Some(format!("[{shown}]"))
+            format!("[{shown}]")
         }
         "select" => {
             if let Some(live) = document
                 .live_value(node_id)
                 .filter(|value| !value.is_empty())
             {
-                return Some(format!("[{live}]"));
-            }
-            let mut options = Vec::new();
-            for option in document
-                .query_selector_all(node_id, "option")
-                .unwrap_or_default()
-            {
-                // Live select value short-circuits above when a JS setter ran.
-                // Otherwise fall back to the selected/first option attribute.
-                if let Ok(option_node) = document.node(option) {
-                    if let NodeKind::Element(element) = option_node.kind() {
-                        if element.tag_name == "option" {
-                            let text = collapse_whitespace(
-                                &document.text_content(option).unwrap_or_default(),
-                            );
-                            if !text.is_empty() {
-                                options.push((
-                                    text,
-                                    document.has_attribute(option, "selected").unwrap_or(false),
-                                ));
+                format!("[{live}]")
+            } else {
+                let mut options = Vec::new();
+                for option in document
+                    .query_selector_all(node_id, "option")
+                    .unwrap_or_default()
+                {
+                    if let Ok(option_node) = document.node(option) {
+                        if let NodeKind::Element(element) = option_node.kind() {
+                            if element.tag_name == "option" {
+                                let text = collapse_whitespace(
+                                    &document.text_content(option).unwrap_or_default(),
+                                );
+                                if !text.is_empty() {
+                                    options.push((
+                                        text,
+                                        document.has_attribute(option, "selected").unwrap_or(false),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
+                let selected = options
+                    .iter()
+                    .find(|(_, selected)| *selected)
+                    .or_else(|| options.first())
+                    .map(|(text, _)| text.clone())
+                    .unwrap_or_default();
+                format!("[{selected}]")
             }
-            let selected = options
-                .iter()
-                .find(|(_, selected)| *selected)
-                .or_else(|| options.first())
-                .map(|(text, _)| text.clone())
-                .unwrap_or_default();
-            Some(format!("[{selected}]"))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(format!("{prefix}{placeholder}"))
 }
-
 fn image_placeholder(alt: &str) -> String {
     let alt = alt.trim();
     if alt.is_empty() {
@@ -638,6 +778,83 @@ fn layout_inline_block(text: &str, available_width: i32) -> LayoutNode {
     container.height = lines.len() as i32;
     container.text = Some(lines.join("\n"));
     container
+}
+
+fn apply_relative_offset(node: &mut LayoutNode) {
+    if node.position != "relative" && node.position != "sticky" {
+        return;
+    }
+    if let Some(left) = node.left {
+        node.x += left;
+    } else if let Some(right) = node.right {
+        node.x -= right;
+    }
+    if let Some(top) = node.top {
+        node.y += top;
+    } else if let Some(bottom) = node.bottom {
+        node.y -= bottom;
+    }
+}
+
+fn place_absolute(node: &mut LayoutNode, origin_x: i32, origin_y: i32) {
+    node.x = origin_x + node.left.unwrap_or(0);
+    node.y = origin_y + node.top.unwrap_or(0);
+}
+
+fn intrinsic_content_width(node: &LayoutNode) -> i32 {
+    if let Some(text) = &node.text {
+        return text
+            .split('\n')
+            .map(|line| line.chars().count() as i32)
+            .max()
+            .unwrap_or(0);
+    }
+    let mut max_width = 0;
+    for child in &node.children {
+        if matches!(child.position.as_str(), "absolute" | "fixed") {
+            continue;
+        }
+        let width = intrinsic_content_width(child)
+            + child.padding.horizontal()
+            + child.border.horizontal()
+            + child.margin.horizontal();
+        max_width = max_width.max(width);
+    }
+    max_width
+}
+
+fn intrinsic_outer_width(node: &LayoutNode) -> i32 {
+    intrinsic_content_width(node)
+        + node.padding.horizontal()
+        + node.border.horizontal()
+        + node.margin.horizontal()
+}
+
+fn parse_optional_px(value: Option<&str>) -> Option<i32> {
+    value.and_then(|value| {
+        value
+            .trim()
+            .strip_suffix("px")
+            .unwrap_or(value.trim())
+            .trim()
+            .parse::<i32>()
+            .ok()
+    })
+}
+
+fn parse_gap(gap: Option<&str>, specific_gap: Option<&str>) -> i32 {
+    if let Some(value) = specific_gap.and_then(|value| parse_optional_px(Some(value))) {
+        return value.max(0);
+    }
+    if let Some(gap) = gap {
+        let parts: Vec<&str> = gap.split_whitespace().collect();
+        if let Some(first) = parts.first() {
+            if let Some(value) = parse_optional_px(Some(first)) {
+                return value.max(0);
+            }
+        }
+    }
+    0
 }
 
 fn parse_px(value: Option<&str>) -> i32 {
@@ -908,6 +1125,72 @@ mod tests {
             text,
             "# Top\n\n## Sub\n\n- alpha\n\n- beta\n\n  - nested\n\n1. first\n\n2. second\n\nName | Age\n\nAlice | 42"
         );
+    }
+
+    fn find_layout(node: &LayoutNode, id: NodeId) -> Option<&LayoutNode> {
+        if node.node == Some(id) {
+            return Some(node);
+        }
+        node.children
+            .iter()
+            .find_map(|child| find_layout(child, id))
+    }
+
+    #[test]
+    fn flex_row_and_column_layout_position_items_with_gaps() {
+        let html = r#"<html><body>
+            <div id="row" style="display:flex; gap:2px; width:20px"><span id="a">AA</span><span id="b">BBB</span></div>
+            <div id="col" style="display:flex; flex-direction:column; row-gap:3px"><span id="c">C</span><span id="d">D</span></div>
+        </body></html>"#;
+        let document = parse_html(html).expect("parse");
+        let stylesheet = Stylesheet::new();
+        let tree = layout_document(&document, &stylesheet, (80, 24));
+        let get = |selector: &str| {
+            let id = document
+                .query_selector(document.root(), selector)
+                .unwrap()
+                .unwrap();
+            find_layout(&tree.root, id).expect("layout node")
+        };
+        let row = get("#row");
+        assert_eq!(row.children.len(), 2);
+        assert_eq!(row.children[0].x, 0);
+        assert_eq!(row.children[0].width, 2);
+        assert_eq!(row.children[1].x, 4);
+        assert_eq!(row.children[1].width, 3);
+
+        let col = get("#col");
+        assert_eq!(col.children.len(), 2);
+        assert_eq!(col.children[0].y, 0);
+        assert_eq!(col.children[1].y, 4);
+    }
+
+    #[test]
+    fn position_relative_and_absolute_offsets_apply() {
+        let html = r#"<html><body>
+            <div id="parent" style="position:relative; padding:2px">
+                <div id="rel" style="position:relative; left:5px; top:3px">R</div>
+                <div id="abs" style="position:absolute; left:7px; top:4px; width:9px; height:2px">A</div>
+                <div id="flow">F</div>
+            </div>
+        </body></html>"#;
+        let document = parse_html(html).expect("parse");
+        let tree = layout_document(&document, &Stylesheet::new(), (80, 24));
+        let get = |selector: &str| {
+            let id = document
+                .query_selector(document.root(), selector)
+                .unwrap()
+                .unwrap();
+            find_layout(&tree.root, id).expect("layout node")
+        };
+        let rel = get("#rel");
+        let abs = get("#abs");
+        let flow = get("#flow");
+        assert_eq!((rel.x, rel.y), (7, 5));
+        assert_eq!((abs.x, abs.y), (9, 6));
+        // The relative box keeps its flow slot and the absolute box is out of
+        // flow, so only `rel` advances the next sibling.
+        assert_eq!((flow.x, flow.y), (2, 3));
     }
 
     #[test]

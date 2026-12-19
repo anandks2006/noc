@@ -125,8 +125,8 @@ impl RealSession {
             .cloned()
             .unwrap_or_else(|| {
                 panic!(
-                    "no <{tag}> containing {label:?}; elements: {:#?}",
-                    self.snapshot.elements
+                    "no <{tag}> containing {label:?}; elements: {:#?}\ntext:\n{}",
+                    self.snapshot.elements, self.snapshot.text
                 )
             })
     }

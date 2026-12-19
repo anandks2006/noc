@@ -24,6 +24,7 @@ pub mod node;
 pub mod parse;
 pub mod projection;
 pub mod reader;
+pub mod text;
 
 pub use css::{
     compute_style, compute_styles, parse_stylesheet, ComputedStyle, CssRule, MediaCondition,
@@ -39,3 +40,4 @@ pub use node::{
 pub use parse::{parse_html, parse_html_with_limits, ParseError};
 pub use projection::{project_visual, VisualCell, VisualProjection};
 pub use reader::{extract_reader, ReaderArticle};
+pub use text::{project_text, TextProjection};

@@ -57,6 +57,9 @@ pub fn extract_reader(document: &Document, stylesheet: &Stylesheet) -> ReaderArt
         ) {
             continue;
         }
+        if has_negative_hint(document, id) {
+            continue;
+        }
         let stats = collect_stats(document, stylesheet, id, false);
         if stats.text_chars == 0 {
             continue;
@@ -71,6 +74,18 @@ pub fn extract_reader(document: &Document, stylesheet: &Stylesheet) -> ReaderArt
             "section" => score += 60.0,
             "body" => score -= 60.0,
             _ => {}
+        }
+        let hint = hint_text(document, id);
+        for positive in [
+            "article", "content", "entry", "post", "story", "prose", "main",
+        ] {
+            if hint.contains(positive) {
+                score += 120.0;
+                break;
+            }
+        }
+        if has_negative_hint(document, id) {
+            score -= 280.0;
         }
         if link_ratio > 0.33 {
             score *= (1.0 - link_ratio * 1.8).max(0.05);
@@ -101,6 +116,58 @@ pub fn extract_reader(document: &Document, stylesheet: &Stylesheet) -> ReaderArt
         byline,
         text: lines.join("\n").trim().to_string(),
     }
+}
+
+fn hint_text(document: &Document, id: NodeId) -> String {
+    let class = document
+        .get_attribute(id, "class")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let element_id = document
+        .get_attribute(id, "id")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    format!("{class} {element_id}")
+}
+
+fn has_negative_hint(document: &Document, id: NodeId) -> bool {
+    let class = document
+        .get_attribute(id, "class")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let element_id = document
+        .get_attribute(id, "id")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let hint = format!("{class} {element_id}");
+    let negative = [
+        "comment",
+        "sidebar",
+        "related",
+        "share",
+        "promo",
+        "banner",
+        "footer",
+        "menu",
+        "breadcrumb",
+        "advert",
+    ]
+    .iter()
+    .any(|needle| hint.contains(needle));
+    negative
+        || class
+            .split_whitespace()
+            .any(|name| name == "ad" || name.starts_with("ad-"))
+        || element_id == "ad"
+        || element_id.starts_with("ad-")
 }
 
 fn is_reader_skip_tag(tag: &str) -> bool {
@@ -160,6 +227,9 @@ fn collect_stats(document: &Document, stylesheet: &Stylesheet, id: NodeId, in_li
             }
             let style = compute_style(document, stylesheet, id, (1200, 800));
             if style.get("display") == Some("none") || style.get("visibility") == Some("hidden") {
+                return stats;
+            }
+            if has_negative_hint(document, id) {
                 return stats;
             }
             if tag == "br" {
@@ -224,6 +294,9 @@ fn render_reader_node(
     }
     let style = compute_style(document, stylesheet, id, (1200, 800));
     if style.get("display") == Some("none") || style.get("visibility") == Some("hidden") {
+        return;
+    }
+    if !is_root && has_negative_hint(document, id) {
         return;
     }
     match tag {
@@ -685,6 +758,31 @@ mod tests {
         assert!(!article.text.contains("Copyright"), "{}", article.text);
         assert!(!article.text.contains("Buy now"), "{}", article.text);
         assert!(!article.text.contains("script text"), "{}", article.text);
+    }
+
+    #[test]
+    fn reader_prefers_article_hints_over_longer_sidebar_comments() {
+        let html = r#"<html><body>
+        <section class="sidebar comments">
+          <p>Comment one with lots of words, commas, and details that should not become the article.</p>
+          <p>Comment two with even more words, commas, and details that should not become the article.</p>
+          <p>Comment three with even more words, commas, and details that should not become the article.</p>
+        </section>
+        <article id="story" class="post-content">
+          <h1>Story Title</h1>
+          <p>Real article paragraph with enough content, commas, and detail to be selected.</p>
+        </article>
+        </body></html>"#;
+        let document = parse_html(html).expect("parse");
+        let stylesheet = Stylesheet::new();
+        let article = extract_reader(&document, &stylesheet);
+        assert_eq!(article.title, "Story Title");
+        assert!(
+            article.text.contains("Real article paragraph"),
+            "{}",
+            article.text
+        );
+        assert!(!article.text.contains("Comment one"), "{}", article.text);
     }
 
     #[test]

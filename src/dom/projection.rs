@@ -7,6 +7,7 @@
 //! renderer or a Servo-based compositor.
 
 use serde::{Deserialize, Serialize};
+use unicode_width::UnicodeWidthChar;
 
 use super::css::Stylesheet;
 use super::document::Document;
@@ -18,13 +19,32 @@ use super::layout::{layout_document, LayoutNode};
 pub const VISUAL_MAX_ROWS: usize = 3000;
 pub const VISUAL_MAX_WIDTH: usize = 240;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_cell_width() -> u8 {
+    1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualCell {
     pub ch: char,
     pub fg: u16,
     pub bg: u16,
     /// bit 0 bold, bit 1 underline, bit 2 italic, bit 3 dim
     pub modifiers: u8,
+    /// Terminal cell width: 1 for normal glyphs, 2 for wide CJK/emoji cells.
+    #[serde(default = "default_cell_width")]
+    pub width: u8,
+}
+
+impl Default for VisualCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            fg: 0,
+            bg: 0,
+            modifiers: 0,
+            width: 1,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +71,19 @@ impl VisualProjection {
     }
 
     pub fn row_text(&self, row: usize) -> String {
-        self.row(row).iter().map(|cell| cell.ch).collect()
+        let cells = self.row(row);
+        let mut out = String::new();
+        let mut i = 0;
+        while i < cells.len() {
+            let cell = cells[i];
+            if cell.width == 0 {
+                i += 1;
+                continue;
+            }
+            out.push(cell.ch);
+            i += cell.width.max(1) as usize;
+        }
+        out
     }
 
     pub fn text(&self) -> String {
@@ -192,6 +224,7 @@ impl Painter<'_> {
             fg,
             bg,
             modifiers: 0,
+            width: 1,
         };
         for xx in x + 1..right {
             self.set_cell(xx, y, style);
@@ -229,9 +262,14 @@ impl Painter<'_> {
             } else {
                 0
             };
-            let start = x + offset;
-            for (xpos, ch) in (start..start + max_width).zip(trimmed.chars()) {
-                if xpos >= 0 && xpos < self.width as i32 {
+            let mut xpos = x + offset;
+            let limit = x + max_width;
+            for ch in trimmed.chars() {
+                let glyph_width = UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as i32;
+                if glyph_width == 2 && xpos + 2 > limit {
+                    break;
+                }
+                if xpos >= 0 && xpos + glyph_width <= self.width as i32 {
                     self.set_cell(
                         xpos,
                         yy,
@@ -240,9 +278,24 @@ impl Painter<'_> {
                             fg: paint.fg,
                             bg: paint.bg,
                             modifiers: paint.modifiers,
+                            width: glyph_width as u8,
                         },
                     );
+                    if glyph_width == 2 {
+                        self.set_cell(
+                            xpos + 1,
+                            yy,
+                            VisualCell {
+                                ch: ' ',
+                                fg: paint.fg,
+                                bg: paint.bg,
+                                modifiers: paint.modifiers,
+                                width: 0,
+                            },
+                        );
+                    }
                 }
+                xpos += glyph_width;
             }
         }
     }
@@ -459,6 +512,23 @@ mod tests {
         assert!(text.contains("Go"), "{text}");
         assert!(projection.cells.iter().any(|cell| cell.bg != 0));
         assert!(projection.cells.iter().any(|cell| cell.modifiers & 1 != 0));
+    }
+
+    #[test]
+    fn visual_projection_tracks_wide_cells_and_blank_space() {
+        let document = parse_html("<div>Hi 你好</div>").expect("parse");
+        let stylesheet = Stylesheet::new();
+        let projection = project_visual(&document, &stylesheet, (20, 4));
+        assert!(projection.cells.iter().all(|cell| cell.ch != '\0'));
+        let wide = projection
+            .cells
+            .iter()
+            .position(|cell| cell.ch == '你')
+            .expect("wide glyph");
+        assert_eq!(projection.cells[wide].width, 2);
+        assert_eq!(projection.cells[wide + 1].width, 0);
+        let row = projection.row_text(0);
+        assert!(row.contains("Hi 你好"), "{row:?}");
     }
 
     #[test]

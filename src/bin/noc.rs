@@ -149,6 +149,7 @@ struct App {
     /// Latest Text-mode elements, preserved across projections.
     text_elements: Vec<ElementInfo>,
     view_mode: ViewMode,
+    eink: bool,
     visual_projection: Option<VisualProjection>,
     reader_article: Option<ReaderArticle>,
     projection_pending: bool,
@@ -266,7 +267,7 @@ fn parse_css_color(raw: &str) -> Option<Color> {
 }
 
 impl App {
-    fn new_with_view(url: String, view_mode: ViewMode) -> Self {
+    fn new_with_view(url: String, view_mode: ViewMode, eink: bool) -> Self {
         let (state, cmd_tx, evt_rx, worker) = match WorkerSession::spawn(&url) {
             Ok((worker, cmd_tx, evt_rx)) => {
                 (LoadState::Loading, Some(cmd_tx), Some(evt_rx), Some(worker))
@@ -289,6 +290,7 @@ impl App {
             elements: Vec::new(),
             text_elements: Vec::new(),
             view_mode,
+            eink,
             visual_projection: None,
             reader_article: None,
             projection_pending: false,
@@ -338,6 +340,7 @@ impl App {
             elements: Vec::new(),
             text_elements: Vec::new(),
             view_mode: ViewMode::Text,
+            eink: false,
             visual_projection: None,
             reader_article: None,
             projection_pending: false,
@@ -692,11 +695,104 @@ impl App {
                             self.activate();
                         }
                     }
+                } else if self.state == LoadState::Done && self.view_mode == ViewMode::Visual {
+                    if let Some(index) =
+                        self.visual_element_at(mouse.row as usize, mouse.column as usize)
+                    {
+                        self.activate_visual_index(index);
+                    }
                 }
             }
             MouseEventKind::ScrollUp => self.scroll_by(-3),
             MouseEventKind::ScrollDown => self.scroll_by(3),
             _ => {}
+        }
+        self.needs_draw = true;
+    }
+
+    /// Find the interactive control marker `[n]` on the clicked visual row.
+    fn visual_element_at(&self, screen_row: usize, column: usize) -> Option<usize> {
+        let projection = self.visual_projection.as_ref()?;
+        let row = self.scroll + screen_row;
+        if row >= projection.rows as usize {
+            return None;
+        }
+        let text = projection.row_text(row);
+        let chars: Vec<char> = text.chars().collect();
+        let mut col = 0usize;
+        let mut index = 0usize;
+        let mut best: Option<(usize, usize)> = None;
+        while index < chars.len() {
+            let ch = chars[index];
+            if ch == '[' {
+                let mut end = index + 1;
+                let mut digits = String::new();
+                while end < chars.len() && chars[end].is_ascii_digit() {
+                    digits.push(chars[end]);
+                    end += 1;
+                }
+                if !digits.is_empty() && end < chars.len() && chars[end] == ']' {
+                    if let Ok(parsed) = digits.parse::<usize>() {
+                        best = Some((col, parsed));
+                    }
+                    for ch in &chars[index..=end] {
+                        col += UnicodeWidthChar::width(*ch).unwrap_or(1).max(1);
+                    }
+                    index = end + 1;
+                    continue;
+                }
+            }
+            col += UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            index += 1;
+        }
+        best.filter(|(start, _)| column >= *start)
+            .map(|(_, index)| index)
+    }
+
+    fn activate_visual_index(&mut self, index: usize) {
+        let Some(el) = self
+            .text_elements
+            .iter()
+            .find(|element| element.index == index)
+            .cloned()
+        else {
+            return;
+        };
+        match (el.tag.as_str(), el.input_type.as_str()) {
+            ("input", "checkbox") | ("input", "radio") => {
+                self.send(Command::Toggle(index));
+                self.summary = Some(format!("toggle {}", el.label));
+            }
+            ("input", _) if Self::is_text_control(&el) || el.input_type == "contenteditable" => {
+                self.switch_view(ViewMode::Text);
+                if let Some(position) = self
+                    .elements
+                    .iter()
+                    .position(|element| element.index == index)
+                {
+                    self.focus_index(position);
+                    self.activate();
+                }
+            }
+            ("textarea", _) | (_, "contenteditable") => {
+                self.switch_view(ViewMode::Text);
+                if let Some(position) = self
+                    .elements
+                    .iter()
+                    .position(|element| element.index == index)
+                {
+                    self.focus_index(position);
+                    self.activate();
+                }
+            }
+            ("select", _) => {
+                self.send(Command::Select(index, 1));
+                self.summary = Some(format!("select {}", el.label));
+            }
+            _ => {
+                self.send(Command::Click(index));
+                self.summary = Some(format!("click {}", el.label));
+            }
         }
         self.needs_draw = true;
     }
@@ -1013,12 +1109,24 @@ impl App {
         }
     }
 
+    /// E-ink profile uses a narrow monochrome-friendly column width.
+    const EINK_WIDTH: usize = 72;
+
+    fn effective_text_width(&self) -> usize {
+        if self.eink && self.view_mode == ViewMode::Reader {
+            self.viewport_width.clamp(1, Self::EINK_WIDTH)
+        } else {
+            self.viewport_width.max(1)
+        }
+    }
+
     fn ensure_layout(&mut self) {
-        if !self.layout_dirty && self.layout_width == self.viewport_width {
+        let width = self.effective_text_width();
+        if !self.layout_dirty && self.layout_width == width {
             return;
         }
-        self.visual = Self::build_visual(&self.lines, &self.elements, self.viewport_width);
-        self.layout_width = self.viewport_width;
+        self.visual = Self::build_visual(&self.lines, &self.elements, width);
+        self.layout_width = width;
         self.layout_dirty = false;
     }
 
@@ -1355,6 +1463,19 @@ impl App {
                 {
                     self.search_jump();
                 }
+                KeyCode::Char('e') | KeyCode::Char('E') if self.view_mode == ViewMode::Reader => {
+                    self.eink = !self.eink;
+                    self.layout_dirty = true;
+                    self.layout_width = 0;
+                    self.summary = Some(if self.eink {
+                        "e-ink profile on".to_string()
+                    } else {
+                        "e-ink profile off".to_string()
+                    });
+                    self.refresh_search();
+                    self.scroll = self.scroll.min(self.max_scroll());
+                    self.needs_clear = true;
+                }
                 _ => {}
             }
             return;
@@ -1468,10 +1589,11 @@ impl App {
                     );
                 }
                 let mode = match (self.view_mode, self.mode) {
-                    (ViewMode::Text, Mode::Nav) => "NAV",
-                    (ViewMode::Text, Mode::Input) => "INPUT",
-                    (ViewMode::Reader, _) => "READER",
-                    (ViewMode::Visual, _) => "VISUAL",
+                    (ViewMode::Text, Mode::Nav) => "NAV".to_string(),
+                    (ViewMode::Text, Mode::Input) => "INPUT".to_string(),
+                    (ViewMode::Reader, _) if self.eink => "READER EINK".to_string(),
+                    (ViewMode::Reader, _) => "READER".to_string(),
+                    (ViewMode::Visual, _) => "VISUAL".to_string(),
                 };
                 let focus = match self.view_mode {
                     ViewMode::Text => match self.focused() {
@@ -1678,7 +1800,18 @@ impl App {
             }
             style
         };
-        for cell in cells {
+        let mut index = 0;
+        while index < cells.len() {
+            let cell = cells[index];
+            let step = if cell.width == 0 {
+                1
+            } else {
+                cell.width.max(1) as usize
+            };
+            if cell.width == 0 {
+                index += step;
+                continue;
+            }
             let key = (cell.fg, cell.bg, cell.modifiers);
             if current_key.is_some_and(|current| current != key) {
                 let style = style_for(
@@ -1690,6 +1823,7 @@ impl App {
             }
             current_key = Some(key);
             buffer.push(cell.ch);
+            index += step;
         }
         if !buffer.is_empty() || spans.is_empty() {
             let key = current_key.unwrap_or((0, 0, 0));
@@ -2345,14 +2479,14 @@ fn event_loop<B: Backend>(
     }
 }
 
-fn run_tui(url: String, demo: bool, smoke: bool, view_mode: ViewMode) -> Result<()> {
+fn run_tui(url: String, demo: bool, smoke: bool, view_mode: ViewMode, eink: bool) -> Result<()> {
     install_interrupt_handler();
     install_panic_hook();
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
-    let mut app = App::new_with_view(url, view_mode);
+    let mut app = App::new_with_view(url, view_mode, eink);
     let result = event_loop(&mut terminal, &mut app, demo, smoke);
     drop(terminal);
     restore_terminal();
@@ -2419,7 +2553,12 @@ fn main() -> Result<()> {
     let demo = first.as_deref() == Some("--demo");
     let smoke = first.as_deref() == Some("--smoke");
     let mut initial_view = ViewMode::Text;
+    let mut eink = false;
     let mut url = if demo || smoke { args.next() } else { first };
+    if url.as_deref() == Some("--eink") {
+        eink = true;
+        url = args.next();
+    }
     if let Some(mode) = url.as_deref() {
         match mode {
             "text" => {
@@ -2434,16 +2573,24 @@ fn main() -> Result<()> {
                 initial_view = ViewMode::Reader;
                 url = args.next();
             }
+            "--eink" => {
+                eink = true;
+                url = args.next();
+            }
             _ => {}
         }
     }
+    if url.as_deref() == Some("--eink") {
+        eink = true;
+        url = args.next();
+    }
     let Some(url) = url else {
-        eprintln!("usage: noc [--demo|--smoke] [text|visual|reader] <url>");
+        eprintln!("usage: noc [--demo|--smoke] [--eink] [text|visual|reader] <url>");
         std::process::exit(2);
     };
     if url == "-h" || url == "--help" {
         println!(
-            "usage: noc [--demo|--smoke] [text|visual|reader] <url>\n\nLoad one URL, interact with numbered controls, scroll with j/k or arrows, q to quit.\nSwitch projections in place with t (text), v (visual) and r (reader); all modes share the same live page worker.\n--demo drives TodoMVC add/complete/delete. --smoke loads a URL, prints its elements, attempts one text input, and quits."
+            "usage: noc [--demo|--smoke] [--eink] [text|visual|reader] <url>\n\nLoad one URL, interact with numbered controls, scroll with j/k or arrows, q to quit.\nSwitch projections in place with t (text), v (visual) and r (reader); all modes share the same live page worker.\n--eink enables the narrow plain-text e-ink profile in Reader mode (toggle with e).\n--demo drives TodoMVC add/complete/delete. --smoke loads a URL, prints its elements, attempts one text input, and quits."
         );
         return Ok(());
     }
@@ -2451,7 +2598,7 @@ fn main() -> Result<()> {
         eprintln!("noc: unexpected argument: {extra}");
         std::process::exit(2);
     }
-    if let Err(e) = run_tui(url, demo, smoke, initial_view) {
+    if let Err(e) = run_tui(url, demo, smoke, initial_view, eink) {
         eprintln!("noc: {e:#}");
         std::process::exit(1);
     }
@@ -2705,6 +2852,66 @@ mod tests {
     }
 
     #[test]
+    fn visual_click_maps_marker_to_text_control() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::for_test_with_elements(
+            "u",
+            vec!["[1] Go".to_string()],
+            vec![element(1, "button", "", "Go", 0)],
+        );
+        app.cmd_tx = Some(tx);
+        app.view_mode = ViewMode::Visual;
+        app.visual_projection = Some(VisualProjection {
+            width: 40,
+            rows: 1,
+            content_rows: 1,
+            fg_palette: vec![String::new()],
+            bg_palette: vec![String::new()],
+            cells: "[1] Go"
+                .chars()
+                .chain(std::iter::repeat_n(' ', 34))
+                .map(|ch| noc_spike::dom::VisualCell {
+                    ch,
+                    fg: 0,
+                    bg: 0,
+                    modifiers: 0,
+                    width: 1,
+                })
+                .collect(),
+        });
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 0));
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::Click(1))),
+            "visual marker click should activate the shared control"
+        );
+    }
+
+    #[test]
+    fn reader_eink_profile_narrows_wrap_and_toggles() {
+        let line = "word ".repeat(40).trim_end().to_string();
+        let mut app = App::for_test("u", vec![line]);
+        app.view_mode = ViewMode::Reader;
+        app.eink = true;
+        app.layout_dirty = true;
+        let _ = draw_to_string(&mut app, 100, 12);
+        assert!(
+            app.status_text().contains("READER EINK"),
+            "{}",
+            app.status_text()
+        );
+        assert!(
+            app.visual
+                .iter()
+                .all(|row| row.text.chars().count() <= App::EINK_WIDTH),
+            "e-ink rows should wrap to 72 columns"
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        assert!(!app.eink);
+        assert!(app.status_text().contains("READER"));
+        assert!(!app.status_text().contains("EINK"));
+    }
+
+    #[test]
     fn view_switching_requests_projections_and_restores_text_state() {
         let (evt_tx, evt_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -2740,6 +2947,7 @@ mod tests {
                 fg: 1,
                 bg: 1,
                 modifiers: 1,
+                width: 1,
             })
             .collect();
         evt_tx

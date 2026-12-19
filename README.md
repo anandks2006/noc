@@ -29,16 +29,19 @@ a single Rust binary with a text UI and hard, visible resource limits?
   changes trigger automatic re-renders.
 - Shared Text/Visual/Reader projections over one page-worker session:
   `t`/`v`/`r` switch without reloading, and `noc text|visual|reader <url>`
-  starts in a chosen view. Visual is a lightweight terminal-cell projection of
-  the shared Rust layout tree (colors, backgrounds, borders, text/control
-  boxes), not a graphical/Servo renderer. Reader extracts clean article text
-  from the same Rust DOM/CSS with `/` search.
+  starts in a chosen view. Text lines/control markers are produced by Rust
+  over the shared DOM/CSS; Visual is a lightweight wide-cell-aware terminal
+  projection of the shared Rust layout tree (colors, backgrounds, borders,
+  text/control markers, marker click-through), not a graphical/Servo renderer.
+  Reader extracts clean article text from the same Rust DOM/CSS with `/` search
+  and an optional `--eink`/`e` 72-column plain-text profile.
 
 ### Engine (`noc-spike` library)
 
 - `html5ever` parsing into the live Rust-authoritative DOM (`src/dom/`) with
   elements, text, comments, attributes, dataset, classList, fragments,
-  templates, events, observers, custom elements, basic Shadow DOM, and shared
+  templates, events, observers, custom elements, Shadow DOM slots/assigned
+  nodes and event retargeting, flex/positioning layout subset, and shared
   CSS/layout/projections.
 - Inline and external scripts, ES modules (static **and** dynamic `import()`,
   including circular graphs), `import.meta.url`, and a bounded module loader.
@@ -160,6 +163,7 @@ cargo run --bin noc -- --smoke https://example.com/
 # Start in a shared projection (also switch in-TUI with t / v / r)
 cargo run --bin noc -- visual https://example.com/
 cargo run --bin noc -- reader https://example.com/
+cargo run --bin noc -- --eink reader https://example.com/
 
 # One-shot text output (no TUI)
 cargo run --bin noc-spike -- https://example.com/
@@ -184,6 +188,7 @@ b                          back (cached repaint, then refresh)
 /                          find; Enter/n next match, Esc cancel (Reader supports n/N)
 y                          yank visible viewport (OSC 52)
 t / v / r                  switch Text / Visual / Reader over the same live session
+e                          in Reader: toggle 72-column e-ink profile (or launch --eink)
 Esc                        cancel jump/search or exit input mode
 q / Ctrl+C                 quit
 ```
@@ -235,7 +240,7 @@ src/lib.rs                 shared engine: fetch, parse, event loop, modules,
                            resource limits, runtime shims
 src/dom/                   live Rust-authoritative DOM/CSS/layout core
                            (arena, tree ops, bindings, css, layout,
-                           projection.rs, reader.rs)
+                           text.rs, projection.rs, reader.rs)
 src/worker.rs              dedicated classic Web Worker runtime/thread
 src/interactive.rs         live page session, snapshots, commands, driver
 src/bin/noc.rs             ratatui TUI: layout, wrapping, input, mouse, search,

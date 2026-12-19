@@ -72,10 +72,21 @@ reloading the page (DOM, JS runtime, cookies and state stay in the same worker).
 - Async `fetch()` stream bodies decode gzip/brotli incrementally and
   deflate/multi-coding at EOF (see `HttpStreamDecoder` in `src/lib.rs`).
 
-Remaining gap for this ADR's convergence goal: Text mode's control-marked
-snapshot still formats lines in `INTERACTIVE_JS` over the Rust DOM/CSS instead
-of consuming `LayoutTree` directly. Slots/event retargeting, full CSS
-flex/grid/positioning, and pixel rendering remain follow-up work.
+**Session 56 update:** Text-mode line/control-marker formatting moved to Rust
+(`src/dom/text.rs`) with stable control indices owned by `Document`; JS now only
+scans controls and returns metadata. Shadow DOM slots/assigned nodes/getRootNode
+and event retargeting/composedPath are implemented over the Rust DOM. Layout
+adds flex row/column (+gap/reverse) and relative/absolute/fixed positioning;
+Layout/Text consume flattened shadow/slot children. Visual cells track wide
+glyphs and control-marker clicks map back to shared controls; Reader has
+content-hint pruning and an e-ink 72-column profile; streaming fetch decodes
+UTF-8 incrementally and deflate incrementally.
+
+Remaining convergence gaps: JS still supplies `ElementInfo` metadata (options,
+labels, selected index), full control metadata could move to Rust; CSS Grid,
+full flex align/justify/wrap, closed-shadow `composedPath` filtering, graphical
+pixel rendering, browser-state projects (service workers/bfcache/IndexedDB
+indexes), and OS confinement remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently
