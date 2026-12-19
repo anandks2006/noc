@@ -1,6 +1,17 @@
 # NOC Spike - Progress Log
 
-## Status: Session 70 - native policy on all fetch paths, OS trust store, form validation/FormData, security tests (2026-12-20)
+## Status: Session 71 - CSS @supports/@layer/media/pseudo-elements, static iframe inlining, downloads, WebGL/Audio stubs (2026-12-20)
+
+---
+
+## Session 71 - 2026-12-20
+
+- **CSS:** per-declaration `!important` cascade fix; `@supports` and `@layer` rule blocks parsed/evaluated; nested `@media` intersections; comma media query lists; orientation, aspect-ratio, resolution, prefers-color-scheme/reduced-motion, hover/pointer media features (env overrides `NOC_MEDIA_*`); `::before`/`::after` `content` with quoted strings/escapes/`attr(...)` and private-use icon filtering, rendered in Text and Layout projections.
+- **Iframes:** static `srcdoc` and same-origin `src` frame bodies are inlined into the shared DOM for Text/Visual/Reader projections with active script/style/link nodes stripped (cap 8 frames / 2 MiB each / 4 MiB total); embedded scripts do not execute in the parent context. No nested JS browsing context/contentDocument yet.
+- **Downloads:** successful navigation responses with `Content-Disposition: attachment` are saved (decoded bytes, sanitized basename, collision suffix) under `NOC_DOWNLOADS_DIR` or `NOC_PROFILE_DIR/downloads` (fallback temp `noc-downloads`), rendering a download confirmation page; RFC 5987 `filename*` percent decoding covered by tests.
+- **Compatibility stubs:** `WebGLRenderingContext`/`WebGL2RenderingContext` no-op context with common constants and object/lifecycle methods (getContext webgl/webgl2/experimental-webgl), `OffscreenCanvas`, `CanvasRenderingContext2D` constructors; `AudioContext`/`webkitAudioContext` compatibility nodes/params/analyser buffer helpers. No real GPU/raster or audio backend.
+- **Verification:** 120 lib + 27 bin + 132 integration + 7 worker passed on Windows; clippy `-D warnings` and fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass (45 s baseline timeout due live-site latency).
+- **Still open:** real iframe browsing contexts/dynamic contentDocument, file-picker uploads, download attribute/web UI, real Canvas/WebGL/media/audio backends, CSS pseudo-element boxes/paint, broad authenticated SPA/site coverage.
 
 ---
 

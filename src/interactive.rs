@@ -282,6 +282,132 @@ fn encode_form_body(request: &FormRequest) -> (String, Vec<u8>) {
     }
 }
 
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &value[i + 1..i + 3];
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn sanitize_download_filename(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .trim_matches('"')
+        .trim_matches('.');
+    let mut out = String::new();
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let out = out.trim().trim_matches('.').to_string();
+    if out.is_empty() || out == "." || out == ".." {
+        "download.bin".to_string()
+    } else if out.chars().count() > 180 {
+        out.chars().take(180).collect()
+    } else {
+        out
+    }
+}
+
+fn content_disposition_download_name(disposition: &str) -> Option<String> {
+    let trimmed = disposition.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("attachment") {
+        return None;
+    }
+    let mut plain = None;
+    let mut extended = None;
+    for part in trimmed.split(';').skip(1) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim().trim_matches('"');
+        if key == "filename*" {
+            let decoded = match value.split_once("''") {
+                Some((_, encoded)) => percent_decode(encoded),
+                None => percent_decode(value),
+            };
+            extended = Some(decoded);
+        } else if key == "filename" {
+            plain = Some(value.to_string());
+        }
+    }
+    let name = extended
+        .filter(|name| !name.trim().is_empty())
+        .or(plain)
+        .unwrap_or_else(|| "download.bin".to_string());
+    Some(sanitize_download_filename(&name))
+}
+
+fn downloads_directory() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("NOC_DOWNLOADS_DIR") {
+        if !dir.trim().is_empty() {
+            return std::path::PathBuf::from(dir);
+        }
+    }
+    if let Ok(profile) = std::env::var("NOC_PROFILE_DIR") {
+        if !profile.trim().is_empty() {
+            return std::path::PathBuf::from(profile).join("downloads");
+        }
+    }
+    std::env::temp_dir().join("noc-downloads")
+}
+
+fn save_download_to_dir(
+    dir: &std::path::Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let safe = sanitize_download_filename(filename);
+    let mut path = dir.join(&safe);
+    if path.exists() {
+        let stem = std::path::Path::new(&safe)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("download");
+        let extension = std::path::Path::new(&safe)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| format!(".{ext}"))
+            .unwrap_or_default();
+        for index in 1..10_000 {
+            path = dir.join(format!("{stem} ({index}){extension}"));
+            if !path.exists() {
+                break;
+            }
+        }
+    }
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+fn escape_download_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// Fetch a document with GET, or replay a native form POST. Returns the final
 /// URL (after redirects) and the body. HTTP error bodies are returned, as a
 /// browser would render them; only transport failures abort the session.
@@ -327,6 +453,26 @@ fn fetch_document(url: &str, post: Option<&FormRequest>) -> Result<(String, Stri
     let headers = resp.headers().clone();
     let raw = resp.bytes()?.to_vec();
     let decoded = crate::decode_http_content_encoding(&headers, raw)?;
+    if status.is_success() {
+        if let Some(filename) = headers
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_disposition_download_name)
+        {
+            let dir = downloads_directory();
+            let path = save_download_to_dir(&dir, &filename, &decoded)?;
+            let display_path = path.display().to_string();
+            let html = format!(
+                "<!doctype html><html><head><title>Downloaded {}</title></head><body>\
+                 <h1>Download complete</h1><p>Downloaded {} ({} bytes) to {}</p></body></html>",
+                escape_download_html(&filename),
+                escape_download_html(&filename),
+                decoded.len(),
+                escape_download_html(&display_path),
+            );
+            return Ok((final_url, html));
+        }
+    }
     let body = String::from_utf8_lossy(&decoded).into_owned();
     if !status.is_success() {
         eprintln!(
@@ -1830,6 +1976,49 @@ mod tests {
             .find(|e| e.tag == tag && (name.is_empty() || e.name == name))
             .cloned()
             .unwrap_or_else(|| panic!("missing {tag} {name}"))
+    }
+
+    #[test]
+    fn download_disposition_parsing_and_saving() {
+        assert_eq!(
+            content_disposition_download_name("inline; filename=\"a.txt\""),
+            None
+        );
+        assert_eq!(
+            content_disposition_download_name("attachment; filename=\"..\\\\evil/../report.pdf\""),
+            Some("report.pdf".to_string())
+        );
+        assert_eq!(
+            content_disposition_download_name(
+                "attachment; filename=\"fallback.txt\"; filename*=UTF-8''na%C3%AFve.txt"
+            ),
+            Some("naïve.txt".to_string())
+        );
+        assert_eq!(
+            content_disposition_download_name("attachment"),
+            Some("download.bin".to_string())
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "noc-download-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let first = save_download_to_dir(&dir, "report.pdf", b"one").expect("save first");
+        let second = save_download_to_dir(&dir, "report.pdf", b"two").expect("save second");
+        assert_eq!(
+            first.file_name().and_then(|n| n.to_str()),
+            Some("report.pdf")
+        );
+        assert_eq!(
+            second.file_name().and_then(|n| n.to_str()),
+            Some("report (1).pdf")
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

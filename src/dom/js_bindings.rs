@@ -2336,17 +2336,251 @@ pub fn install_dom_bindings_with_css(
             };
             return ctx;
         }
-        HTMLCanvasElement.prototype.getContext = function (type) {
+        function CanvasRenderingContext2D() {}
+        function OffscreenCanvasRenderingContext2D() {}
+        function WebGLRenderingContext() {}
+        function WebGL2RenderingContext() {}
+        WebGL2RenderingContext.prototype = Object.create(WebGLRenderingContext.prototype);
+        WebGL2RenderingContext.prototype.constructor = WebGL2RenderingContext;
+        globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;
+        globalThis.OffscreenCanvasRenderingContext2D = OffscreenCanvasRenderingContext2D;
+        globalThis.WebGLRenderingContext = WebGLRenderingContext;
+        globalThis.WebGL2RenderingContext = WebGL2RenderingContext;
+        function __webgl_context__(canvas, is_webgl2, attrs) {
+            var noop = function () {};
+            var gl = Object.create((is_webgl2 ? WebGL2RenderingContext : WebGLRenderingContext).prototype);
+            gl.canvas = canvas;
+            gl.drawingBufferWidth = canvas.width || 300;
+            gl.drawingBufferHeight = canvas.height || 150;
+            gl.drawingBufferColorSpace = 'srgb';
+            gl._lost = false;
+            gl.getContextAttributes = function () {
+                return {
+                    alpha: attrs ? attrs.alpha !== false : true,
+                    antialias: attrs ? attrs.antialias !== false : true,
+                    depth: attrs ? attrs.depth !== false : true,
+                    stencil: !!(attrs && attrs.stencil),
+                    premultipliedAlpha: attrs ? attrs.premultipliedAlpha !== false : true,
+                    preserveDrawingBuffer: !!(attrs && attrs.preserveDrawingBuffer),
+                    powerPreference: (attrs && attrs.powerPreference) || 'default',
+                    failIfMajorPerformanceCaveat: false
+                };
+            };
+            gl.isContextLost = function () { return this._lost; };
+            gl.getSupportedExtensions = function () { return []; };
+            gl.getExtension = function () { return null; };
+            gl.createShader = function (type) { return { __type: type, __source: '' }; };
+            gl.createProgram = function () { return { __shaders: [] }; };
+            gl.createBuffer = function () { return {}; };
+            gl.createTexture = function () { return {}; };
+            gl.createFramebuffer = function () { return {}; };
+            gl.createRenderbuffer = function () { return {}; };
+            gl.createVertexArray = function () { return {}; };
+            gl.createSampler = function () { return {}; };
+            gl.createQuery = function () { return {}; };
+            gl.createTransformFeedback = function () { return {}; };
+            gl.shaderSource = function (shader, source) { if (shader) shader.__source = String(source || ''); };
+            gl.compileShader = noop;
+            gl.attachShader = function (program, shader) {
+                if (program && shader && program.__shaders) program.__shaders.push(shader);
+            };
+            gl.detachShader = noop;
+            gl.linkProgram = noop;
+            gl.useProgram = noop;
+            gl.validateProgram = noop;
+            gl.bindAttribLocation = noop;
+            gl.getShaderParameter = function () { return true; };
+            gl.getProgramParameter = function (program, pname) {
+                // ACTIVE_UNIFORMS / ACTIVE_ATTRIBUTES / ACTIVE_UNIFORM_BLOCKS
+                if (pname === 0x8B86 || pname === 0x8B89 || pname === 0x8A36) return 0;
+                if (pname === 0x8B84 || pname === 0x8B88) return ''; // info log
+                return true;
+            };
+            gl.getShaderPrecisionFormat = function () {
+                return { rangeMin: 127, rangeMax: 127, precision: 23 };
+            };
+            gl.getShaderInfoLog = function () { return ''; };
+            gl.getProgramInfoLog = function () { return ''; };
+            gl.getShaderSource = function (shader) { return shader && shader.__source ? shader.__source : ''; };
+            gl.getAttachedShaders = function (program) { return program && program.__shaders ? program.__shaders.slice() : []; };
+            gl.getError = function () { return 0; };
+            gl.getUniformLocation = function () { return {}; };
+            gl.getUniformBlockIndex = function () { return 0; };
+            gl.getUniformIndices = function (program, names) { return (names || []).map(function () { return 0; }); };
+            gl.getActiveUniform = function () { return null; };
+            gl.getActiveAttrib = function () { return null; };
+            gl.getAttribLocation = function () { return -1; };
+            gl.getParameter = function (pname) {
+                if (pname === 0x0D33) return 4096; // MAX_TEXTURE_SIZE
+                if (pname === 0x8872) return 16; // MAX_TEXTURE_IMAGE_UNITS
+                if (pname === 0x8B4C || pname === 0x8B4D) return 1024; // MAX_VERTEX/FRAGMENT uniform vectors
+                if (pname === 0x846E) return [1, 1]; // ALIASED_LINE_WIDTH_RANGE
+                if (pname === 0x846D) return [1, 1]; // ALIASED_POINT_SIZE_RANGE
+                if (pname === 0x1F02) return 'WebKit WebGL';
+                if (pname === 0x1F00) return 'WebKit';
+                if (pname === 0x1F01) return 'WebKit WebGL';
+                if (pname === 0x8B8C) return 'WebGL 2.0 (NOC compatibility)';
+                if (pname === 0x1F03) return ['WebKit WebGL'];
+                if (pname === 0x0BA2 || pname === 0x0C10) return new Int32Array([0, 0, canvas.width || 300, canvas.height || 150]);
+                return 0;
+            };
+            var noopList = [
+                'activeTexture', 'attachShader', 'beginQuery', 'beginTransformFeedback',
+                'bindBuffer', 'bindBufferBase', 'bindBufferRange', 'bindFramebuffer',
+                'bindRenderbuffer', 'bindSampler', 'bindTexture', 'bindTransformFeedback',
+                'bindVertexArray', 'blendColor', 'blendEquation', 'blendEquationSeparate',
+                'blendFunc', 'blendFuncSeparate', 'blitFramebuffer', 'bufferData',
+                'bufferSubData', 'clear', 'clearBufferfi', 'clearBufferfv', 'clearBufferiv',
+                'clearBufferuiv', 'clearColor', 'clearDepth', 'clearStencil', 'colorMask',
+                'compressedTexImage2D', 'compressedTexSubImage2D', 'copyBufferSubData',
+                'copyTexImage2D', 'copyTexSubImage2D', 'cullFace', 'deleteBuffer',
+                'deleteFramebuffer', 'deleteProgram', 'deleteQuery', 'deleteRenderbuffer',
+                'deleteSampler', 'deleteShader', 'deleteSync', 'deleteTexture',
+                'deleteTransformFeedback', 'deleteVertexArray', 'depthFunc', 'depthMask',
+                'depthRange', 'disable', 'disableVertexAttribArray', 'drawArrays',
+                'drawArraysInstanced', 'drawBuffers', 'drawElements', 'drawElementsInstanced',
+                'drawRangeElements', 'enable', 'enableVertexAttribArray', 'endQuery',
+                'endTransformFeedback', 'flush', 'framebufferRenderbuffer',
+                'framebufferTexture2D', 'frontFace', 'generateMipmap', 'getBufferParameter',
+                'getBufferSubData', 'getFramebufferAttachmentParameter', 'getRenderbufferParameter',
+                'getTexParameter', 'getVertexAttrib', 'getVertexAttribOffset', 'hint',
+                'invalidateFramebuffer', 'invalidateSubFramebuffer', 'lineWidth', 'linkProgram',
+                'pixelStorei', 'polygonOffset', 'readBuffer', 'renderbufferStorage',
+                'renderbufferStorageMultisample', 'sampleCoverage', 'samplerParameterf',
+                'samplerParameteri', 'scissor', 'shaderBinary', 'stencilFunc',
+                'stencilFuncSeparate', 'stencilMask', 'stencilMaskSeparate', 'stencilOp',
+                'stencilOpSeparate', 'texImage2D', 'texParameterf', 'texParameteri',
+                'texStorage2D', 'texSubImage2D', 'transformFeedbackVaryings', 'uniform1f',
+                'uniform1fv', 'uniform1i', 'uniform1iv', 'uniform1ui', 'uniform2f',
+                'uniform2fv', 'uniform2i', 'uniform2iv', 'uniform3f', 'uniform3fv',
+                'uniform3i', 'uniform3iv', 'uniform4f', 'uniform4fv', 'uniform4i',
+                'uniform4iv', 'uniformBlockBinding', 'uniformMatrix2fv', 'uniformMatrix3fv',
+                'uniformMatrix4fv', 'useProgram', 'vertexAttrib1f', 'vertexAttrib2f',
+                'vertexAttrib3f', 'vertexAttrib4f', 'vertexAttribDivisor',
+                'vertexAttribPointer', 'viewport', 'waitSync', 'readPixels'
+            ];
+            for (var ni = 0; ni < noopList.length; ni++) gl[noopList[ni]] = noop;
+            gl.readPixels = function (x, y, w, h, format, type, pixels) {
+                if (pixels && typeof pixels.fill === 'function') pixels.fill(0);
+            };
+            gl.checkFramebufferStatus = function () { return 0x8CD5; }; // FRAMEBUFFER_COMPLETE
+            gl.getSyncParameter = function () { return 0; };
+            gl.isBuffer = function () { return true; };
+            gl.isProgram = function () { return true; };
+            gl.isShader = function () { return true; };
+            gl.isTexture = function () { return true; };
+            gl.isFramebuffer = function () { return true; };
+            gl.isRenderbuffer = function () { return true; };
+            gl.fenceSync = function () { return {}; };
+            gl.clientWaitSync = function () { return 0x911A; };
+            return gl;
+        }
+        var __WEBGL_CONSTANTS__ = {
+            DEPTH_BUFFER_BIT: 0x100, STENCIL_BUFFER_BIT: 0x400, COLOR_BUFFER_BIT: 0x4000,
+            POINTS: 0, LINES: 1, LINE_LOOP: 2, LINE_STRIP: 3, TRIANGLES: 4, TRIANGLE_STRIP: 5,
+            TRIANGLE_FAN: 6, ZERO: 0, ONE: 1, SRC_COLOR: 0x300, ONE_MINUS_SRC_COLOR: 0x301,
+            SRC_ALPHA: 0x302, ONE_MINUS_SRC_ALPHA: 0x303, DST_ALPHA: 0x304, ONE_MINUS_DST_ALPHA: 0x305,
+            DST_COLOR: 0x306, ONE_MINUS_DST_COLOR: 0x307, SRC_ALPHA_SATURATE: 0x308,
+            FUNC_ADD: 0x8006, BLEND_EQUATION: 0x8009, BLEND_EQUATION_RGB: 0x8009,
+            BLEND_EQUATION_ALPHA: 0x883D, FUNC_SUBTRACT: 0x800A, FUNC_REVERSE_SUBTRACT: 0x800B,
+            BLEND_DST_RGB: 0x80C8, BLEND_SRC_RGB: 0x80C9, BLEND_DST_ALPHA: 0x80CA,
+            BLEND_SRC_ALPHA: 0x80CB, CONSTANT_COLOR: 0x8001, ONE_MINUS_CONSTANT_COLOR: 0x8002,
+            CONSTANT_ALPHA: 0x8003, ONE_MINUS_CONSTANT_ALPHA: 0x8004, BLEND_COLOR: 0x8005,
+            ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, ARRAY_BUFFER_BINDING: 0x8894,
+            ELEMENT_ARRAY_BUFFER_BINDING: 0x8895, STREAM_DRAW: 0x88E0, STATIC_DRAW: 0x88E4,
+            DYNAMIC_DRAW: 0x88E8, BUFFER_SIZE: 0x8764, BUFFER_USAGE: 0x8765,
+            CURRENT_VERTEX_ATTRIB: 0x8626, FRONT: 0x404, BACK: 0x405, FRONT_AND_BACK: 0x408,
+            CULL_FACE: 0xB44, BLEND: 0xBE2, DITHER: 0xBD0, STENCIL_TEST: 0xB90,
+            DEPTH_TEST: 0xB71, SCISSOR_TEST: 0xC11, POLYGON_OFFSET_FILL: 0x8037,
+            SAMPLE_ALPHA_TO_COVERAGE: 0x809E, SAMPLE_COVERAGE: 0x80A0, NO_ERROR: 0,
+            INVALID_ENUM: 0x500, INVALID_VALUE: 0x501, INVALID_OPERATION: 0x502,
+            OUT_OF_MEMORY: 0x505, CONTEXT_LOST_WEBGL: 0x9242, CW: 0x900, CCW: 0x901,
+            LINE_WIDTH: 0xB21, ALIASED_POINT_SIZE_RANGE: 0x846D, ALIASED_LINE_WIDTH_RANGE: 0x846E,
+            CULL_FACE_MODE: 0xB45, FRONT_FACE: 0xB46, DEPTH_RANGE: 0xB70, DEPTH_WRITEMASK: 0xB72,
+            DEPTH_CLEAR_VALUE: 0xB73, DEPTH_FUNC: 0xB74, STENCIL_CLEAR_VALUE: 0xB91,
+            STENCIL_FUNC: 0xB92, STENCIL_FAIL: 0xB94, STENCIL_PASS_DEPTH_FAIL: 0xB95,
+            STENCIL_PASS_DEPTH_PASS: 0xB96, STENCIL_REF: 0xB97, STENCIL_VALUE_MASK: 0xB93,
+            STENCIL_WRITEMASK: 0xB98, VIEWPORT: 0xBA2, SCISSOR_BOX: 0xC10, COLOR_CLEAR_VALUE: 0xC22,
+            COLOR_WRITEMASK: 0xC23, UNPACK_ALIGNMENT: 0xCF5, PACK_ALIGNMENT: 0xD05,
+            MAX_TEXTURE_SIZE: 0xD33, MAX_VIEWPORT_DIMS: 0xD3A, SUBPIXEL_BITS: 0xD50,
+            RED_BITS: 0xD52, GREEN_BITS: 0xD53, BLUE_BITS: 0xD54, ALPHA_BITS: 0xD55,
+            DEPTH_BITS: 0xD56, STENCIL_BITS: 0xD57, TEXTURE_2D: 0xDE1, TEXTURE: 0x1702,
+            TEXTURE_CUBE_MAP: 0x8513, TEXTURE_BINDING_2D: 0x8069, TEXTURE_BINDING_CUBE_MAP: 0x8514,
+            TEXTURE0: 0x84C0, ACTIVE_TEXTURE: 0x84E0, MAX_TEXTURE_IMAGE_UNITS: 0x8872,
+            REPEAT: 0x2901, CLAMP_TO_EDGE: 0x812F, MIRRORED_REPEAT: 0x8370,
+            NEAREST: 0x2600, LINEAR: 0x2601, NEAREST_MIPMAP_NEAREST: 0x2700,
+            LINEAR_MIPMAP_NEAREST: 0x2701, NEAREST_MIPMAP_LINEAR: 0x2702,
+            LINEAR_MIPMAP_LINEAR: 0x2703, TEXTURE_MAG_FILTER: 0x2800, TEXTURE_MIN_FILTER: 0x2801,
+            TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803, UNSIGNED_BYTE: 0x1401,
+            UNSIGNED_SHORT: 0x1403, UNSIGNED_INT: 0x1405, FLOAT: 0x1406, BYTE: 0x1400,
+            SHORT: 0x1402, INT: 0x1404, HALF_FLOAT: 0x140B, RGBA: 0x1908, RGB: 0x1907,
+            RGBA8: 0x8058, RGB8: 0x8051, DEPTH_COMPONENT: 0x1902, DEPTH_COMPONENT16: 0x81A5,
+            DEPTH_COMPONENT24: 0x81A6, DEPTH24_STENCIL8: 0x88F0, STENCIL_INDEX8: 0x8D48,
+            FRAMEBUFFER: 0x8D40, RENDERBUFFER: 0x8D41, FRAMEBUFFER_BINDING: 0x8CA6,
+            RENDERBUFFER_BINDING: 0x8CA7, FRAMEBUFFER_COMPLETE: 0x8CD5,
+            FRAMEBUFFER_INCOMPLETE_ATTACHMENT: 0x8CD6, FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT: 0x8CD7,
+            FRAMEBUFFER_INCOMPLETE_DIMENSIONS: 0x8CD9, FRAMEBUFFER_UNSUPPORTED: 0x8CDD,
+            COLOR_ATTACHMENT0: 0x8CE0, DEPTH_ATTACHMENT: 0x8D00, STENCIL_ATTACHMENT: 0x8D20,
+            DEPTH_STENCIL_ATTACHMENT: 0x821A, NONE: 0,
+            VERTEX_SHADER: 0x8B31, FRAGMENT_SHADER: 0x8B30, COMPILE_STATUS: 0x8B81,
+            LINK_STATUS: 0x8B82, VALIDATE_STATUS: 0x8B83, DELETE_STATUS: 0x8B80,
+            SHADER_TYPE: 0x8B4F, ACTIVE_UNIFORMS: 0x8B86, ACTIVE_ATTRIBUTES: 0x8B89,
+            ACTIVE_UNIFORM_BLOCKS: 0x8A36, ACTIVE_TEXTURE_UNIT: 0x84E1,
+            LOW_FLOAT: 0x8DF0, MEDIUM_FLOAT: 0x8DF1, HIGH_FLOAT: 0x8DF2,
+            LOW_INT: 0x8DF3, MEDIUM_INT: 0x8DF4, HIGH_INT: 0x8DF5,
+            VENDOR: 0x1F00, RENDERER: 0x1F01, VERSION: 0x1F02,
+            SHADING_LANGUAGE_VERSION: 0x8B8C, EXTENSIONS: 0x1F03,
+            VERTEX_ATTRIB_ARRAY_ENABLED: 0x8622, VERTEX_ATTRIB_ARRAY_SIZE: 0x8623,
+            VERTEX_ATTRIB_ARRAY_STRIDE: 0x8624, VERTEX_ATTRIB_ARRAY_TYPE: 0x8625,
+            VERTEX_ATTRIB_ARRAY_NORMALIZED: 0x886A, VERTEX_ATTRIB_ARRAY_POINTER: 0x8645,
+            VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: 0x889F, CURRENT_PROGRAM: 0x8B8D,
+            UNPACK_FLIP_Y_WEBGL: 0x9240, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+            UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243, BROWSER_DEFAULT_WEBGL: 0x9244,
+            MAX_COMBINED_TEXTURE_IMAGE_UNITS: 0x8B4D, MAX_VERTEX_TEXTURE_IMAGE_UNITS: 0x8B4C,
+            MAX_FRAGMENT_UNIFORM_VECTORS: 0x8DFD, MAX_VERTEX_UNIFORM_VECTORS: 0x8DFB,
+            MAX_VARYING_VECTORS: 0x8DFC, MAX_SAMPLES: 0x8D57, MAX_RENDERBUFFER_SIZE: 0x84E8,
+            SAMPLES: 0x80A9, STENCIL_INDEX: 0x1901, UNSIGNED_SHORT_4_4_4_4: 0x8033,
+            UNSIGNED_SHORT_5_5_5_1: 0x8034, UNSIGNED_SHORT_5_6_5: 0x8363,
+            ALWAYS: 0x207, NEVER: 0x200, LESS: 0x201, EQUAL: 0x202, LEQUAL: 0x203,
+            GREATER: 0x204, NOTEQUAL: 0x205, GEQUAL: 0x206, KEEP: 0x1E00, REPLACE: 0x1E01,
+            INCR: 0x1E02, DECR: 0x1E03, INVERT: 0x150A, INCR_WRAP: 0x8507, DECR_WRAP: 0x8508
+        };
+        for (var glName in __WEBGL_CONSTANTS__) {
+            WebGLRenderingContext.prototype[glName] = __WEBGL_CONSTANTS__[glName];
+            WebGL2RenderingContext.prototype[glName] = __WEBGL_CONSTANTS__[glName];
+        }
+        function __canvas_get_context__(canvas, type, attrs) {
             var kind = String(type || '').toLowerCase();
             if (kind === '2d') {
-                if (!this.__ctx2d__) {
-                    this.__ctx2d__ = __canvas_2d_context__();
-                    this.__ctx2d__.canvas = this;
+                if (!canvas.__ctx2d__) {
+                    canvas.__ctx2d__ = __canvas_2d_context__();
+                    canvas.__ctx2d__.canvas = canvas;
                 }
-                return this.__ctx2d__;
+                return canvas.__ctx2d__;
+            }
+            if (kind === 'webgl' || kind === 'experimental-webgl' || kind === 'webgl2') {
+                var key = kind === 'webgl2' ? '__ctxgl2__' : '__ctxgl__';
+                if (!canvas[key]) {
+                    canvas[key] = __webgl_context__(canvas, kind === 'webgl2', attrs);
+                }
+                return canvas[key];
             }
             return null;
+        }
+        HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+            return __canvas_get_context__(this, type, attrs);
         };
+        function OffscreenCanvas(width, height) {
+            if (!(this instanceof OffscreenCanvas)) return new OffscreenCanvas(width, height);
+            this.width = width === undefined ? 300 : Number(width) | 0;
+            this.height = height === undefined ? 150 : Number(height) | 0;
+            this.transferToImageBitmap = function () { return { width: this.width, height: this.height }; };
+            this.convertToBlob = function () { return Promise.resolve(null); };
+        }
+        OffscreenCanvas.prototype.getContext = function (type, attrs) {
+            return __canvas_get_context__(this, type, attrs);
+        };
+        globalThis.OffscreenCanvas = OffscreenCanvas;
         HTMLCanvasElement.prototype.toDataURL = function () { return 'data:image/png;base64,'; };
         HTMLCanvasElement.prototype.toBlob = function (callback) {
             if (typeof callback === 'function') setTimeout(function () { callback(null); }, 0);
@@ -4776,6 +5010,44 @@ mod tests {
             .expect("host");
         let shadow = document.shadow_root_for_host(host).expect("shadow root");
         assert_eq!(document.adopted_styles(shadow), Some("p { color: blue; }"));
+    }
+
+    #[test]
+    fn js_webgl_and_offscreen_canvas_compat() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        let result: String = context.with(|ctx| {
+            install_dom_bindings_for_html(&ctx, "<html><body></body></html>").expect("install");
+            ctx.eval::<String, _>(
+                r#"
+                const c = document.createElement('canvas');
+                const gl = c.getContext('webgl2');
+                gl.clearColor(0, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                const sh = gl.createShader(gl.VERTEX_SHADER);
+                gl.shaderSource(sh, 'void main(){}');
+                gl.compileShader(sh);
+                const program = gl.createProgram();
+                gl.attachShader(program, sh);
+                gl.linkProgram(program);
+                const off = new OffscreenCanvas(32, 16);
+                const offgl = off.getContext('webgl');
+                [
+                    gl instanceof WebGL2RenderingContext,
+                    gl.getShaderParameter(sh, gl.COMPILE_STATUS),
+                    gl.getProgramParameter(program, gl.LINK_STATUS),
+                    gl.getParameter(gl.MAX_TEXTURE_SIZE),
+                    gl.checkFramebufferStatus(gl.FRAMEBUFFER),
+                    gl.getError(),
+                    typeof gl.createVertexArray === 'function',
+                    offgl !== null && offgl.canvas === off,
+                    c.getContext('webgl') !== null
+                ].join('|');
+                "#,
+            )
+            .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)))
+        });
+        assert_eq!(result, "true|true|true|4096|36053|0|true|true|true");
     }
 
     #[test]

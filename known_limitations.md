@@ -4,7 +4,7 @@ This file records behaviour that is deliberately incomplete or skipped. It is
 not a bug list for upstream sites; it is the list of things this browser spike
 knows it does not do yet, so they are not quietly lost.
 
-Last updated: 2026-12-20 (session 70).
+Last updated: 2026-12-20 (session 71).
 
 ## MutationObserver
 
@@ -45,8 +45,10 @@ Tracked gaps:
 | IX-13 | The Back cache holds at most 6 entries / 4 MiB each / 12 MiB total; larger pages show the normal loading screen on Back instead of being cached |
 | IX-14 | Background re-render is coalesced to 80 ms and triggers only on `__dom_version__` changes (tree/attribute/`.style` writes). Layout/paint-only changes and mutations that never touch the mock DOM are not detected. After `Loaded`, updates are sent as ordered line `TextPatch`es plus element lists only when they changed; a full text scan still computes each diff, and patches are JSON over IPC. Element indices are positional, so a re-render that reorders controls can shift what a focused control refers to |
 | IX-15 | Semantic rendering is text markers only (no bold). `<ol start>`/`<li value>` are now honored; table cells are flattened to one line (nested blocks in a cell lose structure), and controls inside cells are registered but cell text is collapsed |
-| IX-16 | External stylesheets are fetched for `media=all/screen` only; relative/file/http `@import` expansion is implemented with depth/byte caps, but CSP/SRI and full load-order fidelity are not. Caps: 16 sheets, 8 MiB total, 2 MiB each |
-| IX-17 | CSS selector layout support covers display/visibility, flex/grid subset, positioning, basic colors, and focus/hover/focus-within pseudo-state; full cascade/origin, pseudo-elements, full media-query fidelity, and full CSS property coverage remain incomplete. Canvas 2D/media/dialog/fullscreen APIs are compatibility stubs with no real raster/media backend |
+| IX-16 | External stylesheets are fetched for `media=all/screen` only; relative/file/http `@import` expansion is implemented with depth/byte caps; `@supports` and `@layer` blocks are parsed/evaluated (layers flattened in source order), but CSP/SRI, true cascade layers, and full load-order fidelity are not. Caps: 16 sheets, 8 MiB total, 2 MiB each |
+| IX-17 | CSS selector/layout support covers display/visibility, flex/grid subset, positioning, basic colors, `:focus`/`:hover`/`:focus-within`/`:active`, per-declaration `!important`, comma/nested media queries with orientation/aspect-ratio/resolution/prefers-color-scheme/reduced-motion/hover/pointer features, and `::before`/`::after` `content` strings/`attr()` rendered in text/layout. Full cascade origin/layers, pseudo-element boxes/paint, `@container`, and full CSS property coverage remain incomplete. Canvas 2D/WebGL/media/dialog/fullscreen/AudioContext APIs are compatibility stubs with no real raster/GPU/media/audio backend |
+| IX-28 | Iframes are **statically inlined** only for `srcdoc` and same-origin `src` (scripts/styles/links stripped, 8 frames/2 MiB each/4 MiB total). There is no nested JS browsing context, `contentDocument`/`contentWindow` scripting, cross-origin frame loading, dynamic iframe creation, or frame-specific cookies/origin policy; frame controls render in the parent text projection |
+| IX-29 | Downloads are saved for successful navigation responses with `Content-Disposition: attachment` to `NOC_DOWNLOADS_DIR` / profile `downloads/` (fallback temp), with sanitized filenames/collision suffixes and a confirmation page. No download UI/progress/manager, no `a[download]` handling, and no cancellation/resume |
 | IX-18a | Native tracker/ad blocking uses a small built-in offline rule list plus optional `NOC_BLOCKLIST_FILE`; it is not EasyList/ABP syntax-complete and has no per-site cosmetic filtering |
 | IX-18 | QuickJS has a 512 MiB default heap cap (`NOC_JS_HEAP_MB`, `0` disables). Pages over the cap fail with a recoverable "page too heavy" error; a page that legitimately needs more must raise the limit. QuickJS reports allocation failure with an empty exception message, so some failures are classified by the formatted error text or ≥95% heap usage |
 | IX-19 | mimalloc is installed only in the `noc` binary; the library, `noc-spike` CLI, and test binaries use the system allocator |
@@ -306,8 +308,11 @@ declared-but-unevaluated module, and QuickJS rejects writing evaluated modules.
 - **Event phases are real, but shadow retargeting is not.** Capture/target/
   bubble order, `eventPhase`, and stop flags are implemented. Events crossing
   shadow boundaries are not retargeted to the host.
-- **No download manager.** There is no `Content-Disposition` download flow,
-  progress UI, or file-save policy.
+- **Downloads (session 71 partial).** Navigation responses with
+  `Content-Disposition: attachment` save to `NOC_DOWNLOADS_DIR` or profile
+  `downloads/` (fallback temp `noc-downloads`) and show a confirmation page.
+  There is no download manager/progress UI, `a[download]`, resume, or
+  cancellation flow.
 
 ### Session 43 Worker / Cache / IndexedDB notes
 
@@ -341,7 +346,7 @@ round.
 | CSS-1 | ~~`CSS` / `CSSStyleSheet` / `adoptedStyleSheets` are not implemented~~ **Fixed:** constructable stylesheets and adopted stylesheet state are implemented (shadow/style tests) |
 | DOM-1 | ~~`document.createHTMLDocument` is not implemented~~ **Fixed:** `document.implementation.createHTMLDocument`/`createDocument` and handle-aware subdocuments are implemented |
 | PERF-3 | `performance.timing` is a static zero-valued Navigation Timing object, not real navigation data; `getEntriesByType('navigation')` / `PerformanceNavigationTiming` are not implemented | accepted for YouTube's telemetry-only `responseStart` read; real navigation metrics would need actual data |
-| CANVAS-1 | ~~`HTMLCanvasElement.getContext` is not implemented~~ **Partial:** 2D context is a compatibility stub (drawing no-ops, gradients, measureText, ImageData, toDataURL, toBlob); no real raster/WebGL backend | youtube.com |
+| CANVAS-1 | ~~`HTMLCanvasElement.getContext` is not implemented~~ **Partial:** 2D and WebGL/WebGL2 contexts plus `OffscreenCanvas` and `AudioContext` are compatibility stubs (no-op drawing/GL lifecycle, common constants/parameters, analyser buffer helpers); no real raster/GPU/audio backend | youtube.com |
 | NET-WS | `WebSocket` was implemented in session 38; the old tradingview probe result is stale |
 
 ## Structural gaps (not leaf stubs)
@@ -352,9 +357,10 @@ These remain deliberately unbuilt because they are subsystems, not small fixes:
    `assignedNodes`, open/closed roots, slotchange, retargeting, scoped
    shadow CSS, and constructable stylesheets exist; edge slot/scoping details
    remain incomplete.
-2. **Canvas/media backends** — `HTMLCanvasElement.getContext` 2D, dialog,
-   fullscreen, and media APIs are compatibility stubs; no real raster/WebGL
-   renderer or audio/video playback backend.
+2. **Canvas/media backends** — `HTMLCanvasElement.getContext` 2D, WebGL/WebGL2,
+   `OffscreenCanvas`, `AudioContext`, dialog, fullscreen, and media APIs are
+   compatibility stubs; no real raster/GPU renderer or audio/video playback
+   backend.
 3. **Workers** — classic dedicated `Worker` exists with JSON postMessage and
    basic fetch/timers; `SharedWorker`, module workers, transferables/structured
    clone breadth, and Worker/Service Worker edge semantics remain incomplete.
@@ -364,8 +370,10 @@ These remain deliberately unbuilt because they are subsystems, not small fixes:
 5. **Host/desktop bridges** — ChatGPT's `appInfo.getLocaleInfo` and similar
    app-specific native bridges are not part of the web platform and are not
    stubbed. Pages that detect a desktop shell may fail here.
-6. **Iframes/media/file pickers** — iframe documents, TUI file selection,
-   download flows, and authenticated SPA/streaming coverage remain open.
+6. **Iframes/media/file pickers** — iframes are static-inlined for `srcdoc` and
+   same-origin `src` only (no nested JS context); TUI file selection,
+   `a[download]`/download manager UI, and authenticated SPA/streaming coverage
+   remain open.
 
 ## Recently cleared
 

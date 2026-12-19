@@ -1740,6 +1740,88 @@ window.print = function () {};
 window.stop = function () {};
 window.find = function () { return false; };
 
+function __audio_param__(value) {
+    return {
+        value: value === undefined ? 0 : value,
+        defaultValue: value === undefined ? 0 : value,
+        minValue: -3.4e38, maxValue: 3.4e38,
+        setValueAtTime: function (v) { this.value = v; return this; },
+        linearRampToValueAtTime: function (v) { this.value = v; return this; },
+        exponentialRampToValueAtTime: function (v) { this.value = v; return this; },
+        setTargetAtTime: function (v) { this.value = v; return this; },
+        cancelScheduledValues: function () { return this; }
+    };
+}
+function __audio_node__(context) {
+    var node = {
+        context: context, numberOfInputs: 1, numberOfOutputs: 1, channelCount: 2,
+        connect: function (target) { return target; }, disconnect: function () {},
+        addEventListener: function () {}, removeEventListener: function () {},
+        dispatchEvent: function () { return true; }
+    };
+    return node;
+}
+if (!globalThis.AudioContext) {
+    globalThis.AudioContext = function AudioContext(options) {
+        if (!(this instanceof AudioContext)) return new AudioContext(options);
+        this.state = 'running';
+        this.sampleRate = (options && options.sampleRate) || 44100;
+        this.currentTime = 0;
+        this.baseLatency = 0;
+        this.destination = __audio_node__(this);
+        this.listener = {};
+        this.resume = function () { this.state = 'running'; return Promise.resolve(); };
+        this.suspend = function () { this.state = 'suspended'; return Promise.resolve(); };
+        this.close = function () { this.state = 'closed'; return Promise.resolve(); };
+        this.decodeAudioData = function () { return Promise.reject(new Error('AudioContext: decodeAudioData unavailable')); };
+        this.createGain = function () { var n = __audio_node__(this); n.gain = __audio_param__(1); return n; };
+        this.createOscillator = function () {
+            var n = __audio_node__(this);
+            n.frequency = __audio_param__(440); n.detune = __audio_param__(0);
+            n.type = 'sine'; n.start = function () {}; n.stop = function () {};
+            return n;
+        };
+        this.createBufferSource = function () {
+            var n = __audio_node__(this);
+            n.buffer = null; n.playbackRate = __audio_param__(1); n.loop = false;
+            n.start = function () {}; n.stop = function () {};
+            return n;
+        };
+        this.createAnalyser = function () {
+            var n = __audio_node__(this);
+            n.fftSize = 2048; n.frequencyBinCount = 1024; n.smoothingTimeConstant = 0.8;
+            n.getByteFrequencyData = function (array) { if (array && array.fill) array.fill(0); };
+            n.getFloatFrequencyData = function (array) { if (array && array.fill) array.fill(-Infinity); };
+            n.getByteTimeDomainData = function (array) { if (array && array.fill) array.fill(128); };
+            n.getFloatTimeDomainData = function (array) { if (array && array.fill) array.fill(0); };
+            return n;
+        };
+        this.createBiquadFilter = function () {
+            var n = __audio_node__(this);
+            n.type = 'lowpass'; n.frequency = __audio_param__(350); n.Q = __audio_param__(1);
+            n.gain = __audio_param__(0); n.detune = __audio_param__(0);
+            return n;
+        };
+        this.createDynamicsCompressor = function () { return __audio_node__(this); };
+        this.createStereoPanner = function () { var n = __audio_node__(this); n.pan = __audio_param__(0); return n; };
+        this.createBuffer = function (channels, length, sampleRate) {
+            var count = Math.max(1, Number(channels) | 0);
+            var data = [];
+            for (var i = 0; i < count; i++) data.push(new Float32Array(Math.max(1, Number(length) | 0)));
+            return {
+                numberOfChannels: count, length: Math.max(1, Number(length) | 0),
+                sampleRate: Number(sampleRate) || this.sampleRate, duration: (Number(length) || 1) / (Number(sampleRate) || this.sampleRate),
+                getChannelData: function (channel) { return data[channel] || data[0]; },
+                copyFromChannel: function () {}, copyToChannel: function () {}
+            };
+        };
+    };
+    globalThis.webkitAudioContext = globalThis.AudioContext;
+}
+if (!globalThis.PeriodicWave) {
+    globalThis.PeriodicWave = function PeriodicWave() {};
+}
+
 var __noc_pending_modules__ = [];
 function __watch_module_promise__(url, promise) {
     var entry = { url: String(url || ''), settled: false, rejected: false };

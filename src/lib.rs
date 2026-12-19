@@ -1803,6 +1803,140 @@ pub fn collect_scripts(handle: &Handle, scripts: &mut Vec<String>) {
     }
 }
 
+/// Strip active/global nodes from an embedded frame document before importing
+/// its body into the parent DOM for Text/Visual/Reader projection.
+fn strip_embedded_active_nodes(document: &mut crate::dom::Document, node: crate::dom::NodeId) {
+    let children = document
+        .children(node)
+        .map(|children| children.to_vec())
+        .unwrap_or_default();
+    for child in children {
+        let active = document.node(child).ok().is_some_and(|node| {
+            matches!(
+                node.kind(),
+                crate::dom::NodeKind::Element(element)
+                    if matches!(
+                        element.tag_name.as_str(),
+                        "script" | "style" | "link" | "base" | "meta" | "title" | "template"
+                    )
+            )
+        });
+        if active {
+            let _ = document.remove_child(node, child);
+        } else {
+            strip_embedded_active_nodes(document, child);
+        }
+    }
+}
+
+/// Inline static `srcdoc` and same-origin `src` iframe bodies into the shared
+/// DOM so Text/Visual/Reader projections can show their content. Scripts and
+/// stylesheets inside the frame are stripped rather than executed in the parent
+/// context.
+fn hydrate_iframes(
+    document: &mut crate::dom::Document,
+    base_url: Option<&str>,
+    load_external: bool,
+) -> bool {
+    const MAX_FRAMES: usize = 8;
+    const MAX_MARKUP: usize = 2 * 1024 * 1024;
+    const MAX_TOTAL: usize = 4 * 1024 * 1024;
+    let frames = document
+        .query_selector_all(document.root(), "iframe")
+        .unwrap_or_default();
+    let mut used = 0usize;
+    let mut total = 0usize;
+    for frame in frames {
+        if used >= MAX_FRAMES || total >= MAX_TOTAL {
+            break;
+        }
+        let srcdoc = document.get_attribute(frame, "srcdoc").ok().flatten();
+        let mut markup = srcdoc;
+        if markup.is_none() && load_external {
+            let src = document
+                .get_attribute(frame, "src")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let src = src.trim();
+            if !src.is_empty() {
+                if let Some(base) = base_url {
+                    let resolved = if let Some(base_path) = base.strip_prefix("file://") {
+                        std::path::Path::new(base_path)
+                            .parent()
+                            .map(|dir| format!("file://{}", dir.join(src).display()))
+                            .unwrap_or_else(|| src.to_string())
+                    } else {
+                        url::Url::parse(base)
+                            .and_then(|base_url| base_url.join(src))
+                            .map(|url| url.to_string())
+                            .unwrap_or_else(|_| src.to_string())
+                    };
+                    let same_origin = match (url::Url::parse(base), url::Url::parse(&resolved)) {
+                        (Ok(a), Ok(b)) => {
+                            if a.scheme() == "file" && b.scheme() == "file" {
+                                true
+                            } else {
+                                a.origin() == b.origin()
+                            }
+                        }
+                        _ => false,
+                    };
+                    if same_origin {
+                        if let Some(path) = resolved.strip_prefix("file://") {
+                            if let Ok(text) = std::fs::read_to_string(path) {
+                                markup = Some(text);
+                            }
+                        } else if let Ok(text) =
+                            http_get_text_cached(shared_blocking_client(), &resolved)
+                        {
+                            markup = Some(text);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(markup) = markup else {
+            continue;
+        };
+        if markup.len() > MAX_MARKUP || total + markup.len() > MAX_TOTAL {
+            continue;
+        }
+        let Ok(mut parsed) = crate::dom::parse_html(&markup) else {
+            continue;
+        };
+        let parsed_root = parsed.root();
+        strip_embedded_active_nodes(&mut parsed, parsed_root);
+        let Some(body) = parsed.query_selector(parsed_root, "body").ok().flatten() else {
+            continue;
+        };
+        let body_children = parsed
+            .children(body)
+            .map(|children| children.to_vec())
+            .unwrap_or_default();
+        let existing = document
+            .children(frame)
+            .map(|children| children.to_vec())
+            .unwrap_or_default();
+        for child in existing {
+            let _ = document.remove_child(frame, child);
+        }
+        let mut imported_any = false;
+        for child in body_children {
+            if let Ok(imported) = document.import_node(&parsed, child, true) {
+                if document.append_child(frame, imported).is_ok() {
+                    imported_any = true;
+                }
+            }
+        }
+        if imported_any {
+            used += 1;
+            total += markup.len();
+        }
+    }
+    used > 0
+}
+
 /// Collect the contents of all `<style type="text/css">` tags in document order.
 pub fn collect_styles(handle: &Handle, out: &mut String) {
     match &handle.data {
@@ -3699,8 +3833,9 @@ fn run_pipeline_inner_ext(
     // interactive command. Give them the larger load budget; the guard is
     // dropped once the load event has fired.
     let initial_load_phase = InitialLoadPhaseGuard::enter();
-    let document = crate::dom::parse_html(html)
+    let mut document = crate::dom::parse_html(html)
         .map_err(|error| anyhow::anyhow!("Rust DOM parse failed: {error}"))?;
+    let iframes_hydrated = hydrate_iframes(&mut document, base_url, load_external);
     let rust_doc = Rc::new(RefCell::new(document));
     let rust_initial_revision = rust_doc.borrow().revision();
     // Opt-in phase profiler: `NOC_TRACE_TIMING=1` separates parsing, script
@@ -3734,7 +3869,18 @@ fn run_pipeline_inner_ext(
 
     let mut visible_parts: Vec<String> = Vec::new();
     collect_visible_text(&dom.document, &mut visible_parts);
-    let static_text = visible_parts.join(" ");
+    let static_text = if iframes_hydrated {
+        let document = rust_doc.borrow();
+        let root = document.root();
+        let body = document
+            .query_selector(root, "body")
+            .ok()
+            .flatten()
+            .unwrap_or(root);
+        rust_visible_inner_text(&document, body)
+    } else {
+        visible_parts.join(" ")
+    };
     phase!("collect static text/scripts");
 
     let mut css_text = String::new();
@@ -6797,6 +6943,19 @@ mod http_cache_tests {
 #[cfg(test)]
 mod rust_dom_pipeline_tests {
     use super::run_pipeline_inner_ext;
+
+    #[test]
+    fn iframe_srcdoc_is_rendered_without_running_embedded_scripts() {
+        let html = r#"<html><body><iframe srcdoc="<p>Inside frame</p><script>document.body.textContent='LEAK'</script>"></iframe></body></html>"#;
+        let (text, rendered, _) =
+            run_pipeline_inner_ext(html, None, false, None, None, None).expect("pipeline");
+        assert!(text.contains("Inside frame"), "text was {text:?}");
+        assert!(
+            rendered.contains("Inside frame"),
+            "rendered was {rendered:?}"
+        );
+        assert!(!rendered.contains("LEAK"), "rendered was {rendered:?}");
+    }
 
     #[test]
     fn rust_dom_pipeline_runs_inline_script_and_layout() {

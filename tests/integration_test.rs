@@ -3002,6 +3002,81 @@ fn test_fetch_post_headers_body_and_response_headers() {
 }
 
 #[test]
+fn test_same_origin_iframe_src_is_inlined_without_scripts() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind iframe server");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let page = r#"<!DOCTYPE html><html><body><p>Host page</p><iframe src="/frame.html"></iframe></body></html>"#;
+    let frame = r#"<!DOCTYPE html><html><body><p>Frame from src</p><script>document.body.textContent='FRAME_LEAK'</script></body></html>"#;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&buf);
+            let body = if request.starts_with("GET /frame.html") {
+                frame
+            } else if request.starts_with("GET /page.html") {
+                page
+            } else {
+                ""
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let output =
+        noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("pipeline failed");
+    assert!(output.contains("Host page"), "{output}");
+    assert!(output.contains("Frame from src"), "{output}");
+    assert!(!output.contains("FRAME_LEAK"), "{output}");
+}
+
+#[test]
+fn test_audio_context_and_periodic_wave_compat() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+      const ctx = new AudioContext({ sampleRate: 48000 });
+      const osc = ctx.createOscillator();
+      osc.frequency.setValueAtTime(220, 0);
+      const gain = ctx.createGain();
+      gain.gain.value = 0.5;
+      const analyser = ctx.createAnalyser();
+      const data = new Uint8Array(32);
+      analyser.getByteFrequencyData(data);
+      const buffer = ctx.createBuffer(2, 128, 48000);
+      const result = [
+        ctx.state, ctx.sampleRate, osc.frequency.value, gain.gain.value,
+        data[0], buffer.numberOfChannels, buffer.length,
+        typeof ctx.resume, typeof ctx.decodeAudioData, typeof PeriodicWave
+      ].join('|');
+      ctx.close().then(function () {
+        document.body.innerText = result + '|' + ctx.state;
+      });
+    </script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(
+        output,
+        "running|48000|220|0.5|0|2|128|function|function|function|closed"
+    );
+}
+
+#[test]
 fn test_formdata_population_and_fetch_multipart_encoding() {
     use std::io::{Read, Write};
 

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::css::{compute_styles, ComputedStyle, Stylesheet};
+use super::css::{compute_styles, pseudo_content, ComputedStyle, Stylesheet};
 use super::document::Document;
 use super::node::{NodeId, NodeKind};
 
@@ -79,6 +79,15 @@ impl Projector<'_> {
             .ok()
             .flatten()
             .unwrap_or_default()
+    }
+
+    fn pseudo_text(&self, id: NodeId, after: bool) -> Option<String> {
+        let style = self.style(id)?;
+        let pseudo = if after { style.after() } else { style.before() }?;
+        if pseudo.get("display") == Some("none") || pseudo.get("visibility") == Some("hidden") {
+            return None;
+        }
+        pseudo_content(self.document, id, pseudo)
     }
 
     fn has_attr(&self, id: NodeId, name: &str) -> bool {
@@ -156,6 +165,9 @@ impl Projector<'_> {
                     self.add(&hashes);
                     self.add(" ");
                 }
+                if let Some(content) = self.pseudo_text(id, false) {
+                    self.add(&content);
+                }
                 if tag == "img" {
                     let alt = self.attr(id, "alt");
                     let alt = alt.trim();
@@ -164,6 +176,9 @@ impl Projector<'_> {
                     } else {
                         let placeholder = format!("[image: {alt}]");
                         self.add(&placeholder);
+                    }
+                    if let Some(content) = self.pseudo_text(id, true) {
+                        self.add(&content);
                     }
                     return;
                 }
@@ -175,6 +190,9 @@ impl Projector<'_> {
                     }
                     let text = self.control_text(id, &tag, kind, &label, &visibility);
                     self.add(&text);
+                    if let Some(content) = self.pseudo_text(id, true) {
+                        self.add(&content);
+                    }
                     return;
                 }
                 let children = self.document.flattened_children(id).unwrap_or_default();
@@ -185,6 +203,9 @@ impl Projector<'_> {
                 }
                 if tag == "br" {
                     self.add("\n");
+                }
+                if let Some(content) = self.pseudo_text(id, true) {
+                    self.add(&content);
                 }
                 if is_block {
                     self.block_break();
@@ -221,12 +242,18 @@ impl Projector<'_> {
                 if hidden {
                     return;
                 }
+                if let Some(content) = self.pseudo_text(id, false) {
+                    parts.push_str(&content);
+                }
                 if let Some(kind) = self.control_kind(id, &tag, "visible") {
                     let label = self.control_label(id, &tag, kind);
                     if let Some(index) = self.document.interactive_index(id) {
                         self.control_lines.insert(index, control_line);
                     }
                     parts.push_str(&self.control_text(id, &tag, kind, &label, "visible"));
+                    if let Some(content) = self.pseudo_text(id, true) {
+                        parts.push_str(&content);
+                    }
                     return;
                 }
                 let children = self.document.flattened_children(id).unwrap_or_default();
@@ -235,6 +262,9 @@ impl Projector<'_> {
                 }
                 if tag == "br" {
                     parts.push(' ');
+                }
+                if let Some(content) = self.pseudo_text(id, true) {
+                    parts.push_str(&content);
                 }
             }
             _ => {}
@@ -798,6 +828,21 @@ mod tests {
         assert!(projection.text.contains("3. third"), "{}", projection.text);
         assert!(projection.text.contains("7. seven"), "{}", projection.text);
         assert!(projection.text.contains("8. eight"), "{}", projection.text);
+    }
+
+    #[test]
+    fn pseudo_element_content_renders_in_text_projection() {
+        let html = "<html><head><style>p::before { content: \"Note: \"; } p::after { content: \" (end)\"; }</style></head><body><p>body</p></body></html>";
+        let document = parse_html(html).expect("parse");
+        let sheet = parse_stylesheet(
+            "p::before { content: \"Note: \"; } p::after { content: \" (end)\"; }",
+        );
+        let projection = project_text(&document, &sheet, (80, 24));
+        assert!(
+            projection.text.contains("Note: body (end)"),
+            "{}",
+            projection.text
+        );
     }
 
     #[test]

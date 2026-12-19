@@ -229,6 +229,10 @@ for text selection or press `y` to copy the visible viewport.
 | `NOC_LANDLOCK` | enabled | Linux: set `0` to disable Landlock worker write-confinement |
 | `NOC_ADBLOCK` | enabled | Set `0` to disable built-in native tracker/ad blocking |
 | `NOC_BLOCKLIST_FILE` | unset | Extra host/URL-substring block rules, one per line |
+| `NOC_DOWNLOADS_DIR` | profile `downloads/` | Where attachment downloads are saved (fallback: temp `noc-downloads`) |
+| `NOC_MEDIA_COLOR_SCHEME` | `light` | Value matched by CSS `prefers-color-scheme` (`light`/`dark`) |
+| `NOC_MEDIA_RESOLUTION_DPPX` | `1` | Device pixel ratio reported to CSS resolution media queries |
+| `NOC_MEDIA_REDUCED_MOTION` / `NOC_MEDIA_HOVER` / `NOC_MEDIA_POINTER` | `no-preference` / `hover` / `fine` | Media-feature overrides |
 
 ## Tests
 

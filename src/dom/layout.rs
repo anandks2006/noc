@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use super::css::{compute_style, Stylesheet};
+use super::css::{compute_style, pseudo_content, Stylesheet};
 use super::document::Document;
 use super::node::{NodeId, NodeKind};
 
@@ -628,6 +628,22 @@ fn layout_node(
                 };
             } else {
                 let mut inline_buffer = String::new();
+                if visible {
+                    if let Some(content) = style
+                        .before()
+                        .filter(|pseudo| {
+                            pseudo.get("display") != Some("none")
+                                && pseudo.get("visibility") != Some("hidden")
+                        })
+                        .and_then(|pseudo| pseudo_content(document, node_id, pseudo))
+                    {
+                        if preformatted {
+                            inline_buffer.push_str(&content);
+                        } else {
+                            push_collapsed_text(&mut inline_buffer, &content);
+                        }
+                    }
+                }
                 for child_id in children {
                     match document
                         .node(child_id)
@@ -676,6 +692,22 @@ fn layout_node(
                             }
                         }
                         _ => {}
+                    }
+                }
+                if visible {
+                    if let Some(content) = style
+                        .after()
+                        .filter(|pseudo| {
+                            pseudo.get("display") != Some("none")
+                                && pseudo.get("visibility") != Some("hidden")
+                        })
+                        .and_then(|pseudo| pseudo_content(document, node_id, pseudo))
+                    {
+                        if preformatted {
+                            inline_buffer.push_str(&content);
+                        } else {
+                            push_collapsed_text(&mut inline_buffer, &content);
+                        }
                     }
                 }
                 flush_inline_buffer(
@@ -788,6 +820,26 @@ fn collect_inline_content(
         return;
     }
     let node_visible = style.get("visibility").unwrap_or("visible") != "hidden";
+    let pseudo_before = if node_visible {
+        style
+            .before()
+            .filter(|pseudo| {
+                pseudo.get("display") != Some("none") && pseudo.get("visibility") != Some("hidden")
+            })
+            .and_then(|pseudo| pseudo_content(document, node_id, pseudo))
+    } else {
+        None
+    };
+    let pseudo_after = if node_visible {
+        style
+            .after()
+            .filter(|pseudo| {
+                pseudo.get("display") != Some("none") && pseudo.get("visibility") != Some("hidden")
+            })
+            .and_then(|pseudo| pseudo_content(document, node_id, pseudo))
+    } else {
+        None
+    };
     match node.kind() {
         NodeKind::Text(text) => {
             if node_visible {
@@ -825,6 +877,9 @@ fn collect_inline_content(
                 }
             }
             _ => {
+                if let Some(content) = &pseudo_before {
+                    append_inline_piece(buffer, content);
+                }
                 for child in document.flattened_children(node_id).unwrap_or_default() {
                     collect_inline_content(
                         document,
@@ -834,6 +889,9 @@ fn collect_inline_content(
                         buffer,
                         preformatted,
                     );
+                }
+                if let Some(content) = &pseudo_after {
+                    append_inline_piece(buffer, content);
                 }
             }
         },

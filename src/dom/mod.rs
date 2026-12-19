@@ -27,8 +27,8 @@ pub mod reader;
 pub mod text;
 
 pub use css::{
-    compute_style, compute_styles, parse_stylesheet, ComputedStyle, CssRule, MediaCondition,
-    Stylesheet,
+    compute_style, compute_styles, parse_stylesheet, pseudo_content, ComputedStyle, CssRule,
+    MediaCondition, Stylesheet,
 };
 pub use document::{Document, DomError, Limits};
 pub use js_bindings::{install_dom_bindings, install_dom_bindings_with_css};

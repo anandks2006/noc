@@ -14,6 +14,8 @@ use super::node::NodeId;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComputedStyle {
     properties: BTreeMap<String, String>,
+    before: Option<Box<ComputedStyle>>,
+    after: Option<Box<ComputedStyle>>,
 }
 
 impl ComputedStyle {
@@ -40,6 +42,22 @@ impl ComputedStyle {
     pub fn is_empty(&self) -> bool {
         self.properties.is_empty()
     }
+
+    pub fn before(&self) -> Option<&ComputedStyle> {
+        self.before.as_deref()
+    }
+
+    pub fn after(&self) -> Option<&ComputedStyle> {
+        self.after.as_deref()
+    }
+
+    fn set_before(&mut self, style: ComputedStyle) {
+        self.before = Some(Box::new(style));
+    }
+
+    fn set_after(&mut self, style: ComputedStyle) {
+        self.after = Some(Box::new(style));
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,10 +66,42 @@ pub struct MediaCondition {
     pub max_width: Option<u32>,
     pub min_height: Option<u32>,
     pub max_height: Option<u32>,
+    pub min_aspect: Option<(u32, u32)>,
+    pub max_aspect: Option<(u32, u32)>,
+    pub min_resolution_x10: Option<u32>,
+    pub max_resolution_x10: Option<u32>,
+    pub media_type: Option<String>,
+    pub orientation: Option<String>,
+    pub prefers_color_scheme: Option<String>,
+    pub prefers_reduced_motion: Option<String>,
+    pub hover: Option<String>,
+    pub pointer: Option<String>,
+    pub negated: bool,
+    /// Top-level comma-separated media query list; any alternative matching
+    /// succeeds. Empty for a single query.
+    pub alternatives: Vec<MediaCondition>,
 }
 
 impl MediaCondition {
     pub fn matches(&self, viewport: (u32, u32)) -> bool {
+        if !self.alternatives.is_empty() {
+            return self.alternatives.iter().any(|alt| alt.matches(viewport));
+        }
+        let base = self.matches_fields(viewport);
+        if self.negated {
+            !base
+        } else {
+            base
+        }
+    }
+
+    fn matches_fields(&self, viewport: (u32, u32)) -> bool {
+        if let Some(media_type) = &self.media_type {
+            let media_type = media_type.to_ascii_lowercase();
+            if media_type != "all" && media_type != "screen" {
+                return false;
+            }
+        }
         if let Some(min) = self.min_width {
             if viewport.0 < min {
                 return false;
@@ -72,14 +122,84 @@ impl MediaCondition {
                 return false;
             }
         }
+        let width = viewport.0.max(1) as u64;
+        let height = viewport.1.max(1) as u64;
+        if let Some((num, den)) = self.min_aspect {
+            if den == 0 || width * (den as u64) < (num as u64) * height {
+                return false;
+            }
+        }
+        if let Some((num, den)) = self.max_aspect {
+            if den == 0 || width * (den as u64) > (num as u64) * height {
+                return false;
+            }
+        }
+        let resolution = env_media_value("NOC_MEDIA_RESOLUTION_DPPX", "1")
+            .parse::<f64>()
+            .unwrap_or(1.0)
+            * 10.0;
+        if let Some(min) = self.min_resolution_x10 {
+            if resolution + 0.001 < min as f64 {
+                return false;
+            }
+        }
+        if let Some(max) = self.max_resolution_x10 {
+            if resolution - 0.001 > max as f64 {
+                return false;
+            }
+        }
+        if let Some(orientation) = &self.orientation {
+            let actual = if viewport.0 >= viewport.1 {
+                "landscape"
+            } else {
+                "portrait"
+            };
+            if !orientation.eq_ignore_ascii_case(actual) {
+                return false;
+            }
+        }
+        if let Some(wanted) = &self.prefers_color_scheme {
+            let actual = env_media_value("NOC_MEDIA_COLOR_SCHEME", "light");
+            if !wanted.eq_ignore_ascii_case(&actual) {
+                return false;
+            }
+        }
+        if let Some(wanted) = &self.prefers_reduced_motion {
+            let actual = env_media_value("NOC_MEDIA_REDUCED_MOTION", "no-preference");
+            if !wanted.eq_ignore_ascii_case(&actual) {
+                return false;
+            }
+        }
+        if let Some(wanted) = &self.hover {
+            let actual = env_media_value("NOC_MEDIA_HOVER", "hover");
+            if !wanted.eq_ignore_ascii_case(&actual) {
+                return false;
+            }
+        }
+        if let Some(wanted) = &self.pointer {
+            let actual = env_media_value("NOC_MEDIA_POINTER", "fine");
+            if !wanted.eq_ignore_ascii_case(&actual) {
+                return false;
+            }
+        }
         true
     }
+}
+
+fn env_media_value(name: &str, default: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_string())
 }
 
 #[derive(Clone, Debug)]
 pub struct CssRule {
     pub selectors: Vec<String>,
     pub declarations: Vec<(String, String)>,
+    /// Per-declaration `!important` flags parallel to `declarations`.
+    pub declaration_important: Vec<bool>,
     pub important: bool,
     pub media: Option<MediaCondition>,
     pub specificity: (u8, u8, u8),
@@ -163,8 +283,8 @@ fn parse_blocks(
     let bytes = css.as_bytes();
     let len = css.len();
     while pos < len {
-        // Skip whitespace.
-        while pos < len && css[pos..].starts_with(char::is_whitespace) {
+        // Skip whitespace and stray semicolons.
+        while pos < len && (css[pos..].starts_with(char::is_whitespace) || bytes[pos] == b';') {
             pos += 1;
         }
         if pos >= len {
@@ -173,11 +293,28 @@ fn parse_blocks(
         if bytes[pos] == b'@' {
             // Find the next top-level block or semicolon.
             if let Some((at_rule, end)) = parse_at_rule(css, pos) {
-                if at_rule.starts_with("@media") {
+                let lower = at_rule.to_ascii_lowercase();
+                if lower.starts_with("@media") {
                     let condition = parse_media_condition(&at_rule);
-                    // Extract the block body between braces.
                     if let Some(body) = block_body(css, end) {
-                        parse_blocks(body, Some(condition), stylesheet, source_order, _viewport);
+                        let combined = combine_media(media.clone(), condition);
+                        parse_blocks(body, Some(combined), stylesheet, source_order, _viewport);
+                        pos = skip_block(css, end).unwrap_or(len);
+                        continue;
+                    }
+                } else if lower.starts_with("@supports") {
+                    if let Some(body) = block_body(css, end) {
+                        if supports_condition_matches(&at_rule) {
+                            parse_blocks(body, media.clone(), stylesheet, source_order, _viewport);
+                        }
+                        pos = skip_block(css, end).unwrap_or(len);
+                        continue;
+                    }
+                } else if lower.starts_with("@layer") {
+                    if let Some(body) = block_body(css, end) {
+                        // Layers are flattened in source order; this preserves
+                        // ordinary cascade behavior for the common pattern.
+                        parse_blocks(body, media.clone(), stylesheet, source_order, _viewport);
                         pos = skip_block(css, end).unwrap_or(len);
                         continue;
                     }
@@ -204,11 +341,12 @@ fn parse_blocks(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect();
-            let (declarations, important) = parse_declarations(body);
+            let (declarations, declaration_important, important) = parse_declarations(body);
             if !declarations.is_empty() {
                 stylesheet.rules.push(CssRule {
                     selectors,
                     declarations,
+                    declaration_important,
                     important,
                     media: media.clone(),
                     specificity: specificity(selector_text),
@@ -219,6 +357,119 @@ fn parse_blocks(
         }
         pos = close + 1;
     }
+}
+
+fn supports_condition_matches(at_rule: &str) -> bool {
+    let lower = at_rule.to_ascii_lowercase();
+    let condition = lower.trim_start_matches("@supports").trim();
+    if let Some(rest) = condition.strip_prefix("not ") {
+        return !supports_condition_matches(&format!("@supports {rest}"));
+    }
+    // Our style engine stores unknown declarations and resolves var(), so
+    // common @supports guards for grid/flex/custom properties/selectors are
+    // treated as supported. A guard explicitly testing an unsupported display
+    // mode is rejected so fallback blocks can still apply.
+    if condition.contains("display: subgrid") || condition.contains("display:ruby") {
+        return false;
+    }
+    true
+}
+
+fn combine_media(outer: Option<MediaCondition>, inner: MediaCondition) -> MediaCondition {
+    let Some(outer) = outer else {
+        return inner;
+    };
+    let outer_list = media_alternatives(&outer);
+    let inner_list = media_alternatives(&inner);
+    let mut combined = Vec::new();
+    for a in &outer_list {
+        for b in &inner_list {
+            if let Some(part) = intersect_media(a, b) {
+                combined.push(part);
+            }
+        }
+    }
+    if combined.len() == 1 {
+        combined.remove(0)
+    } else if combined.is_empty() {
+        // An impossible conjunction. Use a false condition (print media).
+        MediaCondition {
+            media_type: Some("print".to_string()),
+            ..Default::default()
+        }
+    } else {
+        MediaCondition {
+            alternatives: combined,
+            ..Default::default()
+        }
+    }
+}
+
+fn media_alternatives(condition: &MediaCondition) -> Vec<MediaCondition> {
+    if condition.alternatives.is_empty() {
+        vec![condition.clone()]
+    } else {
+        condition
+            .alternatives
+            .iter()
+            .flat_map(media_alternatives)
+            .collect()
+    }
+}
+
+fn intersect_media(a: &MediaCondition, b: &MediaCondition) -> Option<MediaCondition> {
+    let media_type = match (&a.media_type, &b.media_type) {
+        (Some(left), Some(right)) => {
+            let left = left.to_ascii_lowercase();
+            let right = right.to_ascii_lowercase();
+            if left == right {
+                Some(left)
+            } else if left == "all" {
+                Some(right)
+            } else if right == "all" {
+                Some(left)
+            } else {
+                return None;
+            }
+        }
+        (Some(left), None) => Some(left.to_ascii_lowercase()),
+        (None, Some(right)) => Some(right.to_ascii_lowercase()),
+        (None, None) => None,
+    };
+    let min_opt = |x: Option<u32>, y: Option<u32>| match (x, y) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    let max_opt = |x: Option<u32>, y: Option<u32>| match (x, y) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    Some(MediaCondition {
+        min_width: min_opt(a.min_width, b.min_width),
+        max_width: max_opt(a.max_width, b.max_width),
+        min_height: min_opt(a.min_height, b.min_height),
+        max_height: max_opt(a.max_height, b.max_height),
+        min_aspect: a.min_aspect.or(b.min_aspect),
+        max_aspect: a.max_aspect.or(b.max_aspect),
+        min_resolution_x10: min_opt(a.min_resolution_x10, b.min_resolution_x10),
+        max_resolution_x10: max_opt(a.max_resolution_x10, b.max_resolution_x10),
+        media_type,
+        orientation: a.orientation.clone().or_else(|| b.orientation.clone()),
+        prefers_color_scheme: a
+            .prefers_color_scheme
+            .clone()
+            .or_else(|| b.prefers_color_scheme.clone()),
+        prefers_reduced_motion: a
+            .prefers_reduced_motion
+            .clone()
+            .or_else(|| b.prefers_reduced_motion.clone()),
+        hover: a.hover.clone().or_else(|| b.hover.clone()),
+        pointer: a.pointer.clone().or_else(|| b.pointer.clone()),
+        negated: false,
+        alternatives: Vec::new(),
+    })
 }
 
 fn parse_at_rule(css: &str, pos: usize) -> Option<(String, usize)> {
@@ -285,26 +536,140 @@ fn strip_css_comments(css: &str) -> String {
 }
 
 fn parse_media_condition(rule: &str) -> MediaCondition {
+    let text = rule.trim().strip_prefix("@media").unwrap_or(rule).trim();
+    let parts = split_selector_list(text);
+    if parts.len() > 1 {
+        let alternatives = parts
+            .into_iter()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(parse_single_media_query)
+            .collect();
+        return MediaCondition {
+            alternatives,
+            ..Default::default()
+        };
+    }
+    parse_single_media_query(text)
+}
+
+fn parse_single_media_query(text: &str) -> MediaCondition {
     let mut condition = MediaCondition::default();
-    // Extract parenthesized conditions.
-    for segment in rule.split('(').skip(1) {
-        let Some(close) = segment.find(')') else {
+    // Strip parenthesized feature tests to inspect the media type/negation
+    // prefix, while collecting each feature test below.
+    let mut prefix = String::new();
+    let mut feature_texts = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if ch == '(' {
+            let mut depth = 0i32;
+            let mut quote: Option<char> = None;
+            let mut close = None;
+            for (offset, inner) in text[i..].char_indices() {
+                match quote {
+                    Some(q) if inner == q => quote = None,
+                    Some(_) => {}
+                    None if inner == '"' || inner == '\'' => quote = Some(inner),
+                    None if inner == '(' => depth += 1,
+                    None if inner == ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i + offset);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = close {
+                feature_texts.push(text[i + 1..close].trim().to_string());
+                i = close + 1;
+                continue;
+            }
+        }
+        prefix.push(ch);
+        i += ch.len_utf8();
+    }
+    let mut words = prefix
+        .split_whitespace()
+        .map(|word| word.to_ascii_lowercase())
+        .filter(|word| word != "and" && word != "only" && !word.is_empty());
+    for word in words.by_ref() {
+        if word == "not" {
+            condition.negated = true;
+        } else {
+            condition.media_type = Some(word);
+            break;
+        }
+    }
+    for feature in feature_texts {
+        let Some((raw_name, raw_value)) = feature.split_once(':') else {
             continue;
         };
-        let condition_text = segment[..close].trim();
-        let mut parts = condition_text.split(':');
-        let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-        let value = parts.collect::<Vec<_>>().join(":").trim().to_string();
-        let number = value.trim_end_matches("px").trim().parse::<u32>().ok();
+        let name = raw_name.trim().to_ascii_lowercase();
+        let value = raw_value.trim().to_ascii_lowercase();
+        let number = value
+            .trim_end_matches("px")
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|number| number.max(0.0).round() as u32);
         match name.as_str() {
             "min-width" => condition.min_width = number,
             "max-width" => condition.max_width = number,
             "min-height" => condition.min_height = number,
             "max-height" => condition.max_height = number,
+            "min-aspect-ratio" => condition.min_aspect = parse_aspect_ratio(&value),
+            "max-aspect-ratio" => condition.max_aspect = parse_aspect_ratio(&value),
+            "min-resolution" => condition.min_resolution_x10 = parse_resolution_x10(&value),
+            "max-resolution" => condition.max_resolution_x10 = parse_resolution_x10(&value),
+            "orientation" => condition.orientation = Some(value),
+            "prefers-color-scheme" => condition.prefers_color_scheme = Some(value),
+            "prefers-reduced-motion" => condition.prefers_reduced_motion = Some(value),
+            "hover" | "any-hover" => condition.hover = Some(value),
+            "pointer" | "any-pointer" => condition.pointer = Some(value),
             _ => {}
         }
     }
     condition
+}
+
+fn parse_aspect_ratio(value: &str) -> Option<(u32, u32)> {
+    if let Some((left, right)) = value.split_once('/') {
+        let num = left.trim().parse::<u32>().ok()?;
+        let den = right.trim().parse::<u32>().ok()?;
+        if num > 0 && den > 0 {
+            return Some((num, den));
+        }
+        return None;
+    }
+    let number = value.trim().parse::<f64>().ok()?;
+    if number > 0.0 {
+        Some(((number * 1000.0).round() as u32, 1000))
+    } else {
+        None
+    }
+}
+
+fn parse_resolution_x10(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let (number, factor) = if let Some(number) = value.strip_suffix("dppx") {
+        (number, 10.0)
+    } else if let Some(number) = value.strip_suffix('x') {
+        (number, 10.0)
+    } else if let Some(number) = value.strip_suffix("dpi") {
+        (number, 10.0 / 96.0)
+    } else if let Some(number) = value.strip_suffix("dpcm") {
+        (number, 10.0 / 37.795_275_6)
+    } else {
+        (value, 10.0)
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|number| (number.max(0.0) * factor).round() as u32)
 }
 
 fn split_selector_list(text: &str) -> Vec<&str> {
@@ -333,9 +698,10 @@ fn split_selector_list(text: &str) -> Vec<&str> {
     out
 }
 
-fn parse_declarations(body: &str) -> (Vec<(String, String)>, bool) {
+fn parse_declarations(body: &str) -> (Vec<(String, String)>, Vec<bool>, bool) {
     let mut declarations = Vec::new();
-    let mut important = false;
+    let mut flags = Vec::new();
+    let mut any_important = false;
     for part in body.split(';') {
         let part = part.trim();
         if part.is_empty() {
@@ -347,24 +713,20 @@ fn parse_declarations(body: &str) -> (Vec<(String, String)>, bool) {
         let property = part[..colon].trim().to_ascii_lowercase();
         let mut value = part[colon + 1..].trim().to_string();
         let mut is_important = false;
-        if value.to_ascii_lowercase().ends_with("!important") {
+        let lower = value.to_ascii_lowercase();
+        if let Some(stripped) = lower.strip_suffix("!important") {
+            let cut = lower.len() - "!important".len();
+            let _ = stripped;
+            value = value[..cut].trim().trim_end_matches('!').trim().to_string();
             is_important = true;
-            value = value[..value.len() - "!important".len()]
-                .trim()
-                .trim_end_matches('!')
-                .trim()
-                .to_string();
-            important = true;
+            any_important = true;
         }
         if !property.is_empty() && !value.is_empty() {
             declarations.push((property, value));
-            if is_important {
-                // Mark important declarations by appending a sentinel in the
-                // property name is not needed; importance is rule-level here.
-            }
+            flags.push(is_important);
         }
     }
-    (declarations, important)
+    (declarations, flags, any_important)
 }
 
 fn specificity(selector: &str) -> (u8, u8, u8) {
@@ -441,14 +803,63 @@ fn collect_style_text(document: &Document, root: NodeId) -> String {
     out
 }
 
+#[derive(Default)]
+struct RuleMatches {
+    normal: HashMap<NodeId, Vec<usize>>,
+    before: HashMap<NodeId, Vec<usize>>,
+    after: HashMap<NodeId, Vec<usize>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PseudoElementKind {
+    Before,
+    After,
+}
+
+fn split_pseudo_element_selector(selector: &str) -> Option<(String, PseudoElementKind)> {
+    let lower = selector.to_ascii_lowercase();
+    for (suffix, kind) in [
+        ("::before", PseudoElementKind::Before),
+        (":before", PseudoElementKind::Before),
+        ("::after", PseudoElementKind::After),
+        (":after", PseudoElementKind::After),
+    ] {
+        if lower.ends_with(suffix) {
+            let base = &selector[..selector.len() - suffix.len()];
+            let trailing_combinator = base
+                .chars()
+                .last()
+                .map(|ch| ch.is_whitespace() || matches!(ch, '>' | '+' | '~'))
+                .unwrap_or(false);
+            let trimmed = base.trim();
+            let base_selector = if trimmed.is_empty() {
+                "*".to_string()
+            } else if trailing_combinator {
+                format!("{trimmed} *")
+            } else {
+                trimmed.to_string()
+            };
+            return Some((base_selector, kind));
+        }
+    }
+    None
+}
+
+fn add_rule_index(map: &mut HashMap<NodeId, Vec<usize>>, node_id: NodeId, index: usize) {
+    let entry = map.entry(node_id).or_default();
+    if !entry.contains(&index) {
+        entry.push(index);
+    }
+}
+
 fn match_rules_for_tree(
     document: &Document,
     stylesheet: &Stylesheet,
     root: NodeId,
     host: Option<NodeId>,
     viewport: (u32, u32),
-) -> HashMap<NodeId, Vec<usize>> {
-    let mut rule_matches: HashMap<NodeId, Vec<usize>> = HashMap::new();
+) -> RuleMatches {
+    let mut matches = RuleMatches::default();
     for (index, rule) in stylesheet.rules.iter().enumerate() {
         if !rule
             .media
@@ -459,30 +870,34 @@ fn match_rules_for_tree(
             continue;
         }
         for selector in &rule.selectors {
-            if let Ok(nodes) = document.query_selector_all(root, selector) {
+            let (base_selector, target_map) =
+                if let Some((base, kind)) = split_pseudo_element_selector(selector) {
+                    let map = match kind {
+                        PseudoElementKind::Before => &mut matches.before,
+                        PseudoElementKind::After => &mut matches.after,
+                    };
+                    (base, map)
+                } else {
+                    (selector.clone(), &mut matches.normal)
+                };
+            if let Ok(nodes) = document.query_selector_all(root, &base_selector) {
                 for node_id in nodes {
-                    let entry = rule_matches.entry(node_id).or_default();
-                    if !entry.contains(&index) {
-                        entry.push(index);
-                    }
+                    add_rule_index(target_map, node_id, index);
                 }
             }
-            if selector.to_ascii_lowercase().contains(":host") {
+            if base_selector.to_ascii_lowercase().contains(":host") {
                 if let Some(host_id) = host {
                     if document
-                        .matches_selector(host_id, selector)
+                        .matches_selector(host_id, &base_selector)
                         .unwrap_or(false)
                     {
-                        let entry = rule_matches.entry(host_id).or_default();
-                        if !entry.contains(&index) {
-                            entry.push(index);
-                        }
+                        add_rule_index(target_map, host_id, index);
                     }
                 }
             }
         }
     }
-    rule_matches
+    matches
 }
 
 pub fn compute_styles(
@@ -561,15 +976,17 @@ fn compute_node_style(
     node: NodeId,
     parent: Option<NodeId>,
     stylesheet: &Stylesheet,
-    rule_matches: &HashMap<NodeId, Vec<usize>>,
+    rule_matches: &RuleMatches,
     styles: &mut HashMap<NodeId, ComputedStyle>,
 ) {
     let parent_style = parent.and_then(|parent_id| styles.get(&parent_id));
     let mut specified_normal: BTreeMap<String, String> = BTreeMap::new();
     let mut specified_important: BTreeMap<String, String> = BTreeMap::new();
 
-    // Stylesheet rules, sorted by specificity and source order.
+    // Stylesheet rules, sorted by specificity and source order; per-declaration
+    // !important flags route each declaration into the proper cascade bucket.
     let mut matching: Vec<&CssRule> = rule_matches
+        .normal
         .get(&node)
         .map(|indices| {
             indices
@@ -579,16 +996,18 @@ fn compute_node_style(
         })
         .unwrap_or_default();
     matching.sort_by(|a, b| {
-        if a.important != b.important {
-            return a.important.cmp(&b.important);
-        }
         a.specificity
             .cmp(&b.specificity)
             .then(a.source_order.cmp(&b.source_order))
     });
     for rule in matching {
-        for (property, value) in &rule.declarations {
-            if rule.important {
+        for (index, (property, value)) in rule.declarations.iter().enumerate() {
+            let important = rule
+                .declaration_important
+                .get(index)
+                .copied()
+                .unwrap_or(rule.important);
+            if important {
                 specified_important.insert(property.clone(), value.clone());
             } else {
                 specified_normal.insert(property.clone(), value.clone());
@@ -691,6 +1110,25 @@ fn compute_node_style(
         }
     }
 
+    if let Some(before) = compute_pseudo_style(
+        document,
+        node,
+        &computed,
+        stylesheet,
+        rule_matches.before.get(&node),
+    ) {
+        computed.set_before(before);
+    }
+    if let Some(after) = compute_pseudo_style(
+        document,
+        node,
+        &computed,
+        stylesheet,
+        rule_matches.after.get(&node),
+    ) {
+        computed.set_after(after);
+    }
+
     styles.insert(node, computed);
 
     if let Ok(children) = document.children(node) {
@@ -705,6 +1143,208 @@ fn compute_node_style(
             );
         }
     }
+}
+
+fn compute_pseudo_style(
+    document: &Document,
+    node: NodeId,
+    element: &ComputedStyle,
+    stylesheet: &Stylesheet,
+    indices: Option<&Vec<usize>>,
+) -> Option<ComputedStyle> {
+    let indices = indices?;
+    let mut matching: Vec<&CssRule> = indices
+        .iter()
+        .map(|index| &stylesheet.rules[*index])
+        .collect();
+    matching.sort_by(|a, b| {
+        a.specificity
+            .cmp(&b.specificity)
+            .then(a.source_order.cmp(&b.source_order))
+    });
+    let mut normal: BTreeMap<String, String> = BTreeMap::new();
+    let mut important: BTreeMap<String, String> = BTreeMap::new();
+    for rule in matching {
+        for (index, (property, value)) in rule.declarations.iter().enumerate() {
+            let is_important = rule
+                .declaration_important
+                .get(index)
+                .copied()
+                .unwrap_or(rule.important);
+            if is_important {
+                important.insert(property.clone(), value.clone());
+            } else {
+                normal.insert(property.clone(), value.clone());
+            }
+        }
+    }
+    if normal.is_empty() && important.is_empty() {
+        return None;
+    }
+    let mut custom: BTreeMap<String, String> = BTreeMap::new();
+    let mut pseudo = ComputedStyle::new();
+    for (name, value) in element.properties() {
+        if name.starts_with("--") {
+            custom.insert(name.clone(), value.clone());
+        }
+        if name.starts_with("--") || INHERITED_PROPERTIES.contains(&name.as_str()) {
+            pseudo.set(name.clone(), value.clone());
+        }
+    }
+    pseudo.set("visibility", element.get("visibility").unwrap_or("visible"));
+    pseudo.set("display", "inline");
+    for (property, value) in &normal {
+        if property.starts_with("--") {
+            custom.insert(property.clone(), value.clone());
+        } else {
+            pseudo.set(property.clone(), resolve_css_vars(value, &custom, 0));
+        }
+    }
+    for (property, value) in &important {
+        if property.starts_with("--") {
+            custom.insert(property.clone(), value.clone());
+        } else {
+            pseudo.set(property.clone(), resolve_css_vars(value, &custom, 0));
+        }
+    }
+    let _ = document;
+    let _ = node;
+    Some(pseudo)
+}
+
+/// Resolve an element's generated `::before`/`::after` `content` value into
+/// plain text (quoted strings plus `attr(...)` references). Purely decorative
+/// private-use glyphs from icon fonts are dropped.
+pub fn pseudo_content(document: &Document, node: NodeId, style: &ComputedStyle) -> Option<String> {
+    let raw = style.get("content")?.trim();
+    let lower = raw.to_ascii_lowercase();
+    if raw.is_empty() || lower == "none" || lower == "normal" {
+        return None;
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            i += 1;
+            while i < chars.len() {
+                let inner = chars[i];
+                i += 1;
+                if inner == quote {
+                    break;
+                }
+                if inner == '\\' {
+                    if i >= chars.len() {
+                        break;
+                    }
+                    let escaped = chars[i];
+                    if escaped == '\n' {
+                        i += 1;
+                    } else if escaped.is_ascii_hexdigit() {
+                        let mut value = escaped.to_digit(16).unwrap_or(0);
+                        i += 1;
+                        let mut digits = 1;
+                        while i < chars.len() && digits < 6 && chars[i].is_ascii_hexdigit() {
+                            value = value * 16 + chars[i].to_digit(16).unwrap_or(0);
+                            i += 1;
+                            digits += 1;
+                        }
+                        if i < chars.len() && chars[i].is_whitespace() {
+                            i += 1;
+                        }
+                        out.push(char::from_u32(value).unwrap_or('\u{FFFD}'));
+                    } else {
+                        i += 1;
+                        out.push(match escaped {
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            other => other,
+                        });
+                    }
+                } else {
+                    out.push(inner);
+                }
+            }
+            continue;
+        }
+        let rest: String = chars[i..].iter().collect();
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower.starts_with("attr(") {
+            i += 5;
+            let mut name = String::new();
+            while i < chars.len() {
+                let inner = chars[i];
+                i += 1;
+                if inner == ')' {
+                    break;
+                }
+                name.push(inner);
+            }
+            let attr_name = name.trim();
+            if let Ok(Some(value)) = document.get_attribute(node, attr_name) {
+                out.push_str(&value);
+            }
+            continue;
+        }
+        if rest_lower.starts_with("url(")
+            || rest_lower.starts_with("counter(")
+            || rest_lower.starts_with("counters(")
+        {
+            let mut depth = 0i32;
+            while i < chars.len() {
+                let inner = chars[i];
+                i += 1;
+                if inner == '(' {
+                    depth += 1;
+                } else if inner == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if rest_lower.starts_with("open-quote") {
+            i += "open-quote".len();
+            out.push('"');
+            continue;
+        }
+        if rest_lower.starts_with("close-quote") {
+            i += "close-quote".len();
+            out.push('"');
+            continue;
+        }
+        if rest_lower.starts_with("no-open-quote") {
+            i += "no-open-quote".len();
+            continue;
+        }
+        if rest_lower.starts_with("no-close-quote") {
+            i += "no-close-quote".len();
+            continue;
+        }
+        i += 1;
+    }
+    let filtered: String = out.chars().filter(|ch| !is_private_use_char(*ch)).collect();
+    if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered)
+    }
+}
+
+fn is_private_use_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    ) || ch == '\u{200B}'
 }
 
 fn resolve_css_vars(value: &str, custom: &BTreeMap<String, String>, depth: u8) -> String {
@@ -867,5 +1507,82 @@ mod tests {
         let stylesheet = parse_stylesheet("div { color: blue !important; }");
         let style = compute_style(&document, &stylesheet, div, (1024, 768));
         assert_eq!(style.get("color"), Some("blue"));
+    }
+
+    #[test]
+    fn important_is_per_declaration_not_per_rule() {
+        let document = parse_html("<div class=\"x\"></div>").expect("parse");
+        let div = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .unwrap();
+        let stylesheet = parse_stylesheet(
+            "div { color: red !important; background-color: blue; } div { background-color: green; }",
+        );
+        let style = compute_style(&document, &stylesheet, div, (1024, 768));
+        assert_eq!(style.get("color"), Some("red"));
+        assert_eq!(style.get("background-color"), Some("green"));
+    }
+
+    #[test]
+    fn supports_and_layer_blocks_apply_and_reject_false_guards() {
+        let document = parse_html("<div class=\"x\"></div>").expect("parse");
+        let div = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .unwrap();
+        let stylesheet = parse_stylesheet(
+            "@supports (display: grid) { .x { display: grid; } } \
+             @supports not (display: grid) { .x { color: red; } } \
+             @layer base { .x { background-color: purple; } }",
+        );
+        let style = compute_style(&document, &stylesheet, div, (1024, 768));
+        assert_eq!(style.get("display"), Some("grid"));
+        assert_eq!(style.get("color"), None);
+        assert_eq!(style.get("background-color"), Some("purple"));
+    }
+
+    #[test]
+    fn media_lists_nested_queries_and_modern_features() {
+        let document = parse_html("<div class=\"x\"></div>").expect("parse");
+        let div = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .unwrap();
+        let stylesheet = parse_stylesheet(
+            "@media (max-width: 500px), (orientation: landscape) { .x { color: red; } } \
+             @media screen and (min-width: 600px) { @media (max-width: 800px) { .x { background-color: blue; } } } \
+             @media print { .x { display: none; } } \
+             @media (min-resolution: 1dppx) { .x { font-weight: bold; } }",
+        );
+        let wide = compute_style(&document, &stylesheet, div, (1000, 600));
+        assert_eq!(wide.get("color"), Some("red")); // landscape alternative
+        assert_eq!(wide.get("background-color"), None); // outside nested 600-800
+        assert_eq!(wide.get("display"), Some("block"));
+        assert_eq!(wide.get("font-weight"), Some("bold"));
+        let mid = compute_style(&document, &stylesheet, div, (700, 900));
+        assert_eq!(mid.get("background-color"), Some("blue"));
+        assert_eq!(mid.get("color"), None);
+    }
+
+    #[test]
+    fn pseudo_elements_resolve_content_and_attr() {
+        let document = parse_html("<div data-label=\"A\"></div>").expect("parse");
+        let div = document
+            .query_selector(document.root(), "div")
+            .unwrap()
+            .unwrap();
+        let stylesheet = parse_stylesheet(
+            "div::before { content: \"Hi \" attr(data-label); color: red; } div::after { content: \"!\"; }",
+        );
+        let style = compute_style(&document, &stylesheet, div, (1024, 768));
+        let before = style.before().expect("before style");
+        assert_eq!(
+            pseudo_content(&document, div, before).as_deref(),
+            Some("Hi A")
+        );
+        assert_eq!(before.get("color"), Some("red"));
+        let after = style.after().expect("after style");
+        assert_eq!(pseudo_content(&document, div, after).as_deref(), Some("!"));
     }
 }
