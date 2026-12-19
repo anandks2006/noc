@@ -306,6 +306,51 @@ fn page_worker_switches_projections_on_one_live_session() {
     assert!(worker.wait_exit(Duration::from_secs(10)));
 }
 
+#[cfg(windows)]
+#[test]
+fn page_worker_appcontainer_helper_handshakes_and_exits() {
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_noc"))
+        .args([
+            "--appcontainer-launch",
+            "--page-worker",
+            "file:///noc-appcontainer-missing.html",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn appcontainer helper");
+    let mut stdout = BufReader::new(child.stdout.take().expect("helper stdout"));
+    let payload = read_frame(&mut stdout)
+        .expect("read helper frame")
+        .expect("helper handshake frame");
+    let event: UiEvent = serde_json::from_slice(&payload).expect("decode helper handshake");
+    match event {
+        UiEvent::Ready { protocol } => assert_eq!(protocol, IPC_PROTOCOL_VERSION),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+    drop(child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exited = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    assert!(
+        exited,
+        "AppContainer worker helper did not exit after stdin EOF"
+    );
+}
+
 #[test]
 fn page_worker_bfcache_preserves_live_js_state_on_back_navigation() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind bfcache server");

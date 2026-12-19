@@ -1,6 +1,19 @@
 # NOC Spike - Progress Log
 
-## Status: Session 64 - persistent service worker cache/registration (2026-12-19)
+## Status: Session 65 - opt-in Windows AppContainer worker launcher (2026-12-20)
+
+---
+
+## Session 65 - 2026-12-20
+
+- **Windows AppContainer:** opt-in `NOC_APPCONTAINER=1` routes worker spawn through `noc --appcontainer-launch --page-worker <url>`. Helper creates/derives `NOC.PageWorker` AppContainer profile/SID, grants internetClient/privateNetworkClientServer capability SIDs, sets `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` via extended startup info, launches the real worker with inherited std handles via `CreateProcessW`, waits and propagates exit code. Job Object limit becomes 2 in this mode (helper + worker).
+- **Test:** Windows worker test runs real helper with IPC pipes, verifies Ready handshake and clean exit after stdin EOF.
+- **Verification:** 96 lib + 27 bin + 128 integration + 7 worker pass; clippy/fmt clean.
+- **Limits:** opt-in; AppContainer loopback/profile path ACL policy may require host configuration; Linux namespaces still absent.
+
+---
+
+## Session 64 - persistent service worker cache/registration (2026-12-19)
 
 ---
 

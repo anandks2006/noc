@@ -13,9 +13,20 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
 #[cfg(windows)]
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Security::{
+    CreateWellKnownSid, FreeSid, WinCapabilityInternetClientSid,
+    WinCapabilityPrivateNetworkClientServerSid, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, SetConsoleCtrlHandler, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
@@ -26,6 +37,13 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
     JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
     JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 use anyhow::{Context, Result};
@@ -71,6 +89,185 @@ fn install_interrupt_handler() {
     unsafe {
         libc::signal(libc::SIGINT, unix_sigint_handler as libc::sighandler_t);
     }
+}
+
+/// Windows AppContainer launcher helper (`noc --appcontainer-launch ...`).
+/// The parent spawns this helper with the normal page-worker pipes; this
+/// helper creates a per-user AppContainer profile/SID and launches the real
+/// worker inside it with inherited standard handles and network capabilities.
+#[cfg(windows)]
+fn launch_in_appcontainer(args: &[String]) -> Result<i32> {
+    use std::ffi::c_void;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let exe = std::env::current_exe().context("locate noc executable")?;
+    let exe_wide = wide(&exe.to_string_lossy());
+    let mut command_line = String::new();
+    command_line.push('"');
+    command_line.push_str(&exe.to_string_lossy());
+    command_line.push('"');
+    for arg in args {
+        command_line.push(' ');
+        command_line.push('"');
+        command_line.push_str(&arg.replace('"', "\\\""));
+        command_line.push('"');
+    }
+    let mut command_line_wide = wide(&command_line);
+
+    let container_name = wide("NOC.PageWorker");
+    let display_name = wide("NOC Page Worker");
+    let description = wide("NOC isolated page renderer");
+    let mut sid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+    let create = unsafe {
+        CreateAppContainerProfile(
+            container_name.as_ptr(),
+            display_name.as_ptr(),
+            description.as_ptr(),
+            std::ptr::null(),
+            0,
+            &mut sid,
+        )
+    };
+    if create < 0 || sid.is_null() {
+        let derive =
+            unsafe { DeriveAppContainerSidFromAppContainerName(container_name.as_ptr(), &mut sid) };
+        if derive < 0 || sid.is_null() {
+            anyhow::bail!(
+                "CreateAppContainerProfile/Derive failed: 0x{:08x}",
+                create as u32
+            );
+        }
+    }
+
+    let mut cap_buffers: Vec<[u64; 16]> = vec![[0u64; 16]; 2];
+    let mut cap_size: Vec<u32> = vec![(16 * 8) as u32; 2];
+    let mut capability_sids: Vec<windows_sys::Win32::Security::PSID> = Vec::new();
+    for (index, well_known) in [
+        WinCapabilityInternetClientSid,
+        WinCapabilityPrivateNetworkClientServerSid,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ok = unsafe {
+            CreateWellKnownSid(
+                *well_known,
+                std::ptr::null_mut(),
+                cap_buffers[index].as_mut_ptr() as *mut c_void,
+                &mut cap_size[index],
+            )
+        };
+        if ok != 0 {
+            capability_sids.push(cap_buffers[index].as_mut_ptr() as *mut c_void);
+        }
+    }
+    let mut capabilities: Vec<SID_AND_ATTRIBUTES> = capability_sids
+        .iter()
+        .map(|sid_ptr| SID_AND_ATTRIBUTES {
+            Sid: *sid_ptr,
+            Attributes: 4, // SE_GROUP_ENABLED
+        })
+        .collect();
+
+    let security_capabilities = SECURITY_CAPABILITIES {
+        AppContainerSid: sid,
+        Capabilities: if capabilities.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            capabilities.as_mut_ptr()
+        },
+        CapabilityCount: capabilities.len() as u32,
+        Reserved: 0,
+    };
+
+    let mut attr_size = 0usize;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+    }
+    let mut attr_buffer = vec![0u8; attr_size.max(1)];
+    let attr_list = attr_buffer.as_mut_ptr()
+        as windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
+    if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+        unsafe { FreeSid(sid) };
+        return Err(io::Error::last_os_error()).context("InitializeProcThreadAttributeList");
+    }
+    let updated = unsafe {
+        UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+            &security_capabilities as *const _ as *const c_void,
+            std::mem::size_of::<SECURITY_CAPABILITIES>(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if updated == 0 {
+        let error = io::Error::last_os_error();
+        unsafe {
+            DeleteProcThreadAttributeList(attr_list);
+            FreeSid(sid);
+        }
+        return Err(error).context("UpdateProcThreadAttribute(SECURITY_CAPABILITIES)");
+    }
+
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    startup.StartupInfo.hStdOutput = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    startup.StartupInfo.hStdError = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    startup.lpAttributeList = attr_list;
+
+    let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let created = unsafe {
+        CreateProcessW(
+            exe_wide.as_ptr(),
+            command_line_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT,
+            std::ptr::null(),
+            std::ptr::null(),
+            &startup.StartupInfo as *const STARTUPINFOW,
+            &mut process_info,
+        )
+    };
+    unsafe {
+        DeleteProcThreadAttributeList(attr_list);
+    }
+    if created == 0 {
+        let error = io::Error::last_os_error();
+        unsafe { FreeSid(sid) };
+        return Err(error).with_context(|| {
+            format!(
+                "CreateProcessW appcontainer exe={} args={args:?}",
+                exe.display()
+            )
+        });
+    }
+    let wait = unsafe { WaitForSingleObject(process_info.hProcess, u32::MAX) };
+    if wait == WAIT_FAILED {
+        let error = io::Error::last_os_error();
+        unsafe {
+            CloseHandle(process_info.hThread);
+            CloseHandle(process_info.hProcess);
+            FreeSid(sid);
+        }
+        return Err(error.into());
+    }
+    let mut exit_code = 0u32;
+    unsafe {
+        GetExitCodeProcess(process_info.hProcess, &mut exit_code);
+        CloseHandle(process_info.hThread);
+        CloseHandle(process_info.hProcess);
+        FreeSid(sid);
+    }
+    Ok(exit_code as i32)
 }
 
 #[cfg(windows)]
@@ -2113,6 +2310,9 @@ impl WorkerSession {
         let exe = std::env::current_exe().context("locate the noc executable")?;
         let mut command = ProcessCommand::new(&exe);
         apply_worker_environment(&mut command);
+        if std::env::var("NOC_APPCONTAINER").is_ok_and(|value| value == "1") {
+            command.arg("--appcontainer-launch");
+        }
         let mut child = command
             .arg("--page-worker")
             .arg(url)
@@ -2280,7 +2480,14 @@ impl JobHandle {
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
         // The worker itself is one active process; descendants are forbidden.
-        info.BasicLimitInformation.ActiveProcessLimit = 1;
+        // In AppContainer helper mode the helper spawns the actual worker, so
+        // allow exactly helper + worker.
+        info.BasicLimitInformation.ActiveProcessLimit =
+            if std::env::var("NOC_APPCONTAINER").is_ok_and(|value| value == "1") {
+                2
+            } else {
+                1
+            };
         let memory_mb = worker_memory_limit_mb();
         if memory_mb > 0 {
             info.BasicLimitInformation.LimitFlags |=
@@ -2534,6 +2741,19 @@ fn main() -> Result<()> {
     let first = args.next();
     // Isolated page worker: no TUI, no alternate screen. The parent speaks a
     // line-delimited JSON protocol over stdin/stdout.
+    if first.as_deref() == Some("--appcontainer-launch") {
+        let rest: Vec<String> = args.collect();
+        #[cfg(windows)]
+        {
+            let code = launch_in_appcontainer(&rest)?;
+            std::process::exit(code);
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("noc: --appcontainer-launch is Windows-only");
+            std::process::exit(2);
+        }
+    }
     if first.as_deref() == Some("--page-worker") {
         let Some(url) = args.next() else {
             eprintln!("usage: noc --page-worker <url>");
