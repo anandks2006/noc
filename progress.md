@@ -1,6 +1,20 @@
 # NOC Spike - Progress Log
 
-## Status: Session 65 - opt-in Windows AppContainer worker launcher (2026-12-20)
+## Status: Session 66 - @import, ordered list numbering, outerHTML/normalize (2026-12-20)
+
+---
+
+## Session 66 - 2026-12-20
+
+- **CSS @import:** recursive relative/file/http import expansion for inline and fetched stylesheets with depth/byte caps; unit test.
+- **Ordered lists:** `<ol start>` and `<li value>` honored in Rust Text projecton and semantic LayoutTree markers; tests in both.
+- **DOM:** `outerHTML` setter and `Node.normalize()` with JS binding test.
+- **Verification:** 100 lib + 27 bin + 128 integration + 7 worker pass on Windows; clippy/fmt clean.
+- **Remaining Text gaps:** broad browser API/CSS/layout/media/iframe/canvas/WebGL coverage and broad authenticated SPA validation.
+
+---
+
+## Session 65 - opt-in Windows AppContainer worker launcher (2026-12-20)
 
 ---
 

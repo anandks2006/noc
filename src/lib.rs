@@ -982,6 +982,99 @@ fn http_get_text_cached_in(
 }
 
 /// Fetch a stylesheet body (http/https, or a local `file://` path).
+fn css_import_spans(css: &str) -> Vec<(usize, usize, String)> {
+    let lower = css.to_ascii_lowercase();
+    let mut spans = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(found) = lower[search_from..].find("@import") {
+        let start = search_from + found;
+        let Some(end_offset) = lower[start..].find(';') else {
+            break;
+        };
+        let end = start + end_offset + 1;
+        let body = &css[start + "@import".len()..end - 1];
+        let body = body.trim();
+        let target = if let Some(rest) = body
+            .strip_prefix("url(")
+            .or_else(|| body.strip_prefix("URL("))
+        {
+            let close = rest.find(')').unwrap_or(rest.len());
+            rest[..close]
+                .trim()
+                .trim_matches(|ch| ch == '"' || ch == '\'')
+                .to_string()
+        } else if (body.starts_with('"') && body.len() >= 2)
+            || (body.starts_with('\'') && body.len() >= 2)
+        {
+            let quote = body.chars().next().unwrap_or('"');
+            let inner = &body[1..];
+            inner
+                .find(quote)
+                .map(|end| inner[..end].to_string())
+                .unwrap_or_default()
+        } else {
+            body.split_whitespace().next().unwrap_or("").to_string()
+        };
+        if !target.is_empty() {
+            spans.push((start, end, target));
+        }
+        search_from = end;
+    }
+    spans
+}
+
+fn expand_css_imports(css: &str, base: Option<&str>, depth: usize, budget: &mut usize) -> String {
+    let imports = css_import_spans(css);
+    if imports.is_empty() {
+        return css.to_string();
+    }
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for (start, end, target) in imports {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&css[cursor..start]);
+        cursor = end;
+        if depth >= 6 {
+            continue;
+        }
+        let resolved = if let Some(base) = base {
+            if let Some(base_path) = base.strip_prefix("file://") {
+                std::path::Path::new(base_path)
+                    .parent()
+                    .map(|dir| format!("file://{}", dir.join(&target).display()))
+                    .unwrap_or_else(|| target.clone())
+            } else {
+                url::Url::parse(base)
+                    .ok()
+                    .and_then(|base| base.join(&target).ok())
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|| target.clone())
+            }
+        } else {
+            target.clone()
+        };
+        if !(resolved.starts_with("http://")
+            || resolved.starts_with("https://")
+            || resolved.starts_with("file://"))
+        {
+            continue;
+        }
+        if let Ok(imported) = fetch_css_text(&resolved) {
+            if imported.len() > 2 * 1024 * 1024 || *budget + imported.len() > 8 * 1024 * 1024 {
+                continue;
+            }
+            *budget += imported.len();
+            let expanded = expand_css_imports(&imported, Some(&resolved), depth + 1, budget);
+            out.push_str(&expanded);
+            out.push('\n');
+        }
+    }
+    out.push_str(&css[cursor..]);
+    out
+}
+
 fn fetch_css_text(url: &str) -> anyhow::Result<String> {
     if let Some(path) = url.strip_prefix("file://") {
         return Ok(std::fs::read_to_string(path)?);
@@ -3615,7 +3708,9 @@ fn run_pipeline_inner_ext(
 
     let mut css_text = String::new();
     collect_styles(&dom.document, &mut css_text);
+    let mut import_budget = 0usize;
     if load_external {
+        css_text = expand_css_imports(&css_text, base_url, 0, &mut import_budget);
         let mut links = Vec::new();
         collect_stylesheet_links(&dom.document, &mut links);
         let mut fetched = 0usize;
@@ -3645,8 +3740,11 @@ fn run_pipeline_inner_ext(
                     }
                     fetched += 1;
                     fetched_bytes += css.len();
+                    let custom_properties_import_guard = &mut import_budget;
+                    let expanded =
+                        expand_css_imports(&css, Some(&full), 0, custom_properties_import_guard);
                     css_text.push('\n');
-                    css_text.push_str(&css);
+                    css_text.push_str(&expanded);
                     css_text.push('\n');
                 }
                 Err(e) => {
@@ -6310,6 +6408,43 @@ mod callee_tests {
             extract_callee_from_source("a[b]();", "    at <eval> (eval_script:1:2)"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod css_import_tests {
+    use super::*;
+
+    #[test]
+    fn parses_import_targets_and_expands_file_imports() {
+        assert_eq!(
+            css_import_spans("@import \"a.css\"; p { color: red; } @import url(b.css) screen;"),
+            vec![(0, 16, "a.css".to_string()), (35, 61, "b.css".to_string())]
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "noc-css-import-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("child.css");
+        let parent = dir.join("parent.css");
+        std::fs::write(&child, ".imported { color: #112233; }").unwrap();
+        std::fs::write(&parent, "@import \"child.css\";\n.local { color: red; }").unwrap();
+        let css = std::fs::read_to_string(&parent).unwrap();
+        let mut budget = 0usize;
+        let expanded = expand_css_imports(
+            &css,
+            Some(&format!("file://{}", parent.display())),
+            0,
+            &mut budget,
+        );
+        assert!(expanded.contains(".imported"), "{expanded}");
+        assert!(expanded.contains(".local"), "{expanded}");
+        assert!(!expanded.contains("@import"), "{expanded}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

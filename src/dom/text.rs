@@ -264,24 +264,39 @@ impl Projector<'_> {
             })
             .unwrap_or(false);
         if ordered {
-            let mut n = 0usize;
+            let start = parent
+                .map(|parent| self.attr(parent, "start"))
+                .and_then(|value| value.trim().parse::<i32>().ok())
+                .unwrap_or(1);
+            let mut number = start - 1;
             if let Some(parent) = parent {
                 if let Ok(children) = self.document.children(parent) {
                     for child in children {
-                        if *child == id {
-                            break;
-                        }
-                        if let Ok(node) = self.document.node(*child) {
-                            if let NodeKind::Element(element) = node.kind() {
-                                if element.tag_name == "li" {
-                                    n += 1;
+                        let Ok(node) = self.document.node(*child) else {
+                            continue;
+                        };
+                        if let NodeKind::Element(element) = node.kind() {
+                            if element.tag_name == "li" {
+                                if let Ok(Some(value)) =
+                                    self.document.get_attribute(*child, "value")
+                                {
+                                    if let Ok(parsed) = value.trim().parse::<i32>() {
+                                        number = parsed;
+                                    } else {
+                                        number += 1;
+                                    }
+                                } else {
+                                    number += 1;
+                                }
+                                if *child == id {
+                                    break;
                                 }
                             }
                         }
                     }
                 }
             }
-            format!("{indent}{}. ", n + 1)
+            format!("{indent}{number}. ")
         } else {
             format!("{indent}- ")
         }
@@ -773,6 +788,16 @@ mod tests {
         assert_eq!(host_style.get("display"), Some("block"));
         assert_eq!(host_style.get("margin-top"), Some("4px"));
         assert!(document.matches_selector(light, "::slotted(b)").unwrap());
+    }
+
+    #[test]
+    fn text_projection_ordered_list_start_and_values() {
+        let html = "<ol start='3'><li>third</li><li value='7'>seven</li><li>eight</li></ol>";
+        let document = parse_html(html).expect("parse");
+        let projection = project_text(&document, &parse_stylesheet(""), (80, 24));
+        assert!(projection.text.contains("3. third"), "{}", projection.text);
+        assert!(projection.text.contains("7. seven"), "{}", projection.text);
+        assert!(projection.text.contains("8. eight"), "{}", projection.text);
     }
 
     #[test]

@@ -1740,8 +1740,41 @@ pub fn install_dom_bindings_with_css(
         });
         Object.defineProperty(ElementProto, 'outerHTML', {
             get: function () { return __rust_get_outer_html__(this.__handle__); },
+            set: function (value) {
+                var parent = this.parentNode;
+                if (!parent) return;
+                if (__rust_set_outer_html__(this.__handle__, String(value))) {
+                    __queue_mutation__(parent, {
+                        type: 'childList', target: parent,
+                        addedNodes: [], removedNodes: [this]
+                    });
+                }
+            },
             configurable: true
         });
+        NodeProto.normalize = function () {
+            var child = this.firstChild;
+            while (child) {
+                if (child.nodeType === 3) {
+                    if (!child.data) {
+                        var next = child.nextSibling;
+                        this.removeChild(child);
+                        child = next;
+                        continue;
+                    }
+                    while (child.nextSibling && child.nextSibling.nodeType === 3) {
+                        child.data = child.data + child.nextSibling.data;
+                        this.removeChild(child.nextSibling);
+                    }
+                    child = child.nextSibling;
+                } else {
+                    if (child.nodeType === 1 && typeof child.normalize === 'function') {
+                        child.normalize();
+                    }
+                    child = child.nextSibling;
+                }
+            }
+        };
         Object.defineProperty(NodeProto, 'innerText', {
             get: function () { return this.textContent || ''; },
             set: function (value) { this.textContent = String(value); },
@@ -3682,6 +3715,49 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_set_outer_html__", {
+        let registry = registry.clone();
+        move |handle: f64, html: String| -> bool {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return false;
+            };
+            let parent = {
+                let document = registry.document.borrow();
+                document.parent(id).ok().flatten()
+            };
+            let Some(parent) = parent else {
+                return false;
+            };
+            let wrapper = format!("<!doctype html><html><body>{html}</body></html>");
+            let Ok(parsed) = crate::dom::parse_html(&wrapper) else {
+                return false;
+            };
+            let parsed_body = parsed
+                .query_selector(parsed.root(), "body")
+                .ok()
+                .flatten()
+                .unwrap_or(parsed.root());
+            let children = parsed
+                .children(parsed_body)
+                .map(|children| children.to_vec())
+                .unwrap_or_default();
+            let mut document = registry.document.borrow_mut();
+            let mut imported = Vec::new();
+            for child in children {
+                if let Ok(node) = document.import_node(&parsed, child, true) {
+                    imported.push(node);
+                }
+            }
+            for node in imported {
+                if document.insert_before(parent, node, Some(id)).is_err() {
+                    let _ = document.remove_child(parent, node);
+                }
+            }
+            let _ = document.remove_child(parent, id);
+            true
+        }
+    });
+
     native!("__rust_get_outer_html__", {
         let registry = registry.clone();
         move |handle: f64| -> String {
@@ -4285,6 +4361,38 @@ mod tests {
             .expect("host");
         let shadow = document.shadow_root_for_host(host).expect("shadow root");
         assert_eq!(document.adopted_styles(shadow), Some("p { color: blue; }"));
+    }
+
+    #[test]
+    fn js_outer_html_setter_and_normalize() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        let result: String = context.with(|ctx| {
+            install_dom_bindings_for_html(
+                &ctx,
+                "<html><body><div id=\"host\"><span>old</span></div></body></html>",
+            )
+            .expect("install");
+            ctx.eval::<String, _>(
+                r#"
+                    const host = document.getElementById('host');
+                    host.outerHTML = '<p>one</p><p>two</p>';
+                    const n = document.createElement('div');
+                    n.appendChild(document.createTextNode('a'));
+                    n.appendChild(document.createTextNode('b'));
+                    n.appendChild(document.createTextNode(''));
+                    n.normalize();
+                    [
+                        document.querySelectorAll('p').length,
+                        document.body.textContent.trim(),
+                        n.childNodes.length,
+                        n.textContent
+                    ].join('|');
+                    "#,
+            )
+            .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)))
+        });
+        assert_eq!(result, "2|onetwo|1|ab");
     }
 
     #[test]

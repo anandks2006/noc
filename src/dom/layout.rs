@@ -60,6 +60,8 @@ pub struct LayoutNode {
     pub bottom: Option<i32>,
     pub specified_width: i32,
     pub specified_height: i32,
+    /// `<ol start>` or `<li value>` when explicitly provided.
+    pub list_value: Option<i32>,
     pub children: Vec<LayoutNode>,
 }
 
@@ -90,6 +92,7 @@ impl LayoutNode {
             bottom: None,
             specified_width: 0,
             specified_height: 0,
+            list_value: None,
             children: Vec::new(),
         }
     }
@@ -230,6 +233,14 @@ fn layout_node(
         NodeKind::Element(element) => {
             let tag = element.tag_name.clone();
             node.tag = Some(tag.clone());
+            if matches!(tag.as_str(), "ol" | "li") {
+                let attr = if tag == "ol" { "start" } else { "value" };
+                node.list_value = document
+                    .get_attribute(node_id, attr)
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.trim().parse::<i32>().ok());
+            }
             if tag == "img" {
                 if visible {
                     let alt = document
@@ -1488,7 +1499,7 @@ fn own_text(node: &LayoutNode) -> String {
 fn render_list_item(
     node: &LayoutNode,
     ordered: bool,
-    index: usize,
+    index: i32,
     depth: usize,
     lines: &mut Vec<String>,
 ) {
@@ -1534,11 +1545,22 @@ fn render_layout_node(node: &LayoutNode, lines: &mut Vec<String>, list_depth: us
             "ul" | "ol" => {
                 let ordered = tag == "ol";
                 let depth = list_depth + 1;
-                let mut index = 0usize;
+                let mut index = if ordered {
+                    node.list_value.unwrap_or(1)
+                } else {
+                    0
+                };
                 for child in &node.children {
                     if child.tag.as_deref() == Some("li") {
-                        index += 1;
+                        if ordered {
+                            if let Some(value) = child.list_value {
+                                index = value;
+                            }
+                        }
                         render_list_item(child, ordered, index, depth, lines);
+                        if ordered {
+                            index += 1;
+                        }
                     } else if child.tag.is_some() {
                         render_layout_node(child, lines, list_depth);
                     }
@@ -1808,6 +1830,17 @@ mod tests {
         // 20 - 8 - 1 gap = 11 extra between the two items.
         assert_eq!(between.children[0].x, 0);
         assert_eq!(between.children[1].x, 16);
+    }
+
+    #[test]
+    fn ordered_list_start_and_li_value_are_honoured() {
+        let html = "<ol start=\"3\"><li>third</li><li value=\"7\">seven</li><li>eight</li></ol>";
+        let document = parse_html(html).expect("parse");
+        let tree = layout_document(&document, &Stylesheet::new(), (80, 24));
+        let text = tree.to_text_lines().join("\n");
+        assert!(text.contains("3. third"), "{text}");
+        assert!(text.contains("7. seven"), "{text}");
+        assert!(text.contains("8. eight"), "{text}");
     }
 
     #[test]

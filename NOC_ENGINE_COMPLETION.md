@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-20 (session 65)
+Last updated: 2026-12-20 (session 66)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -714,6 +714,24 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - **Limits:** AppContainer is opt-in; loopback networking and profile path
   access under AppContainer may need Windows loopback-exemption/ACL policy,
   and Linux namespaces remain unimplemented (Landlock write confinement exists).
+
+## Session 66 changes (Text compatibility fills: @import, list numbering, outerHTML/normalize)
+
+- **CSS `@import` expansion.** Stylesheet text from inline `<style>` and fetched
+  external sheets now recursively expands `@import "..."` / `@import url(...)`
+  targets (relative to the sheet URL, including file:// paths), with depth 6 and
+  8 MiB total import budget. Unit test covers parsing targets and file imports.
+- **Ordered list numbering.** `TextProjection` and `LayoutTree::to_text_lines`
+  now honor `<ol start>` and `<li value>` when emitting markers, consistent
+  between Text and semantic layout; added tests in both modules.
+- **DOM compatibility.** Added `outerHTML` setter (native parse/import/replace
+  with mutation notification) and `Node.normalize()` (adjacent text merge/empty
+  text cleanup); added JS binding test.
+- **Verification:** 100 lib + 27 bin + 128 integration + 7 worker passed on
+  Windows; clippy and fmt clean.
+- **Remaining Text gaps:** full browser API surface, CSS cascade/pseudo-state
+  fidelity, complex layout/media/iframes/canvas/WebGL, broad authenticated SPA
+  coverage, and tests for live-site breadth.
 
 ## Subsystem A - Networking
 
