@@ -1,6 +1,24 @@
 # NOC Spike — Progress Log
 
-## Status: Session 50 - MutationObserver, Custom Elements, Shadow DOM basics (2026-12-01)
+## Status: Session 51 - Rust-DOM pipeline path (2026-12-01)
+
+---
+
+## Session 51 - 2026-12-01
+
+Added the first Rust-DOM live pipeline path.
+
+- **NOC_RUST_DOM=1** makes the non-interactive pipeline bootstrap the Rust DOM via handle-based bindings instead of the JS mock. A minimal runtime shim supplies window/location/URL/console/load hooks. Inline scripts mutate the Rust DOM and final text/rendered text come from Rust text_content + Stylesheet/LayoutTree.
+- Test: inline script mutates the Rust DOM and renders through shared layout.
+- Interactive TUI, fetch, modules, and full browser API coverage still use the JS mock; the next step is the interactive switchover.
+
+Verification:
+`text
+cargo test --offline -j 1
+  66 lib + 24 noc bin + 122 integration + 4 worker passed
+  2 ignored real-site tests passed (React + Svelte TodoMVC)
+cargo clippy --offline -j 1 --all-targets -- -D warnings  clean
+`
 
 ---
 
@@ -2549,6 +2567,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 - **Session 3**: Real wall-clock `setTimeout`/`clearTimeout` with `Instant` (`6 passed, 0 failed`).
 - **Session 2**: Refactored to `src/lib.rs` + `src/main.rs`; `createElement`/`appendChild`/`querySelector` (`4 passed, 0 failed`).
 - **Session 1**: Initial `noc-spike` proof of concept (`static.html` and `dynamic.html`).
+
+
 
 
 

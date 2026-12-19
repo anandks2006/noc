@@ -53,10 +53,9 @@ the DOM API/prototypes are installed from JavaScript; this avoids rquickjs
 `This`/`Ctx` capture-lifetime problems. Wrapper identity is cached per handle,
 and JavaScript DOM mutations update the Rust document directly.
 
-The live page pipeline still uses the JavaScript mock DOM. The next steps are
-Phase 4 (events, MutationObserver, Custom Elements, Shadow DOM on the Rust
-core) and Phase 7 (Text Mode consuming the shared layout), followed by a
-behind-a-flag live-engine switchover and comparison run.
+The live page pipeline still uses the JavaScript mock DOM by default; a
+non-interactive Rust-DOM path exists behind `NOC_RUST_DOM=1`. The interactive
+session, fetch/module surface, and Text Mode renderer still need to switch.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently

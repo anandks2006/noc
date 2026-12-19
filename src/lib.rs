@@ -106,6 +106,19 @@ thread_local! {
     static INITIAL_LOAD_PHASE: Cell<bool> = const { Cell::new(false) };
 }
 
+thread_local! {
+    static RUST_DOM_FORCE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn rust_dom_enabled() -> bool {
+    RUST_DOM_FORCE.with(|c| c.get()) || std::env::var_os("NOC_RUST_DOM").is_some()
+}
+
+#[cfg(test)]
+fn set_rust_dom_force(active: bool) {
+    RUST_DOM_FORCE.with(|c| c.set(active));
+}
+
 pub(crate) fn set_initial_load_phase(active: bool) {
     INITIAL_LOAD_PHASE.with(|c| c.set(active));
 }
@@ -8702,6 +8715,14 @@ fn run_pipeline_inner_ext(
     // interactive command. Give them the larger load budget; the guard is
     // dropped once the load event has fired.
     let initial_load_phase = InitialLoadPhaseGuard::enter();
+    let rust_dom = rust_dom_enabled() && driver.is_none();
+    let rust_doc: Option<Rc<RefCell<crate::dom::Document>>> = if rust_dom {
+        let document = crate::dom::parse_html(html)
+            .map_err(|error| anyhow::anyhow!("Rust DOM parse failed: {error}"))?;
+        Some(Rc::new(RefCell::new(document)))
+    } else {
+        None
+    };
     // Opt-in phase profiler: `NOC_TRACE_TIMING=1` separates parsing, script
     // fetch/eval, settle, module wait, readiness, and rendering. It is
     // diagnostic only and never changes behavior.
@@ -10606,12 +10627,23 @@ WebSocket.prototype.close = function (code, reason) {
     );
 };
 "#;
-            let bootstrap = format!(
-                "{}\n{}\n{}",
-                dom_mock_js(&node_records_js, &static_text, &css_text),
-                fetch_shim,
-                extra_js.unwrap_or("")
-            );
+            let bootstrap = if let Some(document) = &rust_doc {
+                crate::dom::install_dom_bindings(&ctx, document.clone()).map_err(|error| {
+                    anyhow::anyhow!("Rust DOM binding install failed: {error}")
+                })?;
+                format!(
+                    "{}\n{}",
+                    include_str!("dom/rust_runtime_shim.js"),
+                    extra_js.unwrap_or("")
+                )
+            } else {
+                format!(
+                    "{}\n{}\n{}",
+                    dom_mock_js(&node_records_js, &static_text, &css_text),
+                    fetch_shim,
+                    extra_js.unwrap_or("")
+                )
+            };
 
             if let Err(error) = ctx.eval::<(), _>(bootstrap) {
                 let message = qjs_error_string(&ctx, error);
@@ -10793,10 +10825,26 @@ WebSocket.prototype.close = function (code, reason) {
             phase!("interactive ready");
 
             // ── 7. Read back final innerText + rendered visible text ─────────────
-            let result: String = ctx.eval("__read_inner_text__()")?;
-            let rendered: String = ctx
-                .eval("__render_visible_text__()")
-                .unwrap_or_else(|_| result.clone());
+            let (result, rendered) = if let Some(document) = &rust_doc {
+                let document = document.borrow();
+                let root = document.root();
+                let body = document
+                    .query_selector(root, "body")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(root);
+                let result = document.text_content(body).unwrap_or_default();
+                let stylesheet = crate::dom::parse_stylesheet(&css_text);
+                let tree = crate::dom::layout_document(&document, &stylesheet, (1200, 800));
+                let rendered = tree.to_text_lines().join("\n");
+                (result, rendered)
+            } else {
+                let result: String = ctx.eval("__read_inner_text__()")?;
+                let rendered: String = ctx
+                    .eval("__render_visible_text__()")
+                    .unwrap_or_else(|_| result.clone());
+                (result, rendered)
+            };
             phase!("final render");
             Ok((result, rendered))
         },
@@ -11238,5 +11286,24 @@ mod http_cache_tests {
         server.join().expect("server");
         assert!(saw_conditional.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod rust_dom_pipeline_tests {
+    use super::{run_pipeline_inner_ext, set_rust_dom_force};
+
+    #[test]
+    fn rust_dom_pipeline_runs_inline_script_and_layout() {
+        set_rust_dom_force(true);
+        let html = r#"<html><body><div id="app"></div><script>
+            document.getElementById('app').textContent = 'hello-rust-dom';
+        </script></body></html>"#;
+        let (text, rendered, _) =
+            run_pipeline_inner_ext(html, None, false, None, None, None)
+                .expect("rust DOM pipeline");
+        set_rust_dom_force(false);
+        assert!(text.contains("hello-rust-dom"), "text was {text:?}");
+        assert!(rendered.contains("hello-rust-dom"), "rendered was {rendered:?}");
     }
 }

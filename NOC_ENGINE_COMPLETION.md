@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-01 (session 50)
+Last updated: 2026-12-01 (session 51)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -260,6 +260,21 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - Still pending: live-engine switchover, full Shadow DOM/slots, Phase 7 text
   layout consumption, and Phase 8.
 
+## Session 51 changes (Rust-DOM pipeline path)
+
+- **`NOC_RUST_DOM=1` non-interactive pipeline path.** `run_pipeline_inner_ext`
+  can now bootstrap the Rust DOM via `install_dom_bindings` instead of the JS
+  mock DOM. A minimal runtime shim (`src/dom/rust_runtime_shim.js`) supplies
+  `window`, `location`, `URL`/`URLSearchParams`, console, window events, and
+  the module/load hooks. Inline scripts run against the Rust bindings, and the
+  final text + rendered text come from Rust `text_content` and
+  `Stylesheet`/`LayoutTree`.
+- **Tests:** Rust-DOM pipeline runs an inline script that mutates the Rust DOM
+  and renders through the shared layout engine.
+- **Scope:** the path is currently only used when there is no interactive
+  driver. The TUI/reader/worker session still uses the JS mock DOM. Fetch,
+  modules, and the full browser API surface are not yet complete in Rust mode.
+
 ## Subsystem A - Networking
 
 Implemented:
@@ -478,7 +493,7 @@ Last executed in this session:
 
 ```text
 cargo test --offline -j 1
-  65 lib + 24 noc bin + 122 integration + 4 worker passed
+  66 lib + 24 noc bin + 122 integration + 4 worker passed
   2 ignored real-site tests passed (React + Svelte TodoMVC, explicit run)
 cargo clippy --offline -j 1 --all-targets -- -D warnings
   clean

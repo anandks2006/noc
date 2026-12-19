@@ -242,6 +242,11 @@ cargo run --offline --bin noc -- --smoke <url>    # load, print elements, type o
   JavaScript-installed prototypes/accessors. Wrapper identity is cached per
   handle; mutations go straight into the Rust document. Not yet wired into the
   live page pipeline.
+- **Non-interactive Rust-DOM pipeline.** `NOC_RUST_DOM=1` bootstraps the Rust
+  DOM in `run_pipeline` (no interactive driver), runs inline scripts against
+  the handle-based bindings, and reads final/rendered text from Rust
+  `text_content` + `Stylesheet`/`LayoutTree`. TUI sessions, fetch/modules, and
+  full API coverage still use the JS mock.
 - Module readiness: `load` waits for async module evaluation promises, bounded
   by `NOC_MODULE_SETTLE_MS` (default 1000, `0` skips). Rejections and a
   deadline expiry are recorded in `__noc_errors__`; neither hangs the page.
