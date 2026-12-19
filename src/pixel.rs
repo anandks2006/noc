@@ -208,7 +208,8 @@ mod tests {
         assert!(ppm.starts_with(b"P6\n24 10\n255\n"));
         let pixels = &ppm[b"P6\n24 10\n255\n".len()..];
         assert_eq!(pixels.len(), 24 * 10 * 3);
-        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [0, 0, 255]));
-        assert!(pixels.chunks_exact(3).any(|pixel| pixel == [255, 255, 255]));
+        let (chunks, _) = pixels.as_chunks::<3>();
+        assert!(chunks.iter().any(|pixel| *pixel == [0, 0, 255]));
+        assert!(chunks.iter().any(|pixel| *pixel == [255, 255, 255]));
     }
 }
