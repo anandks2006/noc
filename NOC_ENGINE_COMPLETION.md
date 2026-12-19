@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-20 (session 67)
+Last updated: 2026-12-20 (session 68)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -748,6 +748,17 @@ style computation, layout, text-renderer migration, visual/reader modes.
   duration/currentTime, and Element/Document fullscreen Promise methods.
   Added JS binding test.
 - **Verification:** 102 lib + 27 bin + 128 integration + 7 worker passed on
+  Windows; clippy and fmt clean.
+
+## Session 68 changes (document title/collections + collection namedItem)
+
+- Added `Document.title` getter/setter (creates/updates `<title>`), plus
+  `document.forms`, `images`, `links`, `scripts`, `embeds`, `plugins`,
+  `anchors`, and `applets` collection getters.
+- Added HTMLCollection-style `namedItem()` to node-list results (matches
+  element `id` or `name`), alongside `.item()`.
+- Added JS binding test covering title mutation and collection APIs.
+- **Verification:** 103 lib + 27 bin + 128 integration + 7 worker passed on
   Windows; clippy and fmt clean.
 
 ## Subsystem A - Networking

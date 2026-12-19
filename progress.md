@@ -1,6 +1,17 @@
 # NOC Spike - Progress Log
 
-## Status: Session 67 - pseudo-state CSS + canvas/dialog/media/fullscreen compat (2026-12-20)
+## Status: Session 68 - document title/collections + collection namedItem (2026-12-20)
+
+---
+
+## Session 68 - 2026-12-20
+
+- **Document APIs:** `document.title` getter/setter, document collections (`forms`, `images`, `links`, `scripts`, `embeds`, `plugins`, `anchors`, `applets`) and collection `namedItem()` on node-list results; JS binding test.
+- **Verification:** 103 lib + 27 bin + 128 integration + 7 worker pass on Windows; clippy/fmt clean.
+
+---
+
+## Session 67 - pseudo-state CSS + canvas/dialog/media/fullscreen compat (2026-12-20)
 
 ---
 

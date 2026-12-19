@@ -389,6 +389,15 @@ pub fn install_dom_bindings_with_css(
                 index = Number(index);
                 return index >= 0 && index < this.length ? this[index] : null;
             };
+            result.namedItem = function (name) {
+                name = String(name);
+                for (var i = 0; i < this.length; i++) {
+                    var node = this[i];
+                    if (!node || node.nodeType !== 1) continue;
+                    if (node.id === name || node.getAttribute('name') === name) return node;
+                }
+                return null;
+            };
             return result;
         }
         NodeProto.querySelectorAll = function (selector) {
@@ -498,6 +507,33 @@ pub fn install_dom_bindings_with_css(
         Object.defineProperty(DocumentProto, 'documentElement', { get: function () { return this.__documentElement__(); } });
         Object.defineProperty(DocumentProto, 'head', { get: function () { return this.__head__(); } });
         Object.defineProperty(DocumentProto, 'body', { get: function () { return this.__body__(); } });
+        Object.defineProperty(DocumentProto, 'title', {
+            get: function () {
+                var title = this.querySelector('title');
+                return title ? String(title.textContent || '').trim() : '';
+            },
+            set: function (value) {
+                var text = String(value);
+                var title = this.querySelector('title');
+                if (!title) {
+                    title = this.createElement('title');
+                    var head = this.head;
+                    if (head) head.appendChild(title);
+                }
+                title.textContent = text;
+            },
+            configurable: true
+        });
+        function __document_collection__(selector) {
+            return { get: function () { return this.querySelectorAll(selector); } };
+        }
+        [
+            ['forms', 'form'], ['images', 'img'], ['links', 'a[href]'],
+            ['scripts', 'script'], ['embeds', 'embed'], ['plugins', 'embed'],
+            ['anchors', 'a[name]'], ['applets', 'applet']
+        ].forEach(function (pair) {
+            Object.defineProperty(DocumentProto, pair[0], __document_collection__(pair[1]));
+        });
 
         // Event system. Listener storage is keyed by the stable node handle;
         // propagation paths are computed by Rust so moved/detached nodes behave
@@ -4494,6 +4530,35 @@ mod tests {
             .expect("host");
         let shadow = document.shadow_root_for_host(host).expect("shadow root");
         assert_eq!(document.adopted_styles(shadow), Some("p { color: blue; }"));
+    }
+
+    #[test]
+    fn js_document_title_and_collections() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        let result: String = context.with(|ctx| {
+            install_dom_bindings_for_html(
+                &ctx,
+                "<html><head><title>Old</title></head><body><form name='f1'></form><img id='pic'><a href='/x'>x</a><a name='anchor'>a</a></body></html>",
+            )
+            .expect("install");
+            ctx.eval::<String, _>(
+                r#"
+                document.title = 'New Title';
+                [
+                    document.title,
+                    document.forms.length,
+                    document.forms.namedItem('f1') === document.forms[0],
+                    document.images.length,
+                    document.links.length,
+                    document.anchors.length,
+                    document.scripts.length
+                ].join('|');
+                "#,
+            )
+            .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)))
+        });
+        assert_eq!(result, "New Title|1|true|1|1|1|0");
     }
 
     #[test]
