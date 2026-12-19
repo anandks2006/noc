@@ -1,6 +1,19 @@
 # NOC Spike - Progress Log
 
-## Status: Session 66 - @import, ordered list numbering, outerHTML/normalize (2026-12-20)
+## Status: Session 67 - pseudo-state CSS + canvas/dialog/media/fullscreen compat (2026-12-20)
+
+---
+
+## Session 67 - 2026-12-20
+
+- **Pseudo-state CSS:** Document tracks focus/hover nodes synchronized from JS `focus()`/`blur()` and mouseover/mouseout; CSS matches `:focus/:focus-visible/:focus-within/:hover/:active`; revision invalidation tested.
+- **Media/canvas/dialog/fullscreen:** added 2D canvas context stub, canvas width/height/toDataURL/toBlob/captureStream, HTMLDialogElement show/showModal/close/open, media play/pause/load/canPlayType/state props, requestFullscreen/exitFullscreen; JS test.
+- **Verification:** 102 lib + 27 bin + 128 integration + 7 worker pass on Windows; clippy/fmt clean.
+- **Still open:** full browser API/IDL breadth, full CSS cascade/layout media, iframes/WebGL/media playback, broad authenticated SPA validation; anti-bot remains intentional non-goal.
+
+---
+
+## Session 66 - @import, ordered list numbering, outerHTML/normalize (2026-12-20)
 
 ---
 

@@ -103,6 +103,9 @@ pub struct Document {
     /// Constructable/adopted stylesheet text keyed by document root or shadow
     /// root. Scoped to that tree during style computation.
     adopted_styles: HashMap<NodeId, String>,
+    /// Interactive UI state used by CSS `:focus`/`:hover` pseudo-classes.
+    focus_node: Option<NodeId>,
+    hover_node: Option<NodeId>,
 }
 
 struct Snapshot {
@@ -131,6 +134,8 @@ impl Document {
             next_interactive_index: 0,
             shadow_roots: HashMap::new(),
             adopted_styles: HashMap::new(),
+            focus_node: None,
+            hover_node: None,
         };
         let root = document.alloc(NodeKind::Document)?;
         document.root = root;
@@ -922,6 +927,36 @@ impl Document {
 
     pub fn adopted_styles(&self, root: NodeId) -> Option<&str> {
         self.adopted_styles.get(&root).map(String::as_str)
+    }
+
+    pub fn set_focus_node(&mut self, node: Option<NodeId>) -> Result<()> {
+        if let Some(id) = node {
+            self.node(id)?;
+        }
+        if self.focus_node != node {
+            self.focus_node = node;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn focus_node(&self) -> Option<NodeId> {
+        self.focus_node
+    }
+
+    pub fn set_hover_node(&mut self, node: Option<NodeId>) -> Result<()> {
+        if let Some(id) = node {
+            self.node(id)?;
+        }
+        if self.hover_node != node {
+            self.hover_node = node;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn hover_node(&self) -> Option<NodeId> {
+        self.hover_node
     }
 
     /// All `(host, shadow_root)` pairs currently attached to elements.
@@ -1876,6 +1911,16 @@ fn matches_pseudo(
             arg.split_whitespace()
                 .any(|wanted| parts.split_whitespace().any(|part| part == wanted))
         }
+        "focus" | "focus-visible" => document.focus_node() == Some(node_id),
+        "focus-within" => document
+            .focus_node()
+            .map(|focus| document.contains(node_id, focus).unwrap_or(false))
+            .unwrap_or(false),
+        "hover" => document
+            .hover_node()
+            .map(|hover| document.contains(node_id, hover).unwrap_or(false))
+            .unwrap_or(false),
+        "active" => document.hover_node() == Some(node_id),
         "link" | "any-link" => element.tag_name == "a" && element.attributes.contains("href"),
         "checked" => {
             element.attributes.contains("checked")

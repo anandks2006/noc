@@ -1,6 +1,6 @@
 # NOC Engine Completion Report
 
-Last updated: 2026-12-20 (session 66)
+Last updated: 2026-12-20 (session 67)
 
 This is the living subsystem report for the shared browser engine. It records
 what exists in the repository, what was actually tested, and what is still
@@ -732,6 +732,23 @@ style computation, layout, text-renderer migration, visual/reader modes.
 - **Remaining Text gaps:** full browser API surface, CSS cascade/pseudo-state
   fidelity, complex layout/media/iframes/canvas/WebGL, broad authenticated SPA
   coverage, and tests for live-site breadth.
+
+## Session 67 changes (pseudo-state CSS, canvas/dialog/media/fullscreen compat)
+
+- **Focus/hover pseudo-classes in the shared CSS engine.** `Document` tracks
+  focus and hover nodes (native bindings called from `focus()`/`blur()` and
+  mouseover/mouseout dispatch); `matches_pseudo` handles `:focus`,
+  `:focus-visible`, `:focus-within`, `:hover`, and `:active`, and changing state
+  bumps document revision so computed-style/layout caches invalidate.
+  Added computed-style test for input focus/hover and ancestor focus-within.
+- **Canvas/dialog/media/fullscreen compatibility.** Added a 2D canvas context
+  stub (common drawing no-ops, gradients, measureText, ImageData, toDataURL,
+  toBlob, captureStream), `HTMLDialogElement.show/showModal/close/open` mapped
+  for `<dialog>`, `HTMLMediaElement` play/pause/load/canPlayType/paused/ended/
+  duration/currentTime, and Element/Document fullscreen Promise methods.
+  Added JS binding test.
+- **Verification:** 102 lib + 27 bin + 128 integration + 7 worker passed on
+  Windows; clippy and fmt clean.
 
 ## Subsystem A - Networking
 

@@ -801,6 +801,41 @@ mod tests {
     }
 
     #[test]
+    fn focus_and_hover_pseudo_classes_affect_computed_style() {
+        let mut document =
+            parse_html("<html><body><div id='wrap'><input id='q'></div></body></html>")
+                .expect("parse");
+        let input = document
+            .query_selector(document.root(), "#q")
+            .unwrap()
+            .unwrap();
+        let wrap = document
+            .query_selector(document.root(), "#wrap")
+            .unwrap()
+            .unwrap();
+        let sheet = parse_stylesheet(
+            "input:focus { color: #ff0000; } div:focus-within { margin-top: 2px; } input:hover { font-weight: bold; }",
+        );
+        assert_eq!(
+            crate::dom::compute_style(&document, &sheet, input, (80, 24)).get("color"),
+            None
+        );
+        document.set_focus_node(Some(input)).unwrap();
+        document.set_hover_node(Some(input)).unwrap();
+        let input_style = crate::dom::compute_style(&document, &sheet, input, (80, 24));
+        assert_eq!(input_style.get("color"), Some("#ff0000"));
+        assert_eq!(input_style.get("font-weight"), Some("bold"));
+        let wrap_style = crate::dom::compute_style(&document, &sheet, wrap, (80, 24));
+        assert_eq!(wrap_style.get("margin-top"), Some("2px"));
+        document.set_focus_node(None).unwrap();
+        document.set_hover_node(None).unwrap();
+        assert_eq!(
+            crate::dom::compute_style(&document, &sheet, input, (80, 24)).get("color"),
+            None
+        );
+    }
+
+    #[test]
     fn text_projection_shows_live_form_values() {
         let html = "<html><body><input id='q' value='initial'><input id='c' type='checkbox'></body></html>";
         let mut document = parse_html(html).expect("parse");

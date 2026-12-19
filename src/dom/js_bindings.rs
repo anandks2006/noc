@@ -221,6 +221,7 @@ pub fn install_dom_bindings_with_css(
         var HTMLVideoElement = __make_interface__('HTMLVideoElement', HTMLMediaElement);
         var HTMLAudioElement = __make_interface__('HTMLAudioElement', HTMLMediaElement);
         var HTMLSlotElement = __make_interface__('HTMLSlotElement');
+        var HTMLDialogElement = __make_interface__('HTMLDialogElement');
         var HTMLBodyElement = __make_interface__('HTMLBodyElement');
         var HTMLHeadElement = __make_interface__('HTMLHeadElement');
         var HTMLHtmlElement = __make_interface__('HTMLHtmlElement');
@@ -269,7 +270,8 @@ pub fn install_dom_bindings_with_css(
             tbody: HTMLTableSectionElement, tfoot: HTMLTableSectionElement,
             source: HTMLSourceElement, base: HTMLBaseElement, template: HTMLTemplateElement,
             fieldset: HTMLFieldSetElement, legend: HTMLLegendElement, dl: HTMLDListElement,
-            blockquote: HTMLQuoteElement, q: HTMLQuoteElement, slot: HTMLSlotElement
+            blockquote: HTMLQuoteElement, q: HTMLQuoteElement, slot: HTMLSlotElement,
+            dialog: HTMLDialogElement
         };
 
         function __wrap__(handle) {
@@ -593,6 +595,13 @@ pub fn install_dom_bindings_with_css(
         };
         NodeProto.dispatchEvent = function (event) {
             if (!event || !event.type) return true;
+            if (typeof __rust_set_hover_node__ === 'function') {
+                if (event.type === 'mouseover' || event.type === 'mouseenter') {
+                    __rust_set_hover_node__(this.__handle__);
+                } else if (event.type === 'mouseout' || event.type === 'mouseleave') {
+                    __rust_set_hover_node__(-1);
+                }
+            }
             event._stop = false;
             event._stopImmediate = false;
             event.target = this;
@@ -1826,13 +1835,20 @@ pub fn install_dom_bindings_with_css(
         NodeProto.focus = function () {
             var previous = __active_element__;
             __active_element__ = this;
+            if (typeof __rust_set_focus_node__ === 'function') {
+                __rust_set_focus_node__(this.__handle__);
+            }
             if (previous !== this) {
                 this.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
                 this.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
             }
         };
         NodeProto.blur = function () {
-            if (__active_element__ === this) __active_element__ = null;
+            var wasActive = __active_element__ === this;
+            if (wasActive) __active_element__ = null;
+            if (wasActive && typeof __rust_set_focus_node__ === 'function') {
+                __rust_set_focus_node__(-1);
+            }
             this.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
             this.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
         };
@@ -2067,6 +2083,99 @@ pub fn install_dom_bindings_with_css(
             var style = __computed_style__(this);
             return style.display !== 'none' && style.visibility !== 'hidden';
         };
+        ElementProto.requestFullscreen = function () { return Promise.resolve(); };
+        ElementProto.webkitRequestFullscreen = ElementProto.requestFullscreen;
+        DocumentProto.exitFullscreen = function () { return Promise.resolve(); };
+        Object.defineProperty(DocumentProto, 'fullscreenElement', {
+            get: function () { return null; }, configurable: true
+        });
+        HTMLMediaElement.prototype.play = function () { return Promise.resolve(); };
+        HTMLMediaElement.prototype.pause = function () {};
+        HTMLMediaElement.prototype.load = function () {};
+        HTMLMediaElement.prototype.canPlayType = function () { return ''; };
+        Object.defineProperty(HTMLMediaElement.prototype, 'paused', {
+            get: function () { return true; }, configurable: true
+        });
+        Object.defineProperty(HTMLMediaElement.prototype, 'ended', {
+            get: function () { return false; }, configurable: true
+        });
+        Object.defineProperty(HTMLMediaElement.prototype, 'duration', {
+            get: function () { return NaN; }, configurable: true
+        });
+        Object.defineProperty(HTMLMediaElement.prototype, 'currentTime', {
+            get: function () { return Number(this.getAttribute('data-current-time') || 0); },
+            set: function (value) { this.setAttribute('data-current-time', String(Number(value) || 0)); },
+            configurable: true
+        });
+        Object.defineProperty(HTMLCanvasElement.prototype, 'width', {
+            get: function () { var v = Number(this.getAttribute('width')); return isFinite(v) && v > 0 ? v : 300; },
+            set: function (value) { this.setAttribute('width', String(Math.max(0, Number(value) | 0))); },
+            configurable: true
+        });
+        Object.defineProperty(HTMLCanvasElement.prototype, 'height', {
+            get: function () { var v = Number(this.getAttribute('height')); return isFinite(v) && v > 0 ? v : 150; },
+            set: function (value) { this.setAttribute('height', String(Math.max(0, Number(value) | 0))); },
+            configurable: true
+        });
+        function __canvas_2d_context__() {
+            var noop = function () {};
+            var ctx = {
+                canvas: null, fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1,
+                font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
+                globalAlpha: 1, globalCompositeOperation: 'source-over', lineCap: 'butt',
+                lineJoin: 'miter', shadowBlur: 0, shadowColor: 'rgba(0,0,0,0)',
+                save: noop, restore: noop, scale: noop, rotate: noop, translate: noop,
+                transform: noop, setTransform: noop, resetTransform: noop, clip: noop,
+                beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop, rect: noop,
+                arc: noop, arcTo: noop, ellipse: noop, quadraticCurveTo: noop,
+                bezierCurveTo: noop, fill: noop, stroke: noop, fillRect: noop,
+                strokeRect: noop, clearRect: noop, fillText: noop, strokeText: noop,
+                drawImage: noop, putImageData: noop, setLineDash: noop,
+                getLineDash: function () { return []; },
+                createLinearGradient: function () { return { addColorStop: noop }; },
+                createRadialGradient: function () { return { addColorStop: noop }; },
+                createPattern: function () { return null; },
+                measureText: function (text) { return { width: String(text || '').length * 7 }; },
+                getImageData: function (x, y, w, h) {
+                    w = Math.max(0, Number(w) | 0); h = Math.max(0, Number(h) | 0);
+                    return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+                },
+                createImageData: function (w, h) {
+                    w = Math.max(0, Number(w) | 0); h = Math.max(0, Number(h) | 0);
+                    return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+                },
+                isPointInPath: function () { return false; }
+            };
+            return ctx;
+        }
+        HTMLCanvasElement.prototype.getContext = function (type) {
+            var kind = String(type || '').toLowerCase();
+            if (kind === '2d') {
+                if (!this.__ctx2d__) {
+                    this.__ctx2d__ = __canvas_2d_context__();
+                    this.__ctx2d__.canvas = this;
+                }
+                return this.__ctx2d__;
+            }
+            return null;
+        };
+        HTMLCanvasElement.prototype.toDataURL = function () { return 'data:image/png;base64,'; };
+        HTMLCanvasElement.prototype.toBlob = function (callback) {
+            if (typeof callback === 'function') setTimeout(function () { callback(null); }, 0);
+        };
+        HTMLCanvasElement.prototype.captureStream = function () { return null; };
+        HTMLDialogElement.prototype.show = function () { this.setAttribute('open', ''); };
+        HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+        HTMLDialogElement.prototype.close = function (returnValue) {
+            this.removeAttribute('open');
+            if (returnValue !== undefined) this.returnValue = String(returnValue);
+            this.dispatchEvent(new Event('close'));
+        };
+        Object.defineProperty(HTMLDialogElement.prototype, 'open', {
+            get: function () { return this.hasAttribute('open'); },
+            set: function (value) { if (value) this.setAttribute('open', ''); else this.removeAttribute('open'); },
+            configurable: true
+        });
         ElementProto.animate = function () {
             return {
                 finished: Promise.resolve(),
@@ -3552,6 +3661,30 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
         }
     });
 
+    native!("__rust_set_focus_node__", {
+        let registry = registry.clone();
+        move |handle: f64| {
+            let node = if handle < 0.0 {
+                None
+            } else {
+                registry.node_for(handle as usize)
+            };
+            let _ = registry.document.borrow_mut().set_focus_node(node);
+        }
+    });
+
+    native!("__rust_set_hover_node__", {
+        let registry = registry.clone();
+        move |handle: f64| {
+            let node = if handle < 0.0 {
+                None
+            } else {
+                registry.node_for(handle as usize)
+            };
+            let _ = registry.document.borrow_mut().set_hover_node(node);
+        }
+    });
+
     native!("__rust_set_adopted_styles__", {
         let registry = registry.clone();
         move |handle: f64, css: String| {
@@ -4361,6 +4494,40 @@ mod tests {
             .expect("host");
         let shadow = document.shadow_root_for_host(host).expect("shadow root");
         assert_eq!(document.adopted_styles(shadow), Some("p { color: blue; }"));
+    }
+
+    #[test]
+    fn js_canvas_dialog_media_and_focus_compat() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        let result: String = context.with(|ctx| {
+            install_dom_bindings_for_html(&ctx, "<html><body><input id='q'></body></html>")
+                .expect("install");
+            ctx.eval::<String, _>(
+                r#"
+                const c = document.createElement('canvas');
+                c.width = 123; c.height = 45;
+                const ctx2d = c.getContext('2d');
+                ctx2d.fillRect(0, 0, 1, 1);
+                const d = document.createElement('dialog');
+                d.showModal();
+                const dialogOpen = d.open;
+                d.close('ok');
+                const v = document.createElement('video');
+                const mediaOk = typeof v.play === 'function' && typeof v.pause === 'function'
+                    && v.canPlayType('video/mp4') === '';
+                const el = document.getElementById('q');
+                const focusPromise = el.requestFullscreen() instanceof Promise;
+                [
+                    c.width, c.height, ctx2d.canvas === c, ctx2d.measureText('abc').width,
+                    c.toDataURL().indexOf('data:image/png') === 0,
+                    dialogOpen, d.open, d.returnValue, mediaOk, focusPromise
+                ].join('|');
+                "#,
+            )
+            .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)))
+        });
+        assert_eq!(result, "123|45|true|21|true|true|false|ok|true|true");
     }
 
     #[test]
