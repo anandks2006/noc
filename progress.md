@@ -1,6 +1,17 @@
 # NOC Spike - Progress Log
 
-## Status: Session 73 - cross-origin/dynamic iframes, a[download] + downloads index (2026-12-20)
+## Status: Session 74 - nested iframe realms (ADR 0003), terminal file picker, Cache Vary/method, box-sizing (2026-12-20)
+
+---
+
+## Session 74 - 2026-12-20
+
+- **Nested iframe realms (ADR 0003):** frame scripts now run in a dedicated QuickJS context/runtime with its own Rust DOM, isolated `parent`/`top` proxies (postMessage only), and a snapshot handoff back to the shared frame subtree. Cross-origin frames render text but `contentDocument` throws `SecurityError`; frame script cannot touch host DOM. Tests cover realm isolation, postMessage delivery, own-DOM mutation, and cross-origin blocking. This is realm isolation in one worker process, not OS/process-per-frame isolation.
+- **Terminal file picker:** focused file inputs open a bounded directory browser (`NOC_UPLOAD_DIR`, default cwd) with Up/Down, Enter (open/choose) and Backspace (parent); selection sends the existing SetValue command to the privileged, command-scoped upload bridge. TUI `d` opens the `noc-downloads:` index.
+- **Cache API edge semantics:** page and worker `Cache.match` now key by method + URL, honor response `Vary` headers and request headers, support `ignoreSearch`/`ignoreMethod`/`ignoreVary`, reject non-GET `put`, and return `Request`-like keys. Tests cover Vary hit/miss and method filtering.
+- **CSS box model:** percentage `width`/`height` resolve against the available width/viewport height and `box-sizing: border-box` keeps declared dimensions inclusive of padding/border; tests cover percentage and border-box geometry.
+- **Verification:** 124 lib + 28 bin + 137 integration + 7 worker passed on Windows; clippy `-D warnings` and fmt clean; ignored React/Svelte TodoMVC passed. ChatGPT unauthenticated baseline passed; Claude baseline timed out on the live site in this retest (live-network/site variability, being tracked separately).
+- **Still open:** true process-per-frame/OS isolation for frames, async frame timers/networking, native OS file dialogs, download progress manager, full CSS paint/box-model fidelity, complete service-worker W3C semantics, GUI/Servo compositor, physical e-ink transport, default-on AppContainer/Linux namespaces, and broad authenticated SPA/site validation.
 
 ---
 

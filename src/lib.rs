@@ -1829,29 +1829,48 @@ fn strip_embedded_active_nodes(document: &mut crate::dom::Document, node: crate:
     }
 }
 
-/// Inline static `srcdoc` and same-origin `src` iframe bodies into the shared
-/// DOM so Text/Visual/Reader projections can show their content. Scripts and
-/// stylesheets inside the frame are stripped rather than executed in the parent
-/// context.
+#[derive(Clone, Debug)]
+struct FrameSeed {
+    markup: String,
+    url: String,
+}
+
+fn url_origin(url: &str) -> String {
+    url::Url::parse(url)
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .unwrap_or_else(|_| "null".to_string())
+}
+
+/// Inline static `srcdoc` and same/cross-origin `src` iframe bodies into the
+/// shared DOM so Text/Visual/Reader projections can show their content. Scripts
+/// and stylesheets are stripped from the host copy; the returned seeds let a
+/// later phase run frame scripts in their own QuickJS realm.
 fn hydrate_iframes(
     document: &mut crate::dom::Document,
     base_url: Option<&str>,
     load_external: bool,
-) -> bool {
+) -> Vec<FrameSeed> {
     const MAX_FRAMES: usize = 8;
     const MAX_MARKUP: usize = 2 * 1024 * 1024;
     const MAX_TOTAL: usize = 4 * 1024 * 1024;
+    let page_url = base_url.unwrap_or("https://example.invalid/");
+    let page_origin = url_origin(page_url);
     let frames = document
         .query_selector_all(document.root(), "iframe")
         .unwrap_or_default();
-    let mut used = 0usize;
+    let mut seeds = Vec::new();
     let mut total = 0usize;
     for frame in frames {
-        if used >= MAX_FRAMES || total >= MAX_TOTAL {
+        if seeds.len() >= MAX_FRAMES || total >= MAX_TOTAL {
+            break;
+        }
+        if seeds.len() >= MAX_FRAMES || total >= MAX_TOTAL {
             break;
         }
         let srcdoc = document.get_attribute(frame, "srcdoc").ok().flatten();
         let mut markup = srcdoc;
+        let mut frame_url = page_url.to_string();
+        let mut frame_origin = page_origin.clone();
         if markup.is_none() && load_external {
             let src = document
                 .get_attribute(frame, "src")
@@ -1876,6 +1895,8 @@ fn hydrate_iframes(
                     // same- and cross-origin frame bodies statically (scripts
                     // and stylesheets are stripped below). Native policy and
                     // tracker blocking still apply via http_get_text_cached.
+                    frame_url = resolved.clone();
+                    frame_origin = url_origin(&resolved);
                     if let Some(path) = resolved.strip_prefix("file://") {
                         if let Ok(text) = std::fs::read_to_string(path) {
                             markup = Some(text);
@@ -1911,12 +1932,110 @@ fn hydrate_iframes(
         }
         if let Ok(imported) = document.import_node(&parsed, html_element, true) {
             if document.append_child(frame, imported).is_ok() {
-                used += 1;
+                let _ = document.set_attribute(frame, "data-noc-frame-origin", &frame_origin);
+                let _ = document.set_attribute(frame, "data-noc-frame-url", &frame_url);
+                seeds.push(FrameSeed {
+                    markup: markup.clone(),
+                    url: frame_url,
+                });
                 total += markup.len();
             }
         }
     }
-    used > 0
+    seeds
+}
+
+fn execute_frame_realms(
+    ctx: &Ctx<'_>,
+    seeds: &[FrameSeed],
+    client: &reqwest::blocking::Client,
+) -> anyhow::Result<()> {
+    if seeds.is_empty() {
+        return Ok(());
+    }
+    let handles_json = ctx.eval::<String, _>(
+        "JSON.stringify(document.querySelectorAll('iframe').map(function (f) { return f.__handle__; }))",
+    )?;
+    let handles: Vec<f64> = serde_json::from_str(&handles_json).unwrap_or_default();
+    for (index, seed) in seeds.iter().enumerate() {
+        let Some(&handle) = handles.get(index) else {
+            continue;
+        };
+        let runtime = new_js_runtime()?;
+        let frame_context = Context::full(&runtime)?;
+        let messages: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        frame_context.with(|frame_ctx| -> anyhow::Result<()> {
+            install_crypto_bridges(&frame_ctx, Rc::new(RefCell::new(CryptoState::new())))?;
+            let for_native = Rc::clone(&messages);
+            frame_ctx.globals().set(
+                "__native_frame_post_message__",
+                Function::new(frame_ctx.clone(), move |json: String| {
+                    for_native.borrow_mut().push(json);
+                })?,
+            )?;
+            let frame_document = Rc::new(RefCell::new(crate::dom::parse_html(&seed.markup)?));
+            crate::dom::install_dom_bindings_with_css(&frame_ctx, frame_document, "")?;
+            let bootstrap = format!(
+                "{}\n{}\n{}\n{}",
+                "globalThis.__native_set_timeout__ = function () { return 0; }; \
+                 globalThis.__native_set_interval__ = function () { return 0; }; \
+                 globalThis.__native_clear_timer__ = function () {}; \
+                 globalThis.__console_log__ = function () {};",
+                include_str!("dom/rust_runtime_shim.js"),
+                include_str!("dom/rust_runtime_compat.js"),
+                "globalThis.parent = { postMessage: function (data, origin) { \
+                     __native_frame_post_message__(JSON.stringify({ data: data, origin: String(origin || '*') })); \
+                 }, focus: function () {}, blur: function () {} }; \
+                 globalThis.top = globalThis.parent; globalThis.frameElement = null;"
+            );
+            if let Err(error) = frame_ctx.eval::<(), _>(bootstrap) {
+                eprintln!(
+                    "[frame realm] bootstrap failed: {}",
+                    qjs_error_string(&frame_ctx, error)
+                );
+                return Ok(());
+            }
+            let set_base = format!("__set_location_base__({})", js_string_literal(&seed.url));
+            let _ = frame_ctx.eval::<(), _>(set_base);
+            let dom = parse_document(RcDom::default(), Default::default())
+                .from_utf8()
+                .read_from(&mut seed.markup.as_bytes())?;
+            let mut scripts = Vec::new();
+            collect_script_tags(&dom.document, &mut scripts);
+            let report = execute_script_tags(&frame_ctx, &scripts, &seed.url, client, false, None);
+            if report.oom || report.timed_out {
+                eprintln!("[frame realm] script budget exhausted for {}", seed.url);
+            }
+            let pending = messages.borrow().clone();
+            let body_html = frame_ctx
+                .eval::<String, _>(
+                    "document.body ? (function () { \
+                         var clone = document.body.cloneNode(true); \
+                         var active = clone.querySelectorAll('script, style, link, base, meta'); \
+                         for (var i = active.length - 1; i >= 0; i--) active[i].remove(); \
+                         return clone.innerHTML; \
+                     })() : ''",
+                )
+                .unwrap_or_default();
+            let _ = ctx.eval::<(), _>(format!("__rust_document_clear__({handle})"));
+            let write = format!(
+                "__rust_document_write_html__({}, {})",
+                handle,
+                js_string_literal(&body_html)
+            );
+            let _ = ctx.eval::<(), _>(write);
+            for json in pending {
+                let deliver = format!(
+                    "__noc_deliver_frame_message__({}, {})",
+                    handle,
+                    js_string_literal(&json)
+                );
+                let _ = ctx.eval::<(), _>(deliver);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// Collect the contents of all `<style type="text/css">` tags in document order.
@@ -3817,7 +3936,7 @@ fn run_pipeline_inner_ext(
     let initial_load_phase = InitialLoadPhaseGuard::enter();
     let mut document = crate::dom::parse_html(html)
         .map_err(|error| anyhow::anyhow!("Rust DOM parse failed: {error}"))?;
-    let iframes_hydrated = hydrate_iframes(&mut document, base_url, load_external);
+    let frame_seeds = hydrate_iframes(&mut document, base_url, load_external);
     let rust_doc = Rc::new(RefCell::new(document));
     let rust_initial_revision = rust_doc.borrow().revision();
     // Opt-in phase profiler: `NOC_TRACE_TIMING=1` separates parsing, script
@@ -3851,7 +3970,7 @@ fn run_pipeline_inner_ext(
 
     let mut visible_parts: Vec<String> = Vec::new();
     collect_visible_text(&dom.document, &mut visible_parts);
-    let static_text = if iframes_hydrated {
+    let static_text = if !frame_seeds.is_empty() {
         let document = rust_doc.borrow();
         let root = document.root();
         let body = document
@@ -4976,6 +5095,39 @@ function __cache_url__(input) {
     }
     return __resolve_document_url__(String(input));
 }
+function __cache_request_parts__(input) {
+    var url = __cache_url__(input);
+    var method = 'GET';
+    var headers = {};
+    if (input && typeof input === 'object') {
+        if (input.method) method = String(input.method).toUpperCase();
+        if (input.headers && typeof input.headers.forEach === 'function') {
+            input.headers.forEach(function (value, name) {
+                headers[String(name).toLowerCase()] = String(value);
+            });
+        } else if (input.headers) {
+            for (var name in input.headers) {
+                if (Object.prototype.hasOwnProperty.call(input.headers, name)) {
+                    headers[String(name).toLowerCase()] = String(input.headers[name]);
+                }
+            }
+        }
+    }
+    return { url: url, method: method, headers: headers, key: method + ' ' + url };
+}
+function __cache_search_key__(url) {
+    var cut = url.indexOf('?');
+    return cut === -1 ? url : url.slice(0, cut);
+}
+function __cache_vary_matches__(entry, headers) {
+    var vary = entry.vary || [];
+    for (var i = 0; i < vary.length; i++) {
+        var name = String(vary[i]).trim().toLowerCase();
+        if (!name) continue;
+        if ((headers[name] || '') !== ((entry.varyHeaders || {})[name] || '')) return false;
+    }
+    return true;
+}
 function __cache_storage_key__(name) { return '__noc_cache__:' + name; }
 function Cache(name) {
     this._name = String(name);
@@ -4992,17 +5144,31 @@ Cache.prototype._save = function () {
 };
 Cache.prototype.put = function (request, response) {
     var self = this;
-    var url = __cache_url__(request);
+    var parts = __cache_request_parts__(request);
+    if (parts.method !== 'GET') {
+        return Promise.reject(new TypeError('Cache.put: only GET requests can be cached'));
+    }
     return Promise.resolve(response).then(function (res) {
         if (!res) throw new TypeError('Cache.put: no response');
         var bodyPromise = res.clone ? res.clone().text() : res.text();
         return Promise.resolve(bodyPromise).then(function (body) {
             var headers = {};
             if (res.headers && res.headers._map) headers = res.headers._map;
-            self._entries[url] = {
+            var vary = [];
+            var varyHeader = res.headers && res.headers.get ? res.headers.get('vary') : '';
+            if (varyHeader) {
+                vary = String(varyHeader).split(',').map(function (name) {
+                    return name.trim().toLowerCase();
+                }).filter(function (name) { return name.length > 0; });
+            }
+            self._entries[parts.key] = {
+                url: parts.url,
+                method: parts.method,
                 status: res.status === undefined ? 200 : Number(res.status),
                 statusText: res.statusText || '',
                 headers: headers,
+                vary: vary,
+                varyHeaders: parts.headers,
                 body: body === undefined ? '' : String(body)
             };
             self._save();
@@ -5016,37 +5182,62 @@ Cache.prototype.addAll = function (requests) {
     var self = this;
     return Promise.all(requests.map(function (request) { return self.add(request); }));
 };
-Cache.prototype.match = function (request) {
-    var url = __cache_url__(request);
-    var entry = this._entries[url];
-    if (!entry) return Promise.resolve(undefined);
-    return Promise.resolve(new Response(entry.body, {
-        status: entry.status,
-        statusText: entry.statusText,
-        headers: new Headers(entry.headers)
-    }));
-};
-Cache.prototype.matchAll = function (request) {
-    if (request === undefined) {
-        var self = this;
-        return Promise.all(Object.keys(this._entries).map(function (url) {
-            return self.match(url);
+Cache.prototype.match = function (request, options) {
+    options = options || {};
+    var parts = __cache_request_parts__(request);
+    var wantedUrl = options.ignoreSearch ? __cache_search_key__(parts.url) : parts.url;
+    var self = this;
+    var keys = Object.keys(this._entries);
+    for (var i = 0; i < keys.length; i++) {
+        var entry = this._entries[keys[i]];
+        var entryUrl = options.ignoreSearch ? __cache_search_key__(entry.url) : entry.url;
+        if (entryUrl !== wantedUrl) continue;
+        if (!options.ignoreMethod && entry.method !== parts.method) continue;
+        if (!options.ignoreVary && !__cache_vary_matches__(entry, parts.headers)) continue;
+        return Promise.resolve(new Response(entry.body, {
+            status: entry.status,
+            statusText: entry.statusText,
+            headers: new Headers(entry.headers)
         }));
     }
-    return this.match(request).then(function (response) {
+    return Promise.resolve(undefined);
+};
+Cache.prototype.matchAll = function (request, options) {
+    if (request === undefined) {
+        var self = this;
+        return Promise.all(Object.keys(this._entries).map(function (key) {
+            return self.match(self._entries[key], options);
+        }));
+    }
+    return this.match(request, options).then(function (response) {
         return response === undefined ? [] : [response];
     });
 };
-Cache.prototype.delete = function (request) {
-    var url = __cache_url__(request);
-    var existed = Object.prototype.hasOwnProperty.call(this._entries, url);
-    delete this._entries[url];
-    this._save();
-    return Promise.resolve(existed);
+Cache.prototype.delete = function (request, options) {
+    options = options || {};
+    var parts = __cache_request_parts__(request);
+    var keys = Object.keys(this._entries);
+    for (var i = 0; i < keys.length; i++) {
+        var entry = this._entries[keys[i]];
+        var url = options.ignoreSearch ? __cache_search_key__(entry.url) : entry.url;
+        var wanted = options.ignoreSearch ? __cache_search_key__(parts.url) : parts.url;
+        if (url !== wanted || (!options.ignoreMethod && entry.method !== parts.method)) continue;
+        delete this._entries[keys[i]];
+        this._save();
+        return Promise.resolve(true);
+    }
+    return Promise.resolve(false);
 };
-Cache.prototype.keys = function () {
-    return Promise.all(Object.keys(this._entries).map(function (url) {
-        return { url: url, method: 'GET', headers: new Headers() };
+Cache.prototype.keys = function (options) {
+    options = options || {};
+    var self = this;
+    return Promise.resolve(Object.keys(this._entries).map(function (key) {
+        var entry = self._entries[key];
+        return {
+            url: options.ignoreSearch ? __cache_search_key__(entry.url) : entry.url,
+            method: entry.method,
+            headers: new Headers(entry.varyHeaders || {})
+        };
     }));
 };
 var caches = {
@@ -6278,6 +6469,15 @@ WebSocket.prototype.close = function (code, reason) {
             }
             phase!("synchronous scripts");
 
+            // Frame scripts run after host scripts so listeners registered during
+            // page load receive their postMessage events. Each frame has its own
+            // QuickJS realm and DOM; the resulting body snapshot is written back
+            // into the shared frame subtree for every projection.
+            if let Err(error) = execute_frame_realms(&ctx, &frame_seeds, &script_client) {
+                eprintln!("[frame realm] {error}");
+            }
+            phase!("frame realms");
+
             // ── 6. Single-threaded Tokio event loop (current_thread) ──────────────
             // Drain any microtasks scheduled by synchronous scripts first.
             log_unless_unresponsive(
@@ -6927,16 +7127,19 @@ mod rust_dom_pipeline_tests {
     use super::run_pipeline_inner_ext;
 
     #[test]
-    fn iframe_srcdoc_is_rendered_without_running_embedded_scripts() {
-        let html = r#"<html><body><iframe srcdoc="<p>Inside frame</p><script>document.body.textContent='LEAK'</script>"></iframe></body></html>"#;
+    fn iframe_srcdoc_runs_in_its_own_realm() {
+        let html = r#"<html><body><iframe srcdoc="<p>Inside frame</p><script>
+            document.body.textContent = 'frame script ran';
+            try { parent.document.body.textContent = 'HOST_LEAK'; } catch (e) {}
+        </script>"></iframe></body></html>"#;
         let (text, rendered, _) =
             run_pipeline_inner_ext(html, None, false, None, None, None).expect("pipeline");
-        assert!(text.contains("Inside frame"), "text was {text:?}");
+        assert!(text.contains("frame script ran"), "text was {text:?}");
         assert!(
-            rendered.contains("Inside frame"),
+            rendered.contains("frame script ran"),
             "rendered was {rendered:?}"
         );
-        assert!(!rendered.contains("LEAK"), "rendered was {rendered:?}");
+        assert!(!rendered.contains("HOST_LEAK"), "rendered was {rendered:?}");
     }
 
     #[test]

@@ -132,7 +132,9 @@ The full feature matrix and known gaps live in
 [`known_limitations.md`](known_limitations.md). The forward-looking
 performance/architecture work is in
 [`PERFORMANCE_BACKLOG.md`](PERFORMANCE_BACKLOG.md) and
-[`docs/adr/0001-page-isolation.md`](docs/adr/0001-page-isolation.md).
+[`docs/adr/0001-page-isolation.md`](docs/adr/0001-page-isolation.md),
+[`docs/adr/0002-rust-dom-core.md`](docs/adr/0002-rust-dom-core.md), and
+[`docs/adr/0003-iframe-realms.md`](docs/adr/0003-iframe-realms.md).
 
 ## Requirements
 
@@ -191,6 +193,8 @@ Tab / Shift+Tab / n / p    focus
 0-9 then Enter             numbered jump (auto-commits after 700 ms)
 Enter / Space              activate, toggle, or enter input mode
 s                          submit the focused form
+f / Enter on file input    terminal file picker (NOC_UPLOAD_DIR, Enter choose)
+d                          downloads index (noc-downloads:)
 j / k / arrows             scroll
 PgUp / PgDn / Home / End   page / jump
 b                          back (cached repaint, then refresh)
@@ -230,7 +234,7 @@ for text selection or press `y` to copy the visible viewport.
 | `NOC_ADBLOCK` | enabled | Set `0` to disable built-in native tracker/ad blocking |
 | `NOC_BLOCKLIST_FILE` | unset | Extra host/URL-substring block rules, one per line |
 | `NOC_DOWNLOADS_DIR` | profile `downloads/` | Where attachment/`a[download]` files are saved; navigate to `noc-downloads:` for an index (fallback: temp `noc-downloads`) |
-| `NOC_UPLOAD_DIR` | unset | Root directory allowed for typed-path file uploads (4 MiB cap); uploads are disabled when unset |
+| `NOC_UPLOAD_DIR` | unset | Root directory for the terminal file picker and privileged file uploads (4 MiB cap); uploads are disabled when unset |
 | `NOC_MEDIA_COLOR_SCHEME` | `light` | Value matched by CSS `prefers-color-scheme` (`light`/`dark`) |
 | `NOC_MEDIA_RESOLUTION_DPPX` | `1` | Device pixel ratio reported to CSS resolution media queries |
 | `NOC_MEDIA_REDUCED_MOTION` / `NOC_MEDIA_HOVER` / `NOC_MEDIA_POINTER` | `no-preference` / `hover` / `fine` | Media-feature overrides |

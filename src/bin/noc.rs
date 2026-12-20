@@ -65,7 +65,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 use ratatui::{Frame, Terminal};
 use unicode_width::UnicodeWidthChar;
 
@@ -330,6 +330,15 @@ const HISTORY_MAX_ENTRIES: usize = 6;
 const HISTORY_MAX_BYTES_PER_ENTRY: usize = 4 * 1024 * 1024;
 const HISTORY_MAX_BYTES_TOTAL: usize = 12 * 1024 * 1024;
 
+#[derive(Clone, Debug)]
+struct FilePicker {
+    root: std::path::PathBuf,
+    current: std::path::PathBuf,
+    entries: Vec<std::path::PathBuf>,
+    selected: usize,
+    target: usize,
+}
+
 struct App {
     url: String,
     state: LoadState,
@@ -353,6 +362,7 @@ struct App {
     focus: usize,
     mode: Mode,
     input_buffer: String,
+    file_picker: Option<FilePicker>,
     jump: String,
     jump_started: Option<Instant>,
     back_stack: Vec<HistoryEntry>,
@@ -494,6 +504,7 @@ impl App {
             focus: 0,
             mode: Mode::Nav,
             input_buffer: String::new(),
+            file_picker: None,
             jump: String::new(),
             jump_started: None,
             back_stack: Vec::new(),
@@ -544,6 +555,7 @@ impl App {
             focus: 0,
             mode: Mode::Nav,
             input_buffer: String::new(),
+            file_picker: None,
             jump: String::new(),
             jump_started: None,
             back_stack: Vec::new(),
@@ -1466,14 +1478,7 @@ impl App {
             || (el.tag == "input"
                 && matches!(
                     el.input_type.as_str(),
-                    "" | "text"
-                        | "search"
-                        | "email"
-                        | "password"
-                        | "url"
-                        | "tel"
-                        | "number"
-                        | "file"
+                    "" | "text" | "search" | "email" | "password" | "url" | "tel" | "number"
                 ))
     }
 
@@ -1486,6 +1491,94 @@ impl App {
         }
     }
 
+    fn open_file_picker(&mut self, target: usize) {
+        let root = std::env::var("NOC_UPLOAD_DIR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let current = root.clone();
+        let entries = Self::file_picker_entries(&current);
+        self.file_picker = Some(FilePicker {
+            root,
+            current,
+            entries,
+            selected: 0,
+            target,
+        });
+        self.needs_draw = true;
+    }
+
+    fn file_picker_entries(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| !name.starts_with('.'))
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            let a_dir = a.is_dir();
+            let b_dir = b.is_dir();
+            b_dir.cmp(&a_dir).then(a.cmp(b))
+        });
+        entries
+    }
+
+    fn handle_file_picker_key(&mut self, key: KeyEvent) -> bool {
+        let Some(picker) = self.file_picker.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.file_picker = None;
+                self.summary = Some("file selection cancelled".to_string());
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                if picker.selected + 1 < picker.entries.len() {
+                    picker.selected += 1;
+                }
+            }
+            KeyCode::Backspace => {
+                let root = picker.root.clone();
+                if let Some(parent) = picker.current.parent() {
+                    if parent.starts_with(&root) {
+                        picker.current = parent.to_path_buf();
+                        picker.entries = Self::file_picker_entries(&picker.current);
+                        picker.selected = 0;
+                    }
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(path) = picker.entries.get(picker.selected).cloned() {
+                    if path.is_dir() {
+                        picker.current = path;
+                        picker.entries = Self::file_picker_entries(&picker.current);
+                        picker.selected = 0;
+                    } else {
+                        let target = picker.target;
+                        let display = path.display().to_string();
+                        self.send(Command::SetValue(target, display.clone(), false));
+                        self.file_picker = None;
+                        self.summary = Some(format!("file {display}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.needs_draw = true;
+        true
+    }
+
     fn activate(&mut self) {
         let Some(el) = self.focused().cloned() else {
             return;
@@ -1496,6 +1589,7 @@ impl App {
         }
         match (el.tag.as_str(), el.input_type.as_str()) {
             ("input", "checkbox") | ("input", "radio") => self.send(Command::Toggle(el.index)),
+            ("input", "file") => self.open_file_picker(el.index),
             ("input", _) if Self::is_text_control(&el) => self.enter_input_mode(),
             ("textarea", _) => self.enter_input_mode(),
             (_, "contenteditable") => self.enter_input_mode(),
@@ -1540,6 +1634,10 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) {
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return;
+        }
+        if self.file_picker.is_some() {
+            self.handle_file_picker_key(key);
             return;
         }
         self.needs_draw = true;
@@ -1752,11 +1850,19 @@ impl App {
                 self.refresh_search();
             }
             KeyCode::Char('y') | KeyCode::Char('Y') => self.yank_visible(),
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                self.url = "noc-downloads:".to_string();
+                self.send(Command::Navigate(self.url.clone()));
+                self.summary = Some("downloads".to_string());
+            }
             _ => {}
         }
     }
 
     fn status_text(&self) -> String {
+        if self.file_picker.is_some() {
+            return " FILE PICKER  |  Up/Down select  |  Enter open/choose  |  Backspace up  |  Esc cancel".to_string();
+        }
         if self.search_mode {
             return format!(
                 " /{}_  |  {} match{}  |  Enter next  |  Esc cancel",
@@ -2131,6 +2237,48 @@ impl App {
             bottom.push(Line::from(line).style(Style::default().fg(Color::DarkGray)));
         }
         frame.render_widget(Paragraph::new(Text::from(bottom)), chunks[1]);
+
+        if let Some(picker) = &self.file_picker {
+            frame.render_widget(Clear, frame.area());
+            let area = ratatui::layout::Rect {
+                x: frame.area().x + 2,
+                y: frame.area().y + 1,
+                width: frame.area().width.saturating_sub(4).max(20),
+                height: frame.area().height.saturating_sub(3).max(5),
+            };
+            let items: Vec<ListItem> = if picker.entries.is_empty() {
+                vec![ListItem::new("<empty directory>")]
+            } else {
+                picker
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        let suffix = if path.is_dir() { "/" } else { "" };
+                        let label = format!(
+                            "{}{}{}",
+                            if index == picker.selected { "> " } else { "  " },
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("?"),
+                            suffix
+                        );
+                        let style = if index == picker.selected {
+                            Style::default().add_modifier(Modifier::REVERSED)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(label).style(style)
+                    })
+                    .collect()
+            };
+            let list = List::new(items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" FILE: {}", picker.current.display())),
+            );
+            frame.render_widget(list, area);
+        }
 
         self.needs_draw = false;
         self.tick = self.tick.wrapping_add(1);
@@ -2831,6 +2979,50 @@ mod tests {
             disabled: false,
             line,
         }
+    }
+
+    #[test]
+    fn file_picker_opens_and_sends_selected_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "noc-picker-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create picker dir");
+        std::fs::write(dir.join("a.txt"), b"a").expect("a");
+        std::fs::write(dir.join("b.txt"), b"b").expect("b");
+        std::env::set_var("NOC_UPLOAD_DIR", &dir);
+        let mut app = App::for_test("u", vec!["[1] file".to_string()]);
+        app.elements.push(ElementInfo {
+            index: 1,
+            tag: "input".to_string(),
+            input_type: "file".to_string(),
+            name: "doc".to_string(),
+            id: String::new(),
+            label: "file".to_string(),
+            value: String::new(),
+            checked: false,
+            selected_index: -1,
+            options: Vec::new(),
+            disabled: false,
+            line: 0,
+        });
+        let (tx, rx) = mpsc::channel();
+        app.cmd_tx = Some(tx);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.file_picker.is_some(), "file picker should open");
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.file_picker.is_none(), "file picker should close");
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::SetValue(1, path, false)) if path.ends_with("b.txt")),
+            "expected selected file path"
+        );
+        std::env::remove_var("NOC_UPLOAD_DIR");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

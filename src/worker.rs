@@ -217,10 +217,29 @@ function __worker_persist_caches__() {
         }
     } catch (e) {}
 }
-function __worker_cache_key__(request) {
-    return typeof request === 'string'
+function __worker_request_parts__(request) {
+    var url = typeof request === 'string'
         ? request
         : (request && request.url !== undefined ? String(request.url) : String(request));
+    var method = request && request.method ? String(request.method).toUpperCase() : 'GET';
+    var headers = {};
+    if (request && request.headers) {
+        if (typeof request.headers.forEach === 'function') {
+            request.headers.forEach(function (value, name) { headers[String(name).toLowerCase()] = String(value); });
+        } else {
+            for (var name in request.headers) headers[String(name).toLowerCase()] = String(request.headers[name]);
+        }
+    }
+    return { url: url, method: method, headers: headers, key: method + ' ' + url };
+}
+function __worker_vary_matches__(entry, headers) {
+    var vary = entry.vary || [];
+    for (var i = 0; i < vary.length; i++) {
+        var name = String(vary[i]).trim().toLowerCase();
+        if (!name) continue;
+        if ((headers[name] || '') !== ((entry.varyHeaders || {})[name] || '')) return false;
+    }
+    return true;
 }
 function __worker_open_cache__(name) {
     name = String(name);
@@ -228,17 +247,34 @@ function __worker_open_cache__(name) {
     var store = __worker_cache_storage__[name];
     var cache = {
         match: function (request) {
-            var entry = store[__worker_cache_key__(request)];
+            var parts = __worker_request_parts__(request);
+            var entry = store[parts.key];
             if (!entry) return Promise.resolve(undefined);
+            if (!__worker_vary_matches__(entry, parts.headers)) return Promise.resolve(undefined);
             return Promise.resolve(new Response(entry.body, { status: entry.status, ok: entry.ok }));
         },
         matchAll: function (request) {
             return this.match(request).then(function (hit) { return hit ? [hit] : []; });
         },
         put: function (request, response) {
-            var key = __worker_cache_key__(request);
+            var parts = __worker_request_parts__(request);
+            if (parts.method !== 'GET') {
+                return Promise.reject(new TypeError('Cache.put: only GET requests can be cached'));
+            }
             return Promise.resolve(response && response.text ? response.text() : String(response)).then(function (body) {
-                store[key] = {
+                var vary = [];
+                var varyHeader = response && response.headers && response.headers.get
+                    ? response.headers.get('vary') : '';
+                if (varyHeader) {
+                    vary = String(varyHeader).split(',').map(function (name) {
+                        return name.trim().toLowerCase();
+                    }).filter(function (name) { return name.length > 0; });
+                }
+                store[parts.key] = {
+                    url: parts.url,
+                    method: parts.method,
+                    vary: vary,
+                    varyHeaders: parts.headers,
                     body: String(body),
                     status: response && response.status !== undefined ? Number(response.status) : 200,
                     ok: response && response.ok !== undefined ? !!response.ok : true
@@ -256,12 +292,15 @@ function __worker_open_cache__(name) {
             return Promise.all(Array.prototype.map.call(requests, function (request) { return self.add(request); }));
         },
         delete: function (request) {
-            delete store[__worker_cache_key__(request)];
+            delete store[__worker_request_parts__(request).key];
             __worker_persist_caches__();
             return Promise.resolve(true);
         },
         keys: function () {
-            return Promise.resolve(Object.keys(store).map(function (key) { return { url: key }; }));
+            return Promise.resolve(Object.keys(store).map(function (key) {
+                var entry = store[key];
+                return { url: entry.url || key, method: entry.method || 'GET' };
+            }));
         }
     };
     return cache;

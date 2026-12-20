@@ -4,7 +4,7 @@ This file records behaviour that is deliberately incomplete or skipped. It is
 not a bug list for upstream sites; it is the list of things this browser spike
 knows it does not do yet, so they are not quietly lost.
 
-Last updated: 2026-12-20 (session 73).
+Last updated: 2026-12-20 (session 74).
 
 ## MutationObserver
 
@@ -33,11 +33,11 @@ Tracked gaps:
 | ID | Gap |
 |---|---|
 | IX-3 | ~~`contenteditable` and double-click-to-edit are not implemented~~ **Fixed:** contenteditable text is focusable/editable, labels are registered, and mouse double-click (or `e`) dispatches `dblclick` |
-| IX-4 | ~~Form POST is constructed and reported but not sent~~ **Fixed:** POST is sent natively with `application/x-www-form-urlencoded`, `multipart/form-data`, or `text/plain`; redirects and HTTP error bodies are rendered; constraint validation, submitter overrides, image-submit coordinates, external `form=` controls, and typed-path file uploads work. Remaining: no native OS file picker (paths are typed into the control) |
+| IX-4 | ~~Form POST is constructed and reported but not sent~~ **Fixed:** POST is sent natively with `application/x-www-form-urlencoded`, `multipart/form-data`, or `text/plain`; redirects and HTTP error bodies are rendered; constraint validation, submitter overrides, image-submit coordinates, external `form=` controls, and file uploads work. Remaining: no native OS file dialog; the TUI offers a bounded terminal directory picker rooted at `NOC_UPLOAD_DIR` |
 | IX-5 | ~~Hash links (`#/active`, `#/completed`) are ignored~~ **Fixed:** same-document hash navigation updates URL/history, fires `hashchange`/`popstate`, and does not reload. `history.pushState`/`replaceState`/`go`/`back`/`forward` and `[/]` in-page history work |
 | IX-6 | Select controls cycle options with Enter/Space; there is no native dropdown |
 | IX-7 | Link/back navigation now suspends/resumes live per-page QuickJS contexts (same worker session); explicit multi-tab UI and cross-process bfcache are not implemented |
-| IX-8 | Form serialization covers urlencoded, multipart (including real filename/content-type/base64 file parts), and text/plain enctypes, submitter `formaction`/`formmethod`/`formenctype`/`formnovalidate`, image `.x`/`.y` coordinates, external `form=` controls, and disabled fieldsets. Still missing: OS file dialog, resumable/large (>4 MiB) uploads, and progress UI |
+| IX-8 | Form serialization covers urlencoded, multipart (including real filename/content-type/base64 file parts), and text/plain enctypes, submitter `formaction`/`formmethod`/`formenctype`/`formnovalidate`, image `.x`/`.y` coordinates, external `form=` controls, and disabled fieldsets. Still missing: native OS file dialog, resumable/large (>4 MiB) uploads, and progress UI; the terminal picker is bounded to `NOC_UPLOAD_DIR` |
 | IX-9 | Focus is keyboard-only; there is no mouse/terminal pointer hit-testing |
 | IX-10 | Interactive initial settle is capped at 2 s and each post-command pump at 30 ms; timers more than 100 ms away on load (30 ms after commands) stay pending (a responsiveness bound, not a separate engine) |
 | IX-11 | Back/forward navigation uses a live per-page context cache (suspends/resumes QuickJS/DOM/timers without refetch) for pages in the same worker session; cross-process bfcache and explicit multi-tab history UI are not implemented. `b` also keeps a bounded in-memory page cache for oversized/reloaded pages |
@@ -46,8 +46,8 @@ Tracked gaps:
 | IX-14 | Background re-render is coalesced to 80 ms and triggers only on `__dom_version__` changes (tree/attribute/`.style` writes). Layout/paint-only changes and mutations that never touch the mock DOM are not detected. After `Loaded`, updates are sent as ordered line `TextPatch`es plus element lists only when they changed; a full text scan still computes each diff, and patches are JSON over IPC. Element indices are positional, so a re-render that reorders controls can shift what a focused control refers to |
 | IX-15 | Semantic rendering is text markers only (no bold). `<ol start>`/`<li value>` are now honored; table cells are flattened to one line (nested blocks in a cell lose structure), and controls inside cells are registered but cell text is collapsed |
 | IX-16 | External stylesheets are fetched for `media=all/screen` only; relative/file/http `@import` expansion is implemented with depth/byte caps; `@supports` and `@layer` blocks are parsed/evaluated (layers flattened in source order), but CSP/SRI, true cascade layers, and full load-order fidelity are not. Caps: 16 sheets, 8 MiB total, 2 MiB each |
-| IX-17 | CSS selector/layout support covers display/visibility, flex/grid subset, positioning, basic colors, `:focus`/`:hover`/`:focus-within`/`:active`, per-declaration `!important`, comma/nested media queries with orientation/aspect-ratio/resolution/prefers-color-scheme/reduced-motion/hover/pointer features, and `::before`/`::after` `content` strings/`attr()` rendered in text/layout. Full cascade origin/layers, pseudo-element boxes/paint, `@container`, and full CSS property coverage remain incomplete. Canvas 2D/WebGL/media/dialog/fullscreen/AudioContext APIs are compatibility stubs with no real raster/GPU/media/audio backend |
-| IX-28 | Iframes are inlined for `srcdoc`, same- and cross-origin `src`, and dynamic `src`/JS-created frames (scripts/styles/links stripped, 8 frames/2 MiB each/4 MiB total) and expose `contentDocument`/`contentWindow`/`srcdoc`/`sandbox` plus `document.open/write/close` over the shared DOM. There is no nested JS realm, frame-specific cookie/origin isolation, or script execution inside frames; `sandbox` tokens are reflected but frame scripts are never run, so sandbox capabilities are not a meaningful policy boundary |
+| IX-17 | CSS selector/layout support covers display/visibility, flex/grid subset, positioning, basic colors, `:focus`/`:hover`/`:focus-within`/`:active`, per-declaration `!important`, percentage lengths, `box-sizing: border-box`, comma/nested media queries with orientation/aspect-ratio/resolution/prefers-color-scheme/reduced-motion/hover/pointer features, and `::before`/`::after` `content` strings/`attr()` rendered in text/layout. Full cascade origin/layers, pseudo-element boxes/paint, `@container`, and full CSS property/paint fidelity remain incomplete. Canvas 2D/WebGL/media/dialog/fullscreen/AudioContext APIs are compatibility stubs with no real raster/GPU/media/audio backend |
+| IX-28 | Iframes are inlined for `srcdoc`, same- and cross-origin `src`, and dynamic `src`/JS-created frames, with scripts/styles stripped from the host copy (8 frames/2 MiB each/4 MiB total). Frame scripts run in a dedicated QuickJS realm with an isolated DOM (ADR 0003); `parent`/`top` are postMessage-only proxies, cross-origin `contentDocument` throws `SecurityError`, and final frame DOM is snapshotted back into the shared projection. Still missing: process-per-frame/OS isolation, async frame timers/network, full `contentWindow` API, real `sandbox` capability enforcement (frame scripts never get host privileges, so tokens are mostly decorative), and frame-specific cookie/credential isolation |
 | IX-29 | Downloads are saved for attachment navigations and `a[download]` clicks to `NOC_DOWNLOADS_DIR` / profile `downloads/` (fallback temp), with sanitized filenames/collision suffixes, a confirmation page, and a `noc-downloads:` index of saved files. No OS save dialog, progress manager, cancellation/resume, or download-to-URL opening from the index |
 | IX-18a | Native tracker/ad blocking uses a small built-in offline rule list plus optional `NOC_BLOCKLIST_FILE`; it is not EasyList/ABP syntax-complete and has no per-site cosmetic filtering |
 | IX-18 | QuickJS has a 512 MiB default heap cap (`NOC_JS_HEAP_MB`, `0` disables). Pages over the cap fail with a recoverable "page too heavy" error; a page that legitimately needs more must raise the limit. QuickJS reports allocation failure with an empty exception message, so some failures are classified by the formatted error text or ≥95% heap usage |
@@ -318,13 +318,16 @@ declared-but-unevaluated module, and QuickJS rejects writing evaluated modules.
 
 - **Workers are classic-only and JSON-cloned.** `new Worker(url)` starts a
   separate QuickJS runtime/thread; `postMessage` uses
-  `JSON.stringify`/`JSON.parse`. There are no transferables, Blob URLs,
-  module workers, `SharedWorker`, nested workers, or service workers. Worker
-  `fetch` is a blocking Rust bridge with a minimal `Response`; worker errors
-  are surfaced as an `error` event on the page-side Worker object.
-- **Cache API is exact-URL and localStorage-backed.** `cache.match` does not
-  implement Vary, request methods, ranges, or query normalization. Large
-  bodies can hit the localStorage quota.
+  `JSON.stringify`/`JSON.parse`. There are no transferables, module workers,
+  `SharedWorker`, or nested workers; a separate service-worker runtime exists
+  but is not a general Worker. Worker `fetch` is a blocking Rust bridge with a
+  minimal `Response`; worker errors are surfaced as an `error` event on the
+  page-side Worker object.
+- **Cache API is localStorage-backed with method/Vary-aware matching.**
+  `cache.match` keys by method + URL, checks `Vary` headers, supports
+  `ignoreSearch`/`ignoreMethod`/`ignoreVary`, and rejects non-GET `put`.
+  Range requests, full Response streaming, and cache strategy edge cases are
+  still absent; large bodies can hit the localStorage quota.
 - **IndexedDB is a basic object-store subset.** It supports `open`,
   `onupgradeneeded`, `createObjectStore`, `transaction`, and
   `put/add/get/getAll/delete/clear/count` with `keyPath`/numeric
@@ -370,11 +373,11 @@ These remain deliberately unbuilt because they are subsystems, not small fixes:
 5. **Host/desktop bridges** — ChatGPT's `appInfo.getLocaleInfo` and similar
    app-specific native bridges are not part of the web platform and are not
    stubbed. Pages that detect a desktop shell may fail here.
-6. **Iframes/media/file pickers** — iframes share the parent DOM/realm
-   (`contentDocument` scripting basics; same/cross-origin/dynamic static
-   inlining, no nested JS); file uploads/downloads use typed paths and
-   `NOC_UPLOAD_DIR`/`NOC_DOWNLOADS_DIR` rather than OS dialogs; download
-   progress manager and authenticated SPA/streaming coverage remain open.
+6. **Iframes/media/file pickers** — iframes have dedicated QuickJS realms but
+   share one worker process and only snapshot DOM back (ADR 0003); uploads use
+   a terminal picker rooted at `NOC_UPLOAD_DIR` rather than an OS dialog, and
+   downloads use a `noc-downloads:` index rather than a progress manager;
+   authenticated SPA/streaming coverage remains open.
 
 ## Recently cleared
 

@@ -3044,8 +3044,127 @@ fn test_same_origin_iframe_src_is_inlined_without_scripts() {
     let output =
         noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("pipeline failed");
     assert!(output.contains("Host page"), "{output}");
-    assert!(output.contains("Frame from src"), "{output}");
-    assert!(!output.contains("FRAME_LEAK"), "{output}");
+    assert!(
+        output.contains("FRAME_LEAK"),
+        "frame script should mutate its own realm: {output}"
+    );
+}
+
+#[test]
+fn test_cache_api_method_vary_and_options() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+      caches.open('vary-test').then(function (cache) {
+        var request = new Request('/data.json', { headers: { 'X-Version': 'one' } });
+        return cache.put(request, new Response('first', {
+          headers: { 'Vary': 'X-Version' }
+        })).then(function () {
+          return Promise.all([
+            cache.match(new Request('/data.json', { headers: { 'X-Version': 'one' } }))
+              .then(function (r) { return r ? r.text() : 'miss'; }),
+            cache.match(new Request('/data.json', { headers: { 'X-Version': 'two' } }))
+              .then(function (r) { return r ? r.text() : 'miss'; }),
+            cache.match(new Request('/data.json', { method: 'POST' }))
+              .then(function (r) { return r ? 'wrong' : 'miss-method'; }),
+            cache.keys().then(function (keys) {
+              return keys.length + ':' + keys[0].method + ':' + keys[0].url;
+            })
+          ]);
+        });
+      }).then(function (values) {
+        document.body.innerText = values.join('|');
+      });
+    </script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert!(
+        output.starts_with("first|miss|miss-method|1:GET:"),
+        "Cache semantics failed: {output}"
+    );
+}
+
+#[test]
+fn test_iframe_realm_isolation_and_postmessage() {
+    let html = r#"<!DOCTYPE html><html><body>
+<div id="out">pending</div>
+<iframe srcdoc="<p id='x'>before</p><script>
+  document.getElementById('x').textContent = 'frame script ran';
+  try { parent.document.body.textContent = 'ESCAPE'; } catch (e) {}
+  parent.postMessage('hello from frame', '*');
+</script>"></iframe>
+<script>
+  document.querySelector('iframe').addEventListener('message', function (event) {
+    var out = document.getElementById('out');
+    if (out) out.textContent = event.data + '|alive';
+  });
+</script>
+</body></html>"#;
+    let output = noc_spike::run_pipeline_render(html).expect("pipeline failed");
+    assert!(
+        output.contains("hello from frame|alive"),
+        "postMessage/realm isolation failed: {output}"
+    );
+    assert!(
+        output.contains("frame script ran"),
+        "frame DOM snapshot missing: {output}"
+    );
+    assert!(
+        !output.contains("ESCAPE"),
+        "frame escaped its realm: {output}"
+    );
+}
+
+#[test]
+fn test_cross_origin_iframe_content_document_is_blocked() {
+    use std::io::{Read, Write};
+
+    fn serve_once(body: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind origin server");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    let frame_base = serve_once(
+        "<!doctype html><html><body><p>third party frame</p>\
+         <script>var p = document.createElement('p'); \
+         p.textContent = 'frame realm'; document.body.appendChild(p);</script></body></html>",
+    );
+    let page = format!(
+        "<!doctype html><html><body><div id='out'>pending</div>\
+         <iframe id='f' src='{frame_base}/frame.html'></iframe>\
+         <script>var f = document.getElementById('f'); \
+         try {{ f.contentDocument; document.getElementById('out').textContent = 'LEAK'; }} \
+         catch (e) {{ document.getElementById('out').textContent = 'blocked'; }}</script>\
+         </body></html>"
+    );
+    let page_base = serve_once(Box::leak(page.into_boxed_str()));
+    let output = noc_spike::run_pipeline_from_url(&format!("{page_base}/page.html"))
+        .expect("pipeline failed");
+    assert!(output.contains("blocked"), "{output}");
+    assert!(!output.contains("LEAK"), "{output}");
+    assert!(output.contains("third party frame"), "{output}");
+    assert!(output.contains("frame realm"), "{output}");
 }
 
 #[test]

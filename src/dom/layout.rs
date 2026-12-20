@@ -203,12 +203,19 @@ fn layout_node(
     node.right = parse_optional_px(style.get("right"));
     node.bottom = parse_optional_px(style.get("bottom"));
 
-    let specified_width = parse_px(style.get("width"));
-    let specified_height = parse_px(style.get("height"));
+    let specified_width = parse_length(style.get("width"), available_width);
+    let specified_height = parse_length(style.get("height"), viewport.1 as i32);
+    let border_box = style
+        .get("box-sizing")
+        .is_some_and(|value| value.eq_ignore_ascii_case("border-box"));
     node.specified_width = specified_width;
     node.specified_height = specified_height;
     let content_width = if specified_width > 0 {
-        specified_width
+        if border_box {
+            (specified_width - node.border.horizontal() - node.padding.horizontal()).max(0)
+        } else {
+            specified_width
+        }
     } else {
         (available_width
             - node.margin.horizontal()
@@ -737,10 +744,14 @@ fn layout_node(
                 content_height
             };
             node.width = if specified_width > 0 {
-                specified_width
-                    + node.padding.horizontal()
-                    + node.border.horizontal()
-                    + node.margin.horizontal()
+                if border_box {
+                    specified_width + node.margin.horizontal()
+                } else {
+                    specified_width
+                        + node.padding.horizontal()
+                        + node.border.horizontal()
+                        + node.margin.horizontal()
+                }
             } else {
                 available_width
             };
@@ -1482,6 +1493,21 @@ fn parse_px(value: Option<&str>) -> i32 {
         .unwrap_or(0)
 }
 
+fn parse_length(value: Option<&str>, base: i32) -> i32 {
+    let Some(value) = value.map(str::trim) else {
+        return 0;
+    };
+    if let Some(percent) = value.strip_suffix('%') {
+        return percent
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|ratio| (ratio * base as f64 / 100.0).round() as i32)
+            .unwrap_or(0);
+    }
+    parse_px(Some(value))
+}
+
 fn parse_edges(value: Option<&str>, fallback: i32) -> Edges {
     let Some(value) = value else {
         return Edges {
@@ -1734,6 +1760,35 @@ mod tests {
             node.children.iter().any(walk)
         }
         assert!(walk(&tree.root));
+    }
+
+    #[test]
+    fn percentage_sizes_and_box_sizing_are_applied() {
+        let document = parse_html(
+            "<html><body><div id=\"content\" style=\"width:50%; padding:2px; border-width:1px\">x</div>\
+             <div id=\"border\" style=\"box-sizing:border-box; width:20px; padding:3px; border-width:2px\">y</div></body></html>",
+        )
+        .expect("parse");
+        let stylesheet = Stylesheet::new();
+        let tree = layout_document(&document, &stylesheet, (100, 50));
+        let content = document
+            .query_selector(document.root(), "#content")
+            .unwrap()
+            .unwrap();
+        let border = document
+            .query_selector(document.root(), "#border")
+            .unwrap()
+            .unwrap();
+        let content_node = find_layout(&tree.root, content).expect("content node");
+        let border_node = find_layout(&tree.root, border).expect("border node");
+        assert_eq!(content_node.specified_width, 50);
+        assert_eq!(content_node.width, 50 + 2 + 2 + 2); // padding + border + margin
+        assert_eq!(border_node.specified_width, 20);
+        assert_eq!(border_node.width, 20);
+        assert!(border_node
+            .children
+            .iter()
+            .all(|child| child.width <= 20 - 6 - 4)); // border-box content area
     }
 
     #[test]

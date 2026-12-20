@@ -3400,6 +3400,14 @@ pub fn install_dom_bindings_with_css(
         Object.defineProperty(HTMLIFrameElement.prototype, 'contentDocument', {
             get: function () {
                 if (typeof __rust_iframe_document__ !== 'function') return null;
+                var frameOrigin = String(this.getAttribute('data-noc-frame-origin') || '');
+                if (frameOrigin && typeof location !== 'undefined' && location.origin
+                    && frameOrigin !== location.origin) {
+                    throw new DOMException(
+                        'Blocked a frame with origin ' + frameOrigin
+                        + ' from accessing a cross-origin frame.', 'SecurityError'
+                    );
+                }
                 if (!this.__nocContentDocument__) {
                     var handle = __rust_iframe_document__(this.__handle__);
                     this.__nocContentDocument__ = __wrap_parsed_document__(handle);
@@ -3408,6 +3416,22 @@ pub fn install_dom_bindings_with_css(
             },
             configurable: true
         });
+        globalThis.__noc_deliver_frame_message__ = function (handle, json) {
+            var frames = document.querySelectorAll('iframe');
+            for (var i = 0; i < frames.length; i++) {
+                if (frames[i].__handle__ !== handle) continue;
+                var parsed;
+                try { parsed = JSON.parse(json); }
+                catch (e) { parsed = { data: json, origin: '*' }; }
+                var event = new MessageEvent('message', {
+                    data: parsed.data,
+                    origin: parsed.origin || '*',
+                    source: frames[i].contentWindow
+                });
+                frames[i].dispatchEvent(event);
+                return;
+            }
+        };
         Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
             get: function () {
                 if (!this.__nocContentWindow__) {
