@@ -1,7 +1,7 @@
 # ADR 0002 — Rust-authoritative DOM core and shared layout direction
 
-- Status: Accepted (live engine runs on Rust DOM; Phases 1–6 implemented; Text/Visual/Reader projections share the Rust DOM/CSS/session; Text snapshot formatting still partially in JS; graphical Visual and full CSS layout pending)
-- Date: 2026-12-01 (updated 2026-12-19)
+- Status: Accepted (live engine runs on Rust DOM; Phases 1–6 implemented; Text/Visual/Reader projections share the Rust DOM/CSS/session; frame realms are isolated per ADR 0003; Text snapshot formatting is Rust-owned with JS control metadata; graphical Visual and full CSS paint/layout remain pending)
+- Date: 2026-12-01 (updated 2026-12-20)
 
 ## Context
 
@@ -98,6 +98,11 @@ headless PPM pixel output landed. Remaining convergence gaps: Windows
 AppContainer confinement, GUI/Servo window compositor, explicitly persisted
 service-worker registration/cache across restarts, explicit multi-tab UI, and
 physical e-ink transport remain follow-up work.
+**Session 74 update:** frames now run in dedicated QuickJS realms with isolated
+globals and a postMessage-only parent proxy (ADR 0003); cross-origin frame DOM
+is opaque to host script. Cache API matching, CSS percentage/border-box sizing,
+and a terminal file picker advanced compatibility. Process-per-frame isolation,
+async frame timers/network, and full CSS paint fidelity remain follow-up work.
 
 
 - The new core has no dependency on QuickJS or the TUI and is independently
