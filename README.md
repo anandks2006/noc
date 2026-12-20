@@ -229,7 +229,7 @@ for text selection or press `y` to copy the visible viewport.
 | `NOC_LANDLOCK` | enabled | Linux: set `0` to disable Landlock worker write-confinement |
 | `NOC_ADBLOCK` | enabled | Set `0` to disable built-in native tracker/ad blocking |
 | `NOC_BLOCKLIST_FILE` | unset | Extra host/URL-substring block rules, one per line |
-| `NOC_DOWNLOADS_DIR` | profile `downloads/` | Where attachment downloads are saved (fallback: temp `noc-downloads`) |
+| `NOC_DOWNLOADS_DIR` | profile `downloads/` | Where attachment/`a[download]` files are saved; navigate to `noc-downloads:` for an index (fallback: temp `noc-downloads`) |
 | `NOC_UPLOAD_DIR` | unset | Root directory allowed for typed-path file uploads (4 MiB cap); uploads are disabled when unset |
 | `NOC_MEDIA_COLOR_SCHEME` | `light` | Value matched by CSS `prefers-color-scheme` (`light`/`dark`) |
 | `NOC_MEDIA_RESOLUTION_DPPX` | `1` | Device pixel ratio reported to CSS resolution media queries |

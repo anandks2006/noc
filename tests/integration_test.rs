@@ -3049,6 +3049,55 @@ fn test_same_origin_iframe_src_is_inlined_without_scripts() {
 }
 
 #[test]
+fn test_cross_origin_and_dynamic_iframe_src() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind frame server");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&buf);
+            let body = if request.starts_with("GET /frame.html") {
+                "<!doctype html><html><body><p>Frame text</p></body></html>"
+            } else {
+                "<!doctype html><html><body>\
+                 <iframe id=\"static\" src=\"/frame.html\"></iframe>\
+                 <iframe id=\"dynamic\"></iframe>\
+                 <script>document.getElementById('dynamic').src = '/frame.html';</script>\
+                 </body></html>"
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let output =
+        noc_spike::run_pipeline_from_url(&format!("{base}/page.html")).expect("pipeline failed");
+    assert_eq!(
+        output.matches("Frame text").count(),
+        2,
+        "both static and dynamic iframes should render: {output}"
+    );
+}
+
+#[test]
 fn test_file_reader_blob_slice_base64_and_dom_exception() {
     let html = r#"<!DOCTYPE html><html><body><script>
       var blob = new Blob(['hello '], { type: 'text/plain' });

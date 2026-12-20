@@ -357,7 +357,7 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn sanitize_download_filename(name: &str) -> String {
+pub(crate) fn sanitize_download_filename(name: &str) -> String {
     let base = name
         .rsplit(['/', '\\'])
         .next()
@@ -383,7 +383,7 @@ fn sanitize_download_filename(name: &str) -> String {
     }
 }
 
-fn content_disposition_download_name(disposition: &str) -> Option<String> {
+pub(crate) fn content_disposition_download_name(disposition: &str) -> Option<String> {
     let trimmed = disposition.trim();
     if !trimmed.to_ascii_lowercase().starts_with("attachment") {
         return None;
@@ -413,7 +413,7 @@ fn content_disposition_download_name(disposition: &str) -> Option<String> {
     Some(sanitize_download_filename(&name))
 }
 
-fn downloads_directory() -> std::path::PathBuf {
+pub(crate) fn downloads_directory() -> std::path::PathBuf {
     if let Ok(dir) = std::env::var("NOC_DOWNLOADS_DIR") {
         if !dir.trim().is_empty() {
             return std::path::PathBuf::from(dir);
@@ -427,7 +427,7 @@ fn downloads_directory() -> std::path::PathBuf {
     std::env::temp_dir().join("noc-downloads")
 }
 
-fn save_download_to_dir(
+pub(crate) fn save_download_to_dir(
     dir: &std::path::Path,
     filename: &str,
     bytes: &[u8],
@@ -467,7 +467,44 @@ fn escape_download_html(value: &str) -> String {
 /// Fetch a document with GET, or replay a native form POST. Returns the final
 /// URL (after redirects) and the body. HTTP error bodies are returned, as a
 /// browser would render them; only transport failures abort the session.
+fn render_downloads_index(dir: &std::path::Path) -> String {
+    let mut entries: Vec<String> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            Some(format!(
+                "<li>{} ({} bytes)</li>",
+                escape_download_html(&name),
+                metadata.len()
+            ))
+        })
+        .collect();
+    entries.sort();
+    let listing = if entries.is_empty() {
+        "<li>No downloads yet.</li>".to_string()
+    } else {
+        entries.join("")
+    };
+    format!(
+        "<!doctype html><html><head><title>Downloads</title></head><body>\
+         <h1>Downloads</h1><ul>{listing}</ul></body></html>"
+    )
+}
+
 fn fetch_document(url: &str, post: Option<&FormRequest>) -> Result<(String, String)> {
+    if post.is_none() && url.starts_with("noc-downloads:") {
+        return Ok((
+            url.to_string(),
+            render_downloads_index(&downloads_directory()),
+        ));
+    }
     if post.is_none() {
         if let Some(path) = url.strip_prefix("file://") {
             return Ok((url.to_string(), std::fs::read_to_string(path)?));
@@ -580,7 +617,7 @@ fn snapshot_with_page(
 }
 
 fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<(Option<String>, Option<FormRequest>)> {
-    let upload_command = matches!(&command, Command::SetValue(..));
+    let upload_command = matches!(&command, Command::SetValue(..) | Command::Click(..));
     let code = match command {
         Command::Focus(i) => format!("__interactive_focus__({i})"),
         Command::Click(i) => format!("__interactive_click__({i})"),
@@ -1823,7 +1860,21 @@ function __interactive_click__(index) {
     var out = {};
     if (el._tag === 'a' && !ev.defaultPrevented) {
         var href = el.getAttribute('href');
-        if (href && href.charAt(0) === '#') {
+        var download = el.getAttribute('download');
+        if (download !== null && href && typeof __rust_download_link__ === 'function') {
+            var result;
+            try {
+                result = JSON.parse(__rust_download_link__(
+                    new URL(href, document.baseURI).href,
+                    download === '' ? 'download.bin' : download
+                ));
+            } catch (e) {
+                result = { ok: false, error: String(e) };
+            }
+            out.summary = result.ok
+                ? ('download ' + result.name + ' (' + result.bytes + ' bytes)')
+                : ('download error: ' + (result.error || 'unknown'));
+        } else if (href && href.charAt(0) === '#') {
             location.hash = href;
             out.summary = 'hash ' + href;
         } else if (href) {
@@ -2219,6 +2270,70 @@ mod tests {
             !fields.iter().any(|(name, _)| name == "blocked"),
             "{fields:?}"
         );
+    }
+
+    #[test]
+    fn download_attribute_and_downloads_index() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind download server");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let response = concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n",
+                    "Content-Length: 16\r\nConnection: close\r\n\r\ndownload payload"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "noc-download-attr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::env::set_var("NOC_DOWNLOADS_DIR", &dir);
+        let html = format!(
+            "<html><body><a href=\"http://{addr}/file.txt\" download=\"saved.txt\">Get</a></body></html>"
+        );
+        let first = run_test_page(Box::leak(html.clone().into_boxed_str()), Vec::new());
+        let link = find(&first.snapshots[0], "a", "");
+        let driver = run_test_page(
+            Box::leak(html.clone().into_boxed_str()),
+            vec![Command::Click(link.index)],
+        );
+        let index = super::render_downloads_index(&dir);
+        std::env::remove_var("NOC_DOWNLOADS_DIR");
+        assert!(
+            driver.summaries[0]
+                .as_deref()
+                .is_some_and(|summary| summary.contains("download saved.txt (16 bytes)")),
+            "summaries: {:?}",
+            driver.summaries
+        );
+        assert_eq!(
+            std::fs::read(dir.join("saved.txt")).unwrap(),
+            b"download payload"
+        );
+        assert!(index.contains("saved.txt"), "{index}");
+        assert!(index.contains("16 bytes"), "{index}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -4,7 +4,7 @@ This file records behaviour that is deliberately incomplete or skipped. It is
 not a bug list for upstream sites; it is the list of things this browser spike
 knows it does not do yet, so they are not quietly lost.
 
-Last updated: 2026-12-20 (session 72).
+Last updated: 2026-12-20 (session 73).
 
 ## MutationObserver
 
@@ -47,8 +47,8 @@ Tracked gaps:
 | IX-15 | Semantic rendering is text markers only (no bold). `<ol start>`/`<li value>` are now honored; table cells are flattened to one line (nested blocks in a cell lose structure), and controls inside cells are registered but cell text is collapsed |
 | IX-16 | External stylesheets are fetched for `media=all/screen` only; relative/file/http `@import` expansion is implemented with depth/byte caps; `@supports` and `@layer` blocks are parsed/evaluated (layers flattened in source order), but CSP/SRI, true cascade layers, and full load-order fidelity are not. Caps: 16 sheets, 8 MiB total, 2 MiB each |
 | IX-17 | CSS selector/layout support covers display/visibility, flex/grid subset, positioning, basic colors, `:focus`/`:hover`/`:focus-within`/`:active`, per-declaration `!important`, comma/nested media queries with orientation/aspect-ratio/resolution/prefers-color-scheme/reduced-motion/hover/pointer features, and `::before`/`::after` `content` strings/`attr()` rendered in text/layout. Full cascade origin/layers, pseudo-element boxes/paint, `@container`, and full CSS property coverage remain incomplete. Canvas 2D/WebGL/media/dialog/fullscreen/AudioContext APIs are compatibility stubs with no real raster/GPU/media/audio backend |
-| IX-28 | Iframes are inlined for `srcdoc` and same-origin `src` (scripts/styles/links stripped, 8 frames/2 MiB each/4 MiB total) and expose `contentDocument`/`contentWindow`/`srcdoc` plus `document.open/write/close` over the shared DOM. There is no nested JS realm, cross-origin frame loading, dynamic `src` loading from script, frame-specific cookies/origin policy, or `<iframe>` sandbox attribute enforcement; frame controls render in the parent projection |
-| IX-29 | Downloads are saved for successful navigation responses with `Content-Disposition: attachment` to `NOC_DOWNLOADS_DIR` / profile `downloads/` (fallback temp), with sanitized filenames/collision suffixes and a confirmation page. No download UI/progress/manager, no `a[download]` handling, and no cancellation/resume |
+| IX-28 | Iframes are inlined for `srcdoc`, same- and cross-origin `src`, and dynamic `src`/JS-created frames (scripts/styles/links stripped, 8 frames/2 MiB each/4 MiB total) and expose `contentDocument`/`contentWindow`/`srcdoc`/`sandbox` plus `document.open/write/close` over the shared DOM. There is no nested JS realm, frame-specific cookie/origin isolation, or script execution inside frames; `sandbox` tokens are reflected but frame scripts are never run, so sandbox capabilities are not a meaningful policy boundary |
+| IX-29 | Downloads are saved for attachment navigations and `a[download]` clicks to `NOC_DOWNLOADS_DIR` / profile `downloads/` (fallback temp), with sanitized filenames/collision suffixes, a confirmation page, and a `noc-downloads:` index of saved files. No OS save dialog, progress manager, cancellation/resume, or download-to-URL opening from the index |
 | IX-18a | Native tracker/ad blocking uses a small built-in offline rule list plus optional `NOC_BLOCKLIST_FILE`; it is not EasyList/ABP syntax-complete and has no per-site cosmetic filtering |
 | IX-18 | QuickJS has a 512 MiB default heap cap (`NOC_JS_HEAP_MB`, `0` disables). Pages over the cap fail with a recoverable "page too heavy" error; a page that legitimately needs more must raise the limit. QuickJS reports allocation failure with an empty exception message, so some failures are classified by the formatted error text or ≥95% heap usage |
 | IX-19 | mimalloc is installed only in the `noc` binary; the library, `noc-spike` CLI, and test binaries use the system allocator |
@@ -371,10 +371,10 @@ These remain deliberately unbuilt because they are subsystems, not small fixes:
    app-specific native bridges are not part of the web platform and are not
    stubbed. Pages that detect a desktop shell may fail here.
 6. **Iframes/media/file pickers** — iframes share the parent DOM/realm
-   (`contentDocument` scripting basics only; no nested JS or cross-origin);
-   file uploads require typing a path under `NOC_UPLOAD_DIR` rather than an OS
-   dialog; `a[download]`/download manager UI and authenticated SPA/streaming
-   coverage remain open.
+   (`contentDocument` scripting basics; same/cross-origin/dynamic static
+   inlining, no nested JS); file uploads/downloads use typed paths and
+   `NOC_UPLOAD_DIR`/`NOC_DOWNLOADS_DIR` rather than OS dialogs; download
+   progress manager and authenticated SPA/streaming coverage remain open.
 
 ## Recently cleared
 

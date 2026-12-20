@@ -110,6 +110,9 @@ pub fn request_blocked_reason(url: &str) -> Option<String> {
 /// (the parent supervisor permits `file:` navigations), with the same
 /// private-network and origin allowlist rules as subresources.
 pub fn navigation_allowed(url: &str, allow_file: bool) -> bool {
+    if url.starts_with("noc-downloads:") {
+        return true;
+    }
     navigation_allowed_with(
         url,
         allow_file,

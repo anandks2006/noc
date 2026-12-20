@@ -1,6 +1,15 @@
 # NOC Spike - Progress Log
 
-## Status: Session 72 - iframe contentDocument/write, FileReader/base64/DOMException, typed-path file uploads (2026-12-20)
+## Status: Session 73 - cross-origin/dynamic iframes, a[download] + downloads index (2026-12-20)
+
+---
+
+## Session 73 - 2026-12-20
+
+- **Iframes:** static inlining now covers cross-origin `src` as a navigation (still policy/ad-tracker checked; scripts/styles stripped) and dynamic `iframe.src`/JS-created iframes via a native bridge; added `HTMLAnchorElement.download`, `iframe.sandbox` token-list reflection, and static sandboxed rendering (no frame scripts). Tests cover static + dynamic frames against a different-origin local server.
+- **Downloads:** `a[download]` clicks are saved through a command-scoped native bridge (Content-Disposition/attribute/URL filename, 16 MiB cap) instead of navigating; `noc-downloads:` navigation renders a local index of saved files; allowlisted in navigation policy and shim; tests cover click/save/index.
+- **Verification:** 123 lib + 27 bin + 134 integration + 7 worker passed on Windows; clippy `-D warnings` and fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass (45 s baseline timeout).
+- **Still deliberately open (architectural/external):** nested iframe JS realms and cross-origin origin isolation, OS file dialogs, GUI/Servo window compositor, physical e-ink transport, real GPU/audio backends, default-on Windows AppContainer/Linux namespaces, full CSS paint/box-model and service-worker edge semantics, broad authenticated SPA/site validation. These require separate ADRs/dependencies/hardware, not small compatibility fills.
 
 ---
 

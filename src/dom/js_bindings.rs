@@ -19,8 +19,8 @@ type SharedDocument = Rc<RefCell<Document>>;
 static UPLOAD_COMMAND_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Enable privileged file reads only while a user command is being evaluated.
-/// Page scripts cannot invoke the upload bridge outside that window.
+/// Enable privileged file/download bridges only while a user command is being
+/// evaluated. Page scripts cannot invoke them outside that window.
 pub(crate) fn set_upload_command_active(active: bool) {
     UPLOAD_COMMAND_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
 }
@@ -3446,14 +3446,36 @@ pub fn install_dom_bindings_with_css(
             set: function (value) { this.setAttribute('srcdoc', String(value)); },
             configurable: true
         });
+        Object.defineProperty(HTMLAnchorElement.prototype, 'download', {
+            get: function () { return this.getAttribute('download') || ''; },
+            set: function (value) { this.setAttribute('download', String(value)); },
+            configurable: true
+        });
+        Object.defineProperty(HTMLIFrameElement.prototype, 'sandbox', {
+            get: function () {
+                var raw = String(this.getAttribute('sandbox') || '');
+                var tokens = raw.split(/\s+/).filter(function (token) { return token.length > 0; });
+                var list = tokens.slice();
+                list.item = function (index) { return this[index] || null; };
+                list.contains = function (token) { return tokens.indexOf(String(token)) !== -1; };
+                return list;
+            },
+            configurable: true
+        });
         var __iframe_base_set_attribute__ = ElementProto.setAttribute;
         ElementProto.setAttribute = function (name, value) {
             var result = __iframe_base_set_attribute__.call(this, name, value);
-            if (String(name).toLowerCase() === 'srcdoc'
-                && String(this.tagName || '').toLowerCase() === 'iframe'
-                && typeof __rust_document_write_html__ === 'function') {
-                __rust_document_clear__(this.__handle__);
-                __rust_document_write_html__(this.__handle__, String(value));
+            var lower = String(name).toLowerCase();
+            if (String(this.tagName || '').toLowerCase() === 'iframe') {
+                if (lower === 'srcdoc' && typeof __rust_document_write_html__ === 'function') {
+                    __rust_document_clear__(this.__handle__);
+                    __rust_document_write_html__(this.__handle__, String(value));
+                } else if (lower === 'src' && String(value || '') !== ''
+                    && typeof __rust_load_iframe_src__ === 'function') {
+                    try {
+                        __rust_load_iframe_src__(this.__handle__, new URL(String(value), document.baseURI).href);
+                    } catch (e) {}
+                }
             }
             return result;
         };
@@ -4166,6 +4188,118 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
                 "data": base64_encode(&bytes)
             })
             .to_string()
+        }
+    });
+
+    native!("__rust_load_iframe_src__", {
+        let registry = registry.clone();
+        move |handle: f64, url: String| -> bool {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return false;
+            };
+            if crate::security::request_blocked_reason(&url).is_some() {
+                return false;
+            }
+            let markup = if let Some(path) = url.strip_prefix("file://") {
+                match std::fs::read_to_string(path) {
+                    Ok(text) if text.len() <= 2 * 1024 * 1024 => text,
+                    _ => return false,
+                }
+            } else {
+                match crate::http_get_text_cached(crate::shared_blocking_client(), &url) {
+                    Ok(text) if text.len() <= 2 * 1024 * 1024 => text,
+                    _ => return false,
+                }
+            };
+            let Ok(mut parsed) = crate::dom::parse_html(&markup) else {
+                return false;
+            };
+            let root = parsed.root();
+            strip_active_nodes(&mut parsed, root);
+            let Some(html) = parsed.document_element() else {
+                return false;
+            };
+            let mut document = registry.document.borrow_mut();
+            let children = document
+                .children(id)
+                .map(|children| children.to_vec())
+                .unwrap_or_default();
+            for child in children {
+                let _ = document.remove_child(id, child);
+            }
+            let Ok(imported) = document.import_node(&parsed, html, true) else {
+                return false;
+            };
+            document.append_child(id, imported).is_ok()
+        }
+    });
+
+    native!("__rust_download_link__", {
+        move |url: String, suggested_name: String| -> String {
+            if !upload_command_active() {
+                return serde_json::json!({
+                    "ok": false, "error": "downloads are only available during a user command"
+                })
+                .to_string();
+            }
+            if let Some(reason) = crate::security::request_blocked_reason(&url) {
+                return serde_json::json!({ "ok": false, "error": reason }).to_string();
+            }
+            let client = crate::shared_blocking_client();
+            let Ok(response) = client.get(&url).send() else {
+                return serde_json::json!({ "ok": false, "error": "download request failed" })
+                    .to_string();
+            };
+            let headers = response.headers().clone();
+            let Ok(raw) = response.bytes() else {
+                return serde_json::json!({ "ok": false, "error": "download body failed" })
+                    .to_string();
+            };
+            if raw.len() > 16 * 1024 * 1024 {
+                return serde_json::json!({ "ok": false, "error": "download exceeds 16 MiB cap" })
+                    .to_string();
+            }
+            let decoded = match crate::decode_http_content_encoding(&headers, raw.to_vec()) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return serde_json::json!({ "ok": false, "error": error.to_string() })
+                        .to_string();
+                }
+            };
+            let disposition = headers
+                .get(reqwest::header::CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(crate::interactive::content_disposition_download_name);
+            let url_name = url::Url::parse(&url)
+                .ok()
+                .and_then(|parsed| {
+                    parsed
+                        .path_segments()
+                        .and_then(|mut segments| segments.next_back().map(str::to_string))
+                })
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "download.bin".to_string());
+            let suggested = crate::interactive::sanitize_download_filename(&suggested_name);
+            let filename = disposition
+                .or(if suggested == "download.bin" {
+                    None
+                } else {
+                    Some(suggested)
+                })
+                .unwrap_or_else(|| crate::interactive::sanitize_download_filename(&url_name));
+            let dir = crate::interactive::downloads_directory();
+            match crate::interactive::save_download_to_dir(&dir, &filename, &decoded) {
+                Ok(path) => serde_json::json!({
+                    "ok": true,
+                    "name": filename,
+                    "bytes": decoded.len(),
+                    "path": path.display().to_string()
+                })
+                .to_string(),
+                Err(error) => {
+                    serde_json::json!({ "ok": false, "error": error.to_string() }).to_string()
+                }
+            }
         }
     });
 

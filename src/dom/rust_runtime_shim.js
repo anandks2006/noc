@@ -575,7 +575,8 @@ function __navigate__(value) {
         try { __dispatch_window_event__(pop); } catch (e) {}
         return;
     }
-    if (u.protocol !== 'http:' && u.protocol !== 'https:' && u.protocol !== 'file:') {
+    if (u.protocol !== 'http:' && u.protocol !== 'https:' && u.protocol !== 'file:'
+        && u.protocol !== 'noc-downloads:') {
         if (typeof __console_log__ === 'function') {
             __console_log__('[navigation blocked] unsupported scheme ' + u.protocol);
         }
@@ -705,6 +706,7 @@ function __host_is_private__(hostname) {
 function __url_blocked_by_policy__(url) {
     var u;
     try { u = new URL(String(url)); } catch (e) { return true; }
+    if (u.protocol === 'noc-downloads:') return false;
     if (__noc_block_private__ && __host_is_private__(u.hostname)) return true;
     if (__noc_allowed_origins__.length) {
         if (__noc_allowed_origins__.indexOf('*') !== -1) return false;

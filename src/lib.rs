@@ -1872,26 +1872,18 @@ fn hydrate_iframes(
                             .map(|url| url.to_string())
                             .unwrap_or_else(|_| src.to_string())
                     };
-                    let same_origin = match (url::Url::parse(base), url::Url::parse(&resolved)) {
-                        (Ok(a), Ok(b)) => {
-                            if a.scheme() == "file" && b.scheme() == "file" {
-                                true
-                            } else {
-                                a.origin() == b.origin()
-                            }
-                        }
-                        _ => false,
-                    };
-                    if same_origin {
-                        if let Some(path) = resolved.strip_prefix("file://") {
-                            if let Ok(text) = std::fs::read_to_string(path) {
-                                markup = Some(text);
-                            }
-                        } else if let Ok(text) =
-                            http_get_text_cached(shared_blocking_client(), &resolved)
-                        {
+                    // Frames are navigations, not CORS subresources: render
+                    // same- and cross-origin frame bodies statically (scripts
+                    // and stylesheets are stripped below). Native policy and
+                    // tracker blocking still apply via http_get_text_cached.
+                    if let Some(path) = resolved.strip_prefix("file://") {
+                        if let Ok(text) = std::fs::read_to_string(path) {
                             markup = Some(text);
                         }
+                    } else if let Ok(text) =
+                        http_get_text_cached(shared_blocking_client(), &resolved)
+                    {
+                        markup = Some(text);
                     }
                 }
             }
