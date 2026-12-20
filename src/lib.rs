@@ -1907,13 +1907,9 @@ fn hydrate_iframes(
         };
         let parsed_root = parsed.root();
         strip_embedded_active_nodes(&mut parsed, parsed_root);
-        let Some(body) = parsed.query_selector(parsed_root, "body").ok().flatten() else {
+        let Some(html_element) = parsed.document_element() else {
             continue;
         };
-        let body_children = parsed
-            .children(body)
-            .map(|children| children.to_vec())
-            .unwrap_or_default();
         let existing = document
             .children(frame)
             .map(|children| children.to_vec())
@@ -1921,17 +1917,11 @@ fn hydrate_iframes(
         for child in existing {
             let _ = document.remove_child(frame, child);
         }
-        let mut imported_any = false;
-        for child in body_children {
-            if let Ok(imported) = document.import_node(&parsed, child, true) {
-                if document.append_child(frame, imported).is_ok() {
-                    imported_any = true;
-                }
+        if let Ok(imported) = document.import_node(&parsed, html_element, true) {
+            if document.append_child(frame, imported).is_ok() {
+                used += 1;
+                total += markup.len();
             }
-        }
-        if imported_any {
-            used += 1;
-            total += markup.len();
         }
     }
     used > 0

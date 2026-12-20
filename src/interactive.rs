@@ -214,6 +214,13 @@ pub fn read_frame<R: std::io::Read>(input: &mut R) -> std::io::Result<Option<Vec
 pub struct FormField {
     pub name: String,
     pub value: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// Base64 payload for file uploads (multipart only).
+    #[serde(default)]
+    pub data: Option<String>,
 }
 
 /// A native form submission extracted from the page's DOM.
@@ -249,14 +256,30 @@ fn encode_form_body(request: &FormRequest) -> (String, Vec<u8>) {
         let mut body = Vec::new();
         for field in &request.fields {
             body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-            body.extend_from_slice(
-                format!(
-                    "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
-                    field.name.replace('"', "%22")
-                )
-                .as_bytes(),
-            );
-            body.extend_from_slice(field.value.as_bytes());
+            let name = field.name.replace('"', "%22").replace(['\r', '\n'], " ");
+            if let Some(filename) = &field.filename {
+                let filename = filename.replace('"', "%22").replace(['\r', '\n'], " ");
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n"
+                    )
+                    .as_bytes(),
+                );
+                let content_type = field
+                    .content_type
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("application/octet-stream");
+                body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+                if let Some(bytes) = field.data.as_deref().and_then(base64_decode) {
+                    body.extend_from_slice(&bytes);
+                }
+            } else {
+                body.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+                );
+                body.extend_from_slice(field.value.as_bytes());
+            }
             body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
@@ -264,6 +287,9 @@ fn encode_form_body(request: &FormRequest) -> (String, Vec<u8>) {
     } else if enctype.starts_with("text/plain") {
         let mut body = String::new();
         for field in &request.fields {
+            if field.filename.is_some() {
+                continue;
+            }
             body.push_str(&field.name);
             body.push('=');
             body.push_str(&field.value);
@@ -273,6 +299,9 @@ fn encode_form_body(request: &FormRequest) -> (String, Vec<u8>) {
     } else {
         let mut serializer = url::form_urlencoded::Serializer::new(String::new());
         for field in &request.fields {
+            if field.filename.is_some() {
+                continue;
+            }
             serializer.append_pair(&field.name, &field.value);
         }
         (
@@ -280,6 +309,33 @@ fn encode_form_body(request: &FormRequest) -> (String, Vec<u8>) {
             serializer.finish().into_bytes(),
         )
     }
+}
+
+fn base64_decode(value: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let clean: Vec<u8> = value
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace() && *byte != b'=')
+        .collect();
+    if clean.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        let mut value = 0u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            let digit = ALPHABET.iter().position(|candidate| candidate == byte)? as u32;
+            value |= digit << (18 - index * 6);
+        }
+        out.push((value >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((value >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(value as u8);
+        }
+    }
+    Some(out)
 }
 
 fn percent_decode(value: &str) -> String {
@@ -524,6 +580,7 @@ fn snapshot_with_page(
 }
 
 fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<(Option<String>, Option<FormRequest>)> {
+    let upload_command = matches!(&command, Command::SetValue(..));
     let code = match command {
         Command::Focus(i) => format!("__interactive_focus__({i})"),
         Command::Click(i) => format!("__interactive_click__({i})"),
@@ -541,8 +598,14 @@ fn run_command(ctx: &Ctx<'_>, command: Command) -> Result<(Option<String>, Optio
         Command::SetView { .. } => return Ok((None, None)),
         Command::Quit => return Ok((None, None)),
     };
+    if upload_command {
+        crate::dom::js_bindings::set_upload_command_active(true);
+    }
     let guard = crate::ScriptBudgetGuard::arm();
     let result = ctx.eval::<String, _>(code);
+    if upload_command {
+        crate::dom::js_bindings::set_upload_command_active(false);
+    }
     let tripped = crate::budget_tripped();
     drop(guard);
     if tripped {
@@ -1535,7 +1598,7 @@ function __ix_kind__(el) {
     if (tag === 'select') return 'select';
     if (tag === 'input') {
         var t = el.type;
-        if (t === 'hidden' || t === 'file') return null;
+        if (t === 'hidden') return null;
         return 'input';
     }
     return null;
@@ -1707,8 +1770,27 @@ function __ix_submit_form__(form, activator) {
         var t = c.type || '';
         if ((t === 'checkbox' || t === 'radio') && !c.checked) continue;
         if ((t === 'submit' || t === 'image') && c !== activator) continue;
-        if (t === 'button' || t === 'reset' || t === 'file') continue;
+        if (t === 'button' || t === 'reset') continue;
         if (!c.name) continue;
+        if (t === 'file') {
+            var files = c.files || [];
+            for (var fi = 0; fi < files.length; fi++) {
+                var file = files[fi];
+                var bytes = file && file._bytes ? file._bytes : new Uint8Array();
+                var binary = '';
+                for (var bi = 0; bi < bytes.length; bi++) {
+                    binary += String.fromCharCode(bytes[bi]);
+                }
+                fields.push({
+                    name: c.name,
+                    value: '',
+                    filename: file && file.name ? file.name : 'upload.bin',
+                    content_type: file && file.type ? file.type : 'application/octet-stream',
+                    data: btoa(binary)
+                });
+            }
+            continue;
+        }
         var v = c.value === undefined || c.value === null ? '' : String(c.value);
         if ((t === 'checkbox' || t === 'radio') && v === '') v = 'on';
         addField(c.name, v);
@@ -1803,6 +1885,33 @@ function __interactive_select__(index, delta) {
 function __interactive_set_value__(index, value, submit) {
     var el = __ix_el__(index);
     if (!el) return __ix_result__({ summary: 'element not found' });
+    if (el._tag === 'input' && el.type === 'file') {
+        if (typeof __rust_upload_file_data__ !== 'function') {
+            return __ix_result__({ summary: 'file uploads unavailable' });
+        }
+        var parsed;
+        try {
+            parsed = JSON.parse(__rust_upload_file_data__(el.__handle__, String(value)));
+        } catch (e) {
+            parsed = { ok: false, error: String(e) };
+        }
+        if (!parsed.ok) {
+            return __ix_result__({ summary: 'file error: ' + (parsed.error || 'unknown') });
+        }
+        var binary = atob(parsed.data || '');
+        var bytes = new Uint8Array(binary.length);
+        for (var bi = 0; bi < binary.length; bi++) bytes[bi] = binary.charCodeAt(bi);
+        var file = new File([bytes], parsed.name || 'upload.bin', {
+            type: parsed.type || 'application/octet-stream'
+        });
+        el.files = [file];
+        el.value = file.name;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return __ix_result__({
+            summary: 'file ' + file.name + ' (' + bytes.length + ' bytes)'
+        });
+    }
     if (el.isContentEditable) {
         el.textContent = String(value);
         el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -2113,6 +2222,56 @@ mod tests {
     }
 
     #[test]
+    fn file_input_upload_and_multipart_form_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "noc-upload-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create upload dir");
+        let path = dir.join("ok.txt");
+        std::fs::write(&path, b"hello upload").expect("write upload");
+        std::env::set_var("NOC_UPLOAD_DIR", &dir);
+        let html = r#"<html><body>
+<form id="f" action="/upload" method="post" enctype="multipart/form-data">
+  <input type="file" name="doc">
+  <button type="submit">Send</button>
+</form>
+</body></html>"#;
+        let first = run_test_page(html, Vec::new());
+        let file = find(&first.snapshots[0], "input", "doc");
+        let button = find(&first.snapshots[0], "button", "");
+        let driver = run_test_page(
+            html,
+            vec![
+                Command::SetValue(file.index, path.display().to_string(), false),
+                Command::Click(button.index),
+            ],
+        );
+        std::env::remove_var("NOC_UPLOAD_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            driver.summaries[0]
+                .as_deref()
+                .is_some_and(|summary| summary.contains("file ok.txt (12 bytes)")),
+            "summaries: {:?}",
+            driver.summaries
+        );
+        let post = driver.pending_post.expect("POST request");
+        let upload = post
+            .fields
+            .iter()
+            .find(|field| field.name == "doc")
+            .expect("file field");
+        assert_eq!(upload.filename.as_deref(), Some("ok.txt"));
+        assert_eq!(upload.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(upload.data.as_deref(), Some("aGVsbG8gdXBsb2Fk"));
+    }
+
+    #[test]
     fn form_validation_blocks_invalid_values_and_formnovalidate_bypasses() {
         let html = r#"<html><body>
 <form action="/send" method="get">
@@ -2267,11 +2426,17 @@ mod tests {
             vec![
                 FormField {
                     name: "title".to_string(),
-                    value: "Hello World".to_string()
+                    value: "Hello World".to_string(),
+                    filename: None,
+                    content_type: None,
+                    data: None,
                 },
                 FormField {
                     name: "done".to_string(),
-                    value: "on".to_string()
+                    value: "on".to_string(),
+                    filename: None,
+                    content_type: None,
+                    data: None,
                 },
             ]
         );
@@ -2283,10 +2448,23 @@ mod tests {
             FormField {
                 name: "a b".to_string(),
                 value: "1&2".to_string(),
+                filename: None,
+                content_type: None,
+                data: None,
             },
             FormField {
                 name: "flag".to_string(),
                 value: "".to_string(),
+                filename: None,
+                content_type: None,
+                data: None,
+            },
+            FormField {
+                name: "doc".to_string(),
+                value: String::new(),
+                filename: Some("a.txt".to_string()),
+                content_type: Some("text/plain".to_string()),
+                data: Some("aGVsbG8=".to_string()),
             },
         ];
         let urlencoded = FormRequest {
@@ -2314,6 +2492,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("1&2"), "{text}");
+        assert!(
+            text.contains("filename=\"a.txt\""),
+            "multipart file header missing: {text}"
+        );
+        assert!(text.contains("hello"), "file bytes missing: {text}");
 
         let plain = FormRequest {
             enctype: "text/plain".to_string(),

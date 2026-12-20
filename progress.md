@@ -1,6 +1,16 @@
 # NOC Spike - Progress Log
 
-## Status: Session 71 - CSS @supports/@layer/media/pseudo-elements, static iframe inlining, downloads, WebGL/Audio stubs (2026-12-20)
+## Status: Session 72 - iframe contentDocument/write, FileReader/base64/DOMException, typed-path file uploads (2026-12-20)
+
+---
+
+## Session 72 - 2026-12-20
+
+- **Iframe scripting surface:** `iframe.contentDocument` now returns a cached Document wrapper over the frame subtree (with `body`/`head`/`documentElement`/`querySelector`/`getElementById` through handle-aware Rust bindings); `contentWindow` exposes document/frameElement/location/postMessage basics; `srcdoc` property and `setAttribute('srcdoc', ...)` re-render frame content. `document.open()/write()/close()` replace shared-DOM content with parsed HTML (scripts/styles/links stripped). No nested JS realm/cross-origin frames.
+- **File/Blob APIs:** added `FileReader` (text/ArrayBuffer/DataURL/binary, events, abort), `DOMException`, `btoa`/`atob`, `Blob.slice`/`Blob.stream`, keeping the shared engine's Blob/File model.
+- **File uploads:** `input[type=file]` is now a visible/interactive control; typing a path in Text mode reads it through a command-scoped native bridge restricted to `NOC_UPLOAD_DIR` (4 MiB cap), populates `input.files` as a `File`, and multipart form submission emits real filename/content-type/base64 bytes. No OS file dialog; path selection is typed, and the bridge is disabled outside user commands.
+- **Verification:** 122 lib + 27 bin + 133 integration + 7 worker passed on Windows; clippy `-D warnings` and fmt clean; ignored React/Svelte TodoMVC and ChatGPT/Claude baselines pass (45 s baseline timeout).
+- **Still open:** nested iframe browsing contexts/JS realms, cross-origin frames, OS file dialogs, full download manager, real GPU/audio backends, full CSS layout/paint, authenticated SPA/site breadth.
 
 ---
 

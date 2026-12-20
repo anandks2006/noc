@@ -3049,6 +3049,29 @@ fn test_same_origin_iframe_src_is_inlined_without_scripts() {
 }
 
 #[test]
+fn test_file_reader_blob_slice_base64_and_dom_exception() {
+    let html = r#"<!DOCTYPE html><html><body><script>
+      var blob = new Blob(['hello '], { type: 'text/plain' });
+      var extra = new Blob(['world']);
+      var joined = new Blob([blob, extra], { type: 'text/plain' });
+      var slice = joined.slice(0, 5);
+      var reader = new FileReader();
+      reader.onload = function () {
+        var err = new DOMException('oops', 'AbortError');
+        var errOk = err instanceof DOMException && err.name === 'AbortError'
+          && err.code === 20 && err.message === 'oops';
+        document.body.innerText = [
+          reader.result, reader.readyState, slice.size, btoa('hi'), atob('aGk='),
+          errOk, typeof FileReader.prototype.readAsDataURL
+        ].join('|');
+      };
+      reader.readAsText(slice);
+    </script></body></html>"#;
+    let output = noc_spike::run_pipeline(html).expect("pipeline failed");
+    assert_eq!(output, "hello|2|5|aGk=|hi|true|function");
+}
+
+#[test]
 fn test_audio_context_and_periodic_wave_compat() {
     let html = r#"<!DOCTYPE html><html><body><script>
       const ctx = new AudioContext({ sampleRate: 48000 });

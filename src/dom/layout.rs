@@ -970,6 +970,17 @@ fn control_placeholder(document: &Document, node_id: NodeId, tag: &str) -> Optio
                 } else {
                     format!("{marker} {label}")
                 }
+            } else if input_type == "file" {
+                let selected = document
+                    .live_value(node_id)
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                let shown = if selected.is_empty() {
+                    "file".to_string()
+                } else {
+                    selected
+                };
+                format!("[file: {shown}]")
             } else {
                 let value = document
                     .live_value(node_id)

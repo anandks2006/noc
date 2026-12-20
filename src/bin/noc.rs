@@ -1466,7 +1466,14 @@ impl App {
             || (el.tag == "input"
                 && matches!(
                     el.input_type.as_str(),
-                    "" | "text" | "search" | "email" | "password" | "url" | "tel" | "number"
+                    "" | "text"
+                        | "search"
+                        | "email"
+                        | "password"
+                        | "url"
+                        | "tel"
+                        | "number"
+                        | "file"
                 ))
     }
 

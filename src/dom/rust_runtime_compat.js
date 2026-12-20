@@ -1,6 +1,42 @@
 ﻿// Shared browser-runtime API subset for the Rust-DOM pipeline path.
 // Extracted from the legacy JS runtime while the default mock is still in place:
 // crypto, structuredClone, AbortController, console, Intl, streams, encoders, Blob/File.
+if (typeof DOMException === 'undefined') {
+    globalThis.DOMException = function DOMException(message, name) {
+        if (!(this instanceof DOMException)) return new DOMException(message, name);
+        this.message = message === undefined ? '' : String(message);
+        this.name = name === undefined ? 'Error' : String(name);
+        this.code = DOMException[this.name] || 0;
+        this.stack = new Error(this.message).stack;
+    };
+    DOMException.prototype = Object.create(Error.prototype);
+    DOMException.prototype.constructor = DOMException;
+    DOMException.INDEX_SIZE_ERR = 1;
+    DOMException.DOMSTRING_SIZE_ERR = 2;
+    DOMException.HIERARCHY_REQUEST_ERR = 3;
+    DOMException.WRONG_DOCUMENT_ERR = 4;
+    DOMException.INVALID_CHARACTER_ERR = 5;
+    DOMException.NO_DATA_ALLOWED_ERR = 6;
+    DOMException.NO_MODIFICATION_ALLOWED_ERR = 7;
+    DOMException.NOT_FOUND_ERR = 8;
+    DOMException.NOT_SUPPORTED_ERR = 9;
+    DOMException.INUSE_ATTRIBUTE_ERR = 10;
+    DOMException.INVALID_STATE_ERR = 11;
+    DOMException.SYNTAX_ERR = 12;
+    DOMException.INVALID_MODIFICATION_ERR = 13;
+    DOMException.NAMESPACE_ERR = 14;
+    DOMException.INVALID_ACCESS_ERR = 15;
+    DOMException.VALIDATION_ERR = 16;
+    DOMException.TYPE_MISMATCH_ERR = 17;
+    DOMException.SECURITY_ERR = 18;
+    DOMException.NETWORK_ERR = 19;
+    DOMException.ABORT_ERR = 20;
+    DOMException.URL_MISMATCH_ERR = 21;
+    DOMException.QUOTA_EXCEEDED_ERR = 22;
+    DOMException.TIMEOUT_ERR = 23;
+    DOMException.INVALID_NODE_TYPE_ERR = 24;
+    DOMException.DATA_CLONE_ERR = 25;
+}
 function __crypto_error__(name, message) {
     var e = new Error(message);
     e.name = name;
@@ -1177,6 +1213,160 @@ Blob.prototype.arrayBuffer = function () {
     var copy = new Uint8Array(this._bytes.length);
     copy.set(this._bytes);
     return Promise.resolve(copy.buffer);
+};
+Blob.prototype.slice = function (start, end, contentType) {
+    var bytes = this._bytes.slice(start === undefined ? 0 : Number(start) | 0, end === undefined ? this._bytes.length : Number(end) | 0);
+    var blob = new Blob([]);
+    blob._bytes = bytes;
+    blob._type = contentType === undefined || contentType === null ? this._type : String(contentType).toLowerCase();
+    return blob;
+};
+Blob.prototype.stream = function () {
+    var bytes = this._bytes;
+    var sent = false;
+    return new ReadableStream({
+        pull: function (controller) {
+            if (sent) { controller.close(); return; }
+            sent = true;
+            if (bytes.length) controller.enqueue(new Uint8Array(bytes));
+            controller.close();
+        }
+    });
+};
+
+var __BASE64_ALPHABET__ = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function btoa(binary) {
+    var text = String(binary);
+    var out = '';
+    var i = 0;
+    while (i < text.length) {
+        var a = text.charCodeAt(i++) & 0xFF;
+        var b = i < text.length ? text.charCodeAt(i++) & 0xFF : -1;
+        var c = i < text.length ? text.charCodeAt(i++) & 0xFF : -1;
+        out += __BASE64_ALPHABET__.charAt(a >> 2);
+        out += __BASE64_ALPHABET__.charAt(((a & 3) << 4) | (b < 0 ? 0 : b >> 4));
+        out += b < 0 ? '=' : __BASE64_ALPHABET__.charAt(((b & 15) << 2) | (c < 0 ? 0 : c >> 6));
+        out += c < 0 ? '=' : __BASE64_ALPHABET__.charAt(c & 63);
+    }
+    return out;
+}
+function atob(encoded) {
+    var text = String(encoded).replace(/[\s=]+/g, '');
+    var out = '';
+    var i = 0;
+    while (i < text.length) {
+        var a = __BASE64_ALPHABET__.indexOf(text.charAt(i++));
+        var b = i < text.length ? __BASE64_ALPHABET__.indexOf(text.charAt(i++)) : -1;
+        var c = i < text.length ? __BASE64_ALPHABET__.indexOf(text.charAt(i++)) : -1;
+        var d = i < text.length ? __BASE64_ALPHABET__.indexOf(text.charAt(i++)) : -1;
+        if (a < 0) throw new Error('atob: invalid base64');
+        out += String.fromCharCode((a << 2) | (b < 0 ? 0 : b >> 4));
+        if (b >= 0 && c >= 0) out += String.fromCharCode(((b & 15) << 4) | (c >> 2));
+        if (c >= 0 && d >= 0) out += String.fromCharCode(((c & 3) << 6) | d);
+    }
+    return out;
+}
+
+function FileReader() {
+    if (!(this instanceof FileReader)) return new FileReader();
+    this.readyState = 0;
+    this.result = null;
+    this.error = null;
+    this._listeners = {};
+}
+FileReader.EMPTY = 0;
+FileReader.LOADING = 1;
+FileReader.DONE = 2;
+FileReader.prototype.addEventListener = function (type, fn) {
+    type = String(type);
+    if (!this._listeners[type]) this._listeners[type] = [];
+    if (this._listeners[type].indexOf(fn) === -1) this._listeners[type].push(fn);
+};
+FileReader.prototype.removeEventListener = function (type, fn) {
+    var list = this._listeners[String(type)] || [];
+    var idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+};
+FileReader.prototype.dispatchEvent = function (event) {
+    if (!event || !event.type) return true;
+    event.target = this;
+    event.currentTarget = this;
+    var inline = this['on' + event.type];
+    if (typeof inline === 'function') {
+        try { inline.call(this, event); } catch (e) {}
+    }
+    var list = (this._listeners[event.type] || []).slice();
+    for (var i = 0; i < list.length; i++) {
+        try { list[i].call(this, event); } catch (e) {}
+    }
+    return !event.defaultPrevented;
+};
+function __file_reader_fire__(reader, type) {
+    var event = new Event(type);
+    event.result = reader.result;
+    event.error = reader.error;
+    reader.dispatchEvent(event);
+}
+FileReader.prototype.abort = function () {
+    if (this.readyState === FileReader.DONE) return;
+    this.readyState = FileReader.DONE;
+    this.error = new DOMException('The read was aborted.', 'AbortError');
+    __file_reader_fire__(this, 'abort');
+    __file_reader_fire__(this, 'loadend');
+};
+function __file_reader_start__(reader, blob, convert) {
+    if (!blob || blob._bytes === undefined) {
+        reader.readyState = FileReader.DONE;
+        reader.error = new DOMException('FileReader: expected a Blob', 'TypeError');
+        setTimeout(function () {
+            __file_reader_fire__(reader, 'error');
+            __file_reader_fire__(reader, 'loadend');
+        }, 0);
+        return;
+    }
+    reader.readyState = FileReader.LOADING;
+    reader.result = null;
+    reader.error = null;
+    __file_reader_fire__(reader, 'loadstart');
+    setTimeout(function () {
+        try {
+            reader.result = convert(blob);
+            reader.readyState = FileReader.DONE;
+            reader.error = null;
+            __file_reader_fire__(reader, 'load');
+        } catch (e) {
+            reader.readyState = FileReader.DONE;
+            reader.error = e;
+            __file_reader_fire__(reader, 'error');
+        }
+        __file_reader_fire__(reader, 'loadend');
+    }, 0);
+}
+FileReader.prototype.readAsArrayBuffer = function (blob) {
+    __file_reader_start__(this, blob, function (b) {
+        var copy = new Uint8Array(b._bytes.length);
+        copy.set(b._bytes);
+        return copy.buffer;
+    });
+};
+FileReader.prototype.readAsText = function (blob, encoding) {
+    __file_reader_start__(this, blob, function (b) {
+        return new TextDecoder(encoding || 'utf-8').decode(b._bytes);
+    });
+};
+FileReader.prototype.readAsDataURL = function (blob) {
+    __file_reader_start__(this, blob, function (b) {
+        var binary = '';
+        for (var i = 0; i < b._bytes.length; i++) binary += String.fromCharCode(b._bytes[i]);
+        return 'data:' + (b.type || 'application/octet-stream') + ';base64,' + btoa(binary);
+    });
+};
+FileReader.prototype.readAsBinaryString = function (blob) {
+    __file_reader_start__(this, blob, function (b) {
+        var binary = '';
+        for (var i = 0; i < b._bytes.length; i++) binary += String.fromCharCode(b._bytes[i]);
+        return binary;
+    });
 };
 
 // Minimal File: Blob plus name and lastModified.

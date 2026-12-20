@@ -347,7 +347,7 @@ impl Projector<'_> {
             "select" => Some("select"),
             "input" => {
                 let input_type = self.attr(id, "type").to_ascii_lowercase();
-                if input_type == "hidden" || input_type == "file" {
+                if input_type == "hidden" {
                     None
                 } else {
                     Some("input")
@@ -479,6 +479,18 @@ impl Projector<'_> {
                     .live_checked(id)
                     .unwrap_or_else(|| self.has_attr(id, "checked"));
                 parts.push_str(if checked { "[x] " } else { "[ ] " });
+            } else if input_type == "file" {
+                let selected = self
+                    .document
+                    .live_value(id)
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                let shown = if selected.is_empty() {
+                    "file".to_string()
+                } else {
+                    selected
+                };
+                parts.push_str(&format!("[file: {shown}]"));
             } else if matches!(input_type.as_str(), "submit" | "button" | "reset") {
                 let value = self.attr(id, "value");
                 let shown = if !label.is_empty() {

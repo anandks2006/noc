@@ -4,7 +4,7 @@ This file records behaviour that is deliberately incomplete or skipped. It is
 not a bug list for upstream sites; it is the list of things this browser spike
 knows it does not do yet, so they are not quietly lost.
 
-Last updated: 2026-12-20 (session 71).
+Last updated: 2026-12-20 (session 72).
 
 ## MutationObserver
 
@@ -33,11 +33,11 @@ Tracked gaps:
 | ID | Gap |
 |---|---|
 | IX-3 | ~~`contenteditable` and double-click-to-edit are not implemented~~ **Fixed:** contenteditable text is focusable/editable, labels are registered, and mouse double-click (or `e`) dispatches `dblclick` |
-| IX-4 | ~~Form POST is constructed and reported but not sent~~ **Fixed:** POST is sent natively with `application/x-www-form-urlencoded`, `multipart/form-data`, or `text/plain`; redirects and HTTP error bodies are rendered; constraint validation, submitter overrides, image-submit coordinates, and external `form=` controls work. Remaining: TUI file-picker selection (file fields are skipped by interactive submit, though `FormData`/File objects encode programmatically) |
+| IX-4 | ~~Form POST is constructed and reported but not sent~~ **Fixed:** POST is sent natively with `application/x-www-form-urlencoded`, `multipart/form-data`, or `text/plain`; redirects and HTTP error bodies are rendered; constraint validation, submitter overrides, image-submit coordinates, external `form=` controls, and typed-path file uploads work. Remaining: no native OS file picker (paths are typed into the control) |
 | IX-5 | ~~Hash links (`#/active`, `#/completed`) are ignored~~ **Fixed:** same-document hash navigation updates URL/history, fires `hashchange`/`popstate`, and does not reload. `history.pushState`/`replaceState`/`go`/`back`/`forward` and `[/]` in-page history work |
 | IX-6 | Select controls cycle options with Enter/Space; there is no native dropdown |
 | IX-7 | Link/back navigation now suspends/resumes live per-page QuickJS contexts (same worker session); explicit multi-tab UI and cross-process bfcache are not implemented |
-| IX-8 | Form serialization covers urlencoded, multipart, and text/plain enctypes, submitter `formaction`/`formmethod`/`formenctype`/`formnovalidate`, image `.x`/`.y` coordinates, external `form=` controls, and disabled fieldsets. Still missing: TUI file-picker file uploads and multipart file parts from interactive form submission |
+| IX-8 | Form serialization covers urlencoded, multipart (including real filename/content-type/base64 file parts), and text/plain enctypes, submitter `formaction`/`formmethod`/`formenctype`/`formnovalidate`, image `.x`/`.y` coordinates, external `form=` controls, and disabled fieldsets. Still missing: OS file dialog, resumable/large (>4 MiB) uploads, and progress UI |
 | IX-9 | Focus is keyboard-only; there is no mouse/terminal pointer hit-testing |
 | IX-10 | Interactive initial settle is capped at 2 s and each post-command pump at 30 ms; timers more than 100 ms away on load (30 ms after commands) stay pending (a responsiveness bound, not a separate engine) |
 | IX-11 | Back/forward navigation uses a live per-page context cache (suspends/resumes QuickJS/DOM/timers without refetch) for pages in the same worker session; cross-process bfcache and explicit multi-tab history UI are not implemented. `b` also keeps a bounded in-memory page cache for oversized/reloaded pages |
@@ -47,7 +47,7 @@ Tracked gaps:
 | IX-15 | Semantic rendering is text markers only (no bold). `<ol start>`/`<li value>` are now honored; table cells are flattened to one line (nested blocks in a cell lose structure), and controls inside cells are registered but cell text is collapsed |
 | IX-16 | External stylesheets are fetched for `media=all/screen` only; relative/file/http `@import` expansion is implemented with depth/byte caps; `@supports` and `@layer` blocks are parsed/evaluated (layers flattened in source order), but CSP/SRI, true cascade layers, and full load-order fidelity are not. Caps: 16 sheets, 8 MiB total, 2 MiB each |
 | IX-17 | CSS selector/layout support covers display/visibility, flex/grid subset, positioning, basic colors, `:focus`/`:hover`/`:focus-within`/`:active`, per-declaration `!important`, comma/nested media queries with orientation/aspect-ratio/resolution/prefers-color-scheme/reduced-motion/hover/pointer features, and `::before`/`::after` `content` strings/`attr()` rendered in text/layout. Full cascade origin/layers, pseudo-element boxes/paint, `@container`, and full CSS property coverage remain incomplete. Canvas 2D/WebGL/media/dialog/fullscreen/AudioContext APIs are compatibility stubs with no real raster/GPU/media/audio backend |
-| IX-28 | Iframes are **statically inlined** only for `srcdoc` and same-origin `src` (scripts/styles/links stripped, 8 frames/2 MiB each/4 MiB total). There is no nested JS browsing context, `contentDocument`/`contentWindow` scripting, cross-origin frame loading, dynamic iframe creation, or frame-specific cookies/origin policy; frame controls render in the parent text projection |
+| IX-28 | Iframes are inlined for `srcdoc` and same-origin `src` (scripts/styles/links stripped, 8 frames/2 MiB each/4 MiB total) and expose `contentDocument`/`contentWindow`/`srcdoc` plus `document.open/write/close` over the shared DOM. There is no nested JS realm, cross-origin frame loading, dynamic `src` loading from script, frame-specific cookies/origin policy, or `<iframe>` sandbox attribute enforcement; frame controls render in the parent projection |
 | IX-29 | Downloads are saved for successful navigation responses with `Content-Disposition: attachment` to `NOC_DOWNLOADS_DIR` / profile `downloads/` (fallback temp), with sanitized filenames/collision suffixes and a confirmation page. No download UI/progress/manager, no `a[download]` handling, and no cancellation/resume |
 | IX-18a | Native tracker/ad blocking uses a small built-in offline rule list plus optional `NOC_BLOCKLIST_FILE`; it is not EasyList/ABP syntax-complete and has no per-site cosmetic filtering |
 | IX-18 | QuickJS has a 512 MiB default heap cap (`NOC_JS_HEAP_MB`, `0` disables). Pages over the cap fail with a recoverable "page too heavy" error; a page that legitimately needs more must raise the limit. QuickJS reports allocation failure with an empty exception message, so some failures are classified by the formatted error text or ≥95% heap usage |
@@ -370,10 +370,11 @@ These remain deliberately unbuilt because they are subsystems, not small fixes:
 5. **Host/desktop bridges** — ChatGPT's `appInfo.getLocaleInfo` and similar
    app-specific native bridges are not part of the web platform and are not
    stubbed. Pages that detect a desktop shell may fail here.
-6. **Iframes/media/file pickers** — iframes are static-inlined for `srcdoc` and
-   same-origin `src` only (no nested JS context); TUI file selection,
-   `a[download]`/download manager UI, and authenticated SPA/streaming coverage
-   remain open.
+6. **Iframes/media/file pickers** — iframes share the parent DOM/realm
+   (`contentDocument` scripting basics only; no nested JS or cross-origin);
+   file uploads require typing a path under `NOC_UPLOAD_DIR` rather than an OS
+   dialog; `a[download]`/download manager UI and authenticated SPA/streaming
+   coverage remain open.
 
 ## Recently cleared
 

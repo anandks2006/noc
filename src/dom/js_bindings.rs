@@ -16,6 +16,62 @@ use crate::dom::{compute_styles, parse_stylesheet, Document, NodeId, ShadowRootM
 
 type SharedDocument = Rc<RefCell<Document>>;
 
+static UPLOAD_COMMAND_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enable privileged file reads only while a user command is being evaluated.
+/// Page scripts cannot invoke the upload bridge outside that window.
+pub(crate) fn set_upload_command_active(active: bool) {
+    UPLOAD_COMMAND_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn upload_command_active() -> bool {
+    UPLOAD_COMMAND_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let value = ((chunk[0] as u32) << 16)
+            | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8)
+            | chunk.get(2).copied().unwrap_or(0) as u32;
+        out.push(ALPHABET[((value >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((value >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((value >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(value & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn guess_upload_type(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "txt" | "md" | "csv" | "json" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
 struct RegistryState {
     next_handle: usize,
     handle_to_node: HashMap<usize, NodeId>,
@@ -3305,6 +3361,102 @@ pub fn install_dom_bindings_with_css(
             Object.defineProperty(doc, 'nodeName', { value: '#document', configurable: true });
             return doc;
         }
+        DocumentProto.__flush_write__ = function () {
+            if (this.__nocWriteBuffer__ === undefined || this.__nocWriteBuffer__ === '') return;
+            var markup = this.__nocWriteBuffer__;
+            this.__nocWriteBuffer__ = '';
+            if (typeof __rust_document_write_html__ === 'function') {
+                __rust_document_write_html__(this.__handle__, markup);
+            }
+        };
+        DocumentProto.open = function () {
+            this.__nocWriteBuffer__ = '';
+            this.__nocWriteScheduled__ = false;
+            if (typeof __rust_document_clear__ === 'function' && this.__handle__ !== undefined) {
+                __rust_document_clear__(this.__handle__);
+            }
+            return this;
+        };
+        DocumentProto.write = function () {
+            var text = '';
+            for (var i = 0; i < arguments.length; i++) text += String(arguments[i]);
+            if (this.__nocWriteBuffer__ === undefined) this.__nocWriteBuffer__ = '';
+            this.__nocWriteBuffer__ += text;
+            if (!this.__nocWriteScheduled__) {
+                this.__nocWriteScheduled__ = true;
+                var doc = this;
+                Promise.resolve().then(function () {
+                    if (doc.__nocWriteScheduled__) {
+                        doc.__nocWriteScheduled__ = false;
+                        doc.__flush_write__();
+                    }
+                });
+            }
+        };
+        DocumentProto.close = function () {
+            this.__nocWriteScheduled__ = false;
+            this.__flush_write__();
+        };
+        Object.defineProperty(HTMLIFrameElement.prototype, 'contentDocument', {
+            get: function () {
+                if (typeof __rust_iframe_document__ !== 'function') return null;
+                if (!this.__nocContentDocument__) {
+                    var handle = __rust_iframe_document__(this.__handle__);
+                    this.__nocContentDocument__ = __wrap_parsed_document__(handle);
+                }
+                return this.__nocContentDocument__;
+            },
+            configurable: true
+        });
+        Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+            get: function () {
+                if (!this.__nocContentWindow__) {
+                    var frame = this;
+                    var win = Object.create(EventTargetProto);
+                    win.frameElement = frame;
+                    win.parent = globalThis;
+                    win.top = globalThis;
+                    win.self = win;
+                    win.location = {
+                        href: 'about:blank', protocol: 'about:', host: '', hostname: '',
+                        pathname: 'blank', search: '', hash: '',
+                        assign: function () {}, replace: function () {}, reload: function () {}
+                    };
+                    Object.defineProperty(win, 'document', {
+                        get: function () { return frame.contentDocument; },
+                        configurable: true
+                    });
+                    win.postMessage = function (data, origin) {
+                        var event = new MessageEvent('message', {
+                            data: data, origin: String(origin || '*'), source: win
+                        });
+                        Promise.resolve().then(function () { frame.dispatchEvent(event); });
+                    };
+                    win.focus = function () {};
+                    win.blur = function () {};
+                    win.close = function () {};
+                    this.__nocContentWindow__ = win;
+                }
+                return this.__nocContentWindow__;
+            },
+            configurable: true
+        });
+        Object.defineProperty(HTMLIFrameElement.prototype, 'srcdoc', {
+            get: function () { return this.getAttribute('srcdoc') || ''; },
+            set: function (value) { this.setAttribute('srcdoc', String(value)); },
+            configurable: true
+        });
+        var __iframe_base_set_attribute__ = ElementProto.setAttribute;
+        ElementProto.setAttribute = function (name, value) {
+            var result = __iframe_base_set_attribute__.call(this, name, value);
+            if (String(name).toLowerCase() === 'srcdoc'
+                && String(this.tagName || '').toLowerCase() === 'iframe'
+                && typeof __rust_document_write_html__ === 'function') {
+                __rust_document_clear__(this.__handle__);
+                __rust_document_write_html__(this.__handle__, String(value));
+            }
+            return result;
+        };
         var __dom_implementation__ = {
             createHTMLDocument: function (title) {
                 var handle = __rust_create_html_document__(title === undefined ? '' : String(title));
@@ -3926,6 +4078,169 @@ fn register_native_functions(ctx: &Ctx<'_>, registry: Rc<HandleRegistry>) -> Qjs
                 Some(found_id) => registry.handle_for(found_id) as f64,
                 None => -1.0,
             }
+        }
+    });
+
+    native!("__rust_upload_file_data__", {
+        let registry = registry.clone();
+        move |handle: f64, path: String| -> String {
+            if !upload_command_active() {
+                return serde_json::json!({
+                    "ok": false, "error": "file selection is only available during a user command"
+                })
+                .to_string();
+            }
+            let Some(id) = registry.node_for(handle as usize) else {
+                return serde_json::json!({ "ok": false, "error": "unknown control" }).to_string();
+            };
+            let is_file_input = registry
+                .document
+                .borrow()
+                .node(id)
+                .ok()
+                .is_some_and(|node| match node.kind() {
+                    crate::dom::NodeKind::Element(element) => {
+                        element.tag_name == "input"
+                            && registry
+                                .document
+                                .borrow()
+                                .get_attribute(id, "type")
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default()
+                                .eq_ignore_ascii_case("file")
+                    }
+                    _ => false,
+                });
+            if !is_file_input {
+                return serde_json::json!({ "ok": false, "error": "control is not a file input" })
+                    .to_string();
+            }
+            let Ok(allowed) = std::env::var("NOC_UPLOAD_DIR") else {
+                return serde_json::json!({ "ok": false, "error": "NOC_UPLOAD_DIR is not configured" })
+                    .to_string();
+            };
+            if allowed.trim().is_empty() {
+                return serde_json::json!({ "ok": false, "error": "NOC_UPLOAD_DIR is not configured" })
+                    .to_string();
+            }
+            let allowed_root = std::path::PathBuf::from(allowed);
+            let Ok(allowed_canonical) = allowed_root.canonicalize() else {
+                return serde_json::json!({ "ok": false, "error": "upload directory is unavailable" })
+                    .to_string();
+            };
+            let candidate = if std::path::Path::new(&path).is_absolute() {
+                std::path::PathBuf::from(&path)
+            } else {
+                allowed_root.join(&path)
+            };
+            let Ok(canonical) = candidate.canonicalize() else {
+                return serde_json::json!({ "ok": false, "error": "file is unavailable" })
+                    .to_string();
+            };
+            if !canonical.starts_with(&allowed_canonical) || !canonical.is_file() {
+                return serde_json::json!({ "ok": false, "error": "file is outside NOC_UPLOAD_DIR" })
+                    .to_string();
+            }
+            let bytes = match std::fs::read(&canonical) {
+                Ok(bytes) if bytes.len() <= 4 * 1024 * 1024 => bytes,
+                Ok(_) => {
+                    return serde_json::json!({ "ok": false, "error": "file exceeds 4 MiB upload cap" })
+                        .to_string();
+                }
+                Err(error) => {
+                    return serde_json::json!({ "ok": false, "error": error.to_string() })
+                        .to_string();
+                }
+            };
+            let name = canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("upload.bin")
+                .to_string();
+            let content_type = guess_upload_type(&name);
+            serde_json::json!({
+                "ok": true,
+                "name": name,
+                "type": content_type,
+                "data": base64_encode(&bytes)
+            })
+            .to_string()
+        }
+    });
+
+    native!("__rust_iframe_document__", {
+        let registry = registry.clone();
+        move |handle: f64| -> f64 {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return -1.0;
+            };
+            let mut document = registry.document.borrow_mut();
+            let children = document
+                .children(id)
+                .map(|children| children.to_vec())
+                .unwrap_or_default();
+            let has_html = children.iter().any(|child| {
+                document
+                    .node(*child)
+                    .ok()
+                    .is_some_and(|node| match node.kind() {
+                        crate::dom::NodeKind::Element(element) => element.tag_name == "html",
+                        _ => false,
+                    })
+            });
+            if !has_html {
+                if let Ok(html) = document.create_element("html") {
+                    let _ = document.append_child(id, html);
+                    if let Ok(head) = document.create_element("head") {
+                        let _ = document.append_child(html, head);
+                    }
+                    if let Ok(body) = document.create_element("body") {
+                        let _ = document.append_child(html, body);
+                    }
+                }
+            }
+            drop(document);
+            registry.handle_for(id) as f64
+        }
+    });
+
+    native!("__rust_document_clear__", {
+        let registry = registry.clone();
+        move |handle: f64| {
+            let Some(id) = registry.node_for(handle as usize) else {
+                return;
+            };
+            let mut document = registry.document.borrow_mut();
+            let children = document
+                .children(id)
+                .map(|children| children.to_vec())
+                .unwrap_or_default();
+            for child in children {
+                let _ = document.remove_child(id, child);
+            }
+        }
+    });
+
+    native!("__rust_document_write_html__", {
+        let registry = registry.clone();
+        move |handle: f64, markup: String| -> bool {
+            let Ok(mut parsed) = crate::dom::parse_html(&markup) else {
+                return false;
+            };
+            let root = parsed.root();
+            strip_active_nodes(&mut parsed, root);
+            let Some(html) = parsed.document_element() else {
+                return false;
+            };
+            let Some(target) = registry.node_for(handle as usize) else {
+                return false;
+            };
+            let mut document = registry.document.borrow_mut();
+            let Ok(imported) = document.import_node(&parsed, html, true) else {
+                return false;
+            };
+            document.append_child(target, imported).is_ok()
         }
     });
 
@@ -4570,6 +4885,30 @@ fn is_element_with_tag(kind: &crate::dom::node::NodeKind, tag: &str) -> bool {
     matches!(kind, crate::dom::node::NodeKind::Element(element) if element.tag_name == tag)
 }
 
+fn strip_active_nodes(document: &mut Document, node: NodeId) {
+    let children = document
+        .children(node)
+        .map(|children| children.to_vec())
+        .unwrap_or_default();
+    for child in children {
+        let active = document.node(child).ok().is_some_and(|node| {
+            matches!(
+                node.kind(),
+                crate::dom::NodeKind::Element(element)
+                    if matches!(
+                        element.tag_name.as_str(),
+                        "script" | "style" | "link" | "base" | "meta" | "title" | "template"
+                    )
+            )
+        });
+        if active {
+            let _ = document.remove_child(node, child);
+        } else {
+            strip_active_nodes(document, child);
+        }
+    }
+}
+
 fn find_by_tag(document: &Document, root: NodeId, tag: &str) -> Option<NodeId> {
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
@@ -5048,6 +5387,38 @@ mod tests {
             .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)))
         });
         assert_eq!(result, "true|true|true|4096|36053|0|true|true|true");
+    }
+
+    #[test]
+    fn js_iframe_content_document_content_window_and_write() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        let result: String = context.with(|ctx| {
+            install_dom_bindings_for_html(
+                &ctx,
+                "<html><body><iframe id=\"frame\"></iframe></body></html>",
+            )
+            .expect("install");
+            ctx.eval::<String, _>(
+                r#"
+                var frame = document.getElementById('frame');
+                var doc = frame.contentDocument;
+                var win = frame.contentWindow;
+                var sameDoc = doc === win.document && doc.nodeType === 9;
+                var separate = doc.body !== document.body;
+                doc.open();
+                doc.write('<html><head><title>Frame</title></head><body><p id="x">frame text</p></body></html>');
+                doc.close();
+                var written = doc.getElementById('x').textContent === 'frame text';
+                frame.srcdoc = '<html><body><p id="y">srcdoc text</p></body></html>';
+                var srcdoc = frame.contentDocument.getElementById('y').textContent === 'srcdoc text';
+                var cached = doc === frame.contentDocument;
+                [sameDoc, separate, written, srcdoc, cached].join('|');
+                "#,
+            )
+            .unwrap_or_else(|error| panic!("{}", crate::qjs_error_string(&ctx, error)))
+        });
+        assert_eq!(result, "true|true|true|true|true");
     }
 
     #[test]
